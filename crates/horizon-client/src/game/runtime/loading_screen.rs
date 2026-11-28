@@ -50,6 +50,8 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
 
 /// The loading screen's state while the worker loads the resources.
 pub(super) struct Loading {
+    #[cfg(target_os = "ios")]
+    pub(super) ios_active: bool,
     pub(super) window: Option<Arc<Window>>,
     pub(super) renderer: Option<Renderer>,
     /// The boot screen's atlas, until the pack's GUI atlas replaces it.
@@ -108,6 +110,11 @@ impl Loading {
             || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        {
+            self.ios_active = true;
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
         if self.window.is_some() {
             return;
         }
@@ -211,6 +218,10 @@ impl Loading {
         id: WindowId,
         mut event: WindowEvent,
     ) {
+        #[cfg(target_os = "ios")]
+        if !self.ios_active {
+            return;
+        }
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
@@ -508,6 +519,12 @@ impl ApplicationHandler for App {
                 return;
             }
             App::Loading(loading) => {
+                #[cfg(target_os = "ios")]
+                if !loading.ios_active {
+                    // Do not hand an inactive app to a new Game with an active frame loop.
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                    return;
+                }
                 loading.about_to_wait(event_loop);
                 if loading.error.is_some() {
                     event_loop.exit();
@@ -540,6 +557,16 @@ impl ApplicationHandler for App {
                 }
                 event_loop.exit();
             }
+        }
+    }
+    #[cfg(target_os = "ios")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        match self {
+            App::Loading(loading) => {
+                loading.ios_active = false;
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            App::Ready(game) => game.suspended(event_loop),
         }
     }
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
