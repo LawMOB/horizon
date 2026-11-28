@@ -11329,6 +11329,7 @@ impl Renderer {
         let queued = self.queue.take_waited();
         self.last_wait += queued;
         let present = Instant::now();
+        let present_span = crate::spans::guard("r_present");
         if let Some(surface_frame) = surface_frame {
             // On Wayland this ties RedrawRequested to the compositor's frame
             // callbacks, one per refresh. Only VSync (Fifo) waits for the
@@ -11360,6 +11361,7 @@ impl Renderer {
             }
         }
         let presented_in = present.elapsed();
+        drop(present_span);
         self.last_wait += presented_in;
         // Inside the present's time already.
         self.queue.take_waited();
