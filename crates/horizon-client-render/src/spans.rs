@@ -10,6 +10,8 @@ thread_local! {
     static SPANS: RefCell<Vec<Span>> = const { RefCell::new(Vec::new()) };
     /// Spans recorded on this thread alone, wall time only ([`record_here`]).
     static HERE: Cell<bool> = const { Cell::new(false) };
+    /// CPU spans on this thread alone, without enabling worker threads.
+    static CPU_HERE: Cell<bool> = const { Cell::new(false) };
     /// How many timed spans the thread is inside: the next span's [`Span::depth`].
     static DEPTH: Cell<u8> = const { Cell::new(0) };
     /// What this thread's slowest steps were busy with since it last took them ([`note`]).
@@ -49,16 +51,24 @@ pub fn enabled() -> bool {
 pub fn record_here(on: bool) {
     HERE.with(|h| h.set(on));
 }
-/// Whether this thread records spans: all of them on, or [`record_here`].
+/// Record wall and thread CPU timings on this thread alone, including outside a capture.
+/// Independent of record_here and the process-wide switch, so each owner restores its own.
+pub fn record_cpu_here(on: bool) {
+    CPU_HERE.with(|h| h.set(on));
+}
+/// Whether this thread records spans through any local, process-wide or timeline switch.
 #[inline]
 pub fn recording_here() -> bool {
-    ENABLED.load(Ordering::Relaxed) || HERE.with(Cell::get) || timeline::on()
+    ENABLED.load(Ordering::Relaxed)
+        || HERE.with(Cell::get)
+        || CPU_HERE.with(Cell::get)
+        || timeline::on()
 }
-/// The thread's CPU time when spans are on for every thread (`HORIZON_SPIKES`): spans recorded
-/// by `record_here` alone keep wall time only.
+/// CPU clocks are read for the global switch or record_cpu_here. Spans recorded by
+/// record_here alone keep wall time only.
 #[inline]
 fn cpu_if_enabled() -> Option<Duration> {
-    if ENABLED.load(Ordering::Relaxed) {
+    if ENABLED.load(Ordering::Relaxed) || CPU_HERE.with(Cell::get) {
         thread_cpu()
     } else {
         None
@@ -810,6 +820,33 @@ mod tests {
                     ("renderer", 0)
                 ]
             );
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Local CPU spans expose a sleep as waited time without recording another thread.
+    #[cfg(unix)]
+    #[test]
+    fn cpu_spans_can_be_recorded_on_one_thread_only() {
+        let _switch = spans_switch();
+        std::thread::spawn(|| {
+            super::record_cpu_here(true);
+            super::time("sleep", || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            });
+            let spans = super::take_raw();
+            assert_eq!(spans.len(), 1);
+            assert!(spans[0].ms - spans[0].cpu_ms >= 20.0, "{spans:?}");
+            std::thread::spawn(|| {
+                assert!(!super::recording_here());
+                super::time("worker", || ());
+                assert!(super::take_raw().is_empty());
+            })
+            .join()
+            .unwrap();
+            super::record_cpu_here(false);
+            assert!(!super::recording_here());
         })
         .join()
         .unwrap();
