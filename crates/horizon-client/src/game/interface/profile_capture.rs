@@ -10,6 +10,7 @@ use super::profile_lines::{self as lines, Notice};
 use crate::Result;
 use horizon_client::client_perf::{
     self, ClientPerf,
+    frame_timing::{FrameClock, FrameTiming},
     request::{
         self, Failed, GpuSwitch, Marked, Opened, ProfileSide, Request, Shared, StartOptions,
         Started, Status, Stopped, Traced,
@@ -125,6 +126,7 @@ pub(super) struct Profile {
     joined: Option<Arc<Live>>,
     server_only: Option<ServerOnly>,
     pub(super) perf: ClientPerf,
+    pub(super) frames: FrameTiming,
     started_by: Trigger,
     /// When the running capture takes its next memory snapshot, and how many it has taken.
     memory_due: Option<(f64, u32)>,
@@ -168,6 +170,7 @@ impl Profile {
             joined: None,
             server_only: None,
             perf: ClientPerf::new(slow_ms),
+            frames: FrameTiming::default(),
             started_by: Trigger::Unspecified,
             memory_due: None,
             chat_answer: None,
@@ -574,6 +577,7 @@ impl Game<'_> {
             self.profile
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
+        self.profile.frames.reset();
         self.profile.started_by = trigger;
         self.profile.gpu = options.gpu;
         self.profile.trace_file = options.file.as_ref().map(|f| f.display().to_string());
@@ -968,20 +972,25 @@ impl Game<'_> {
         }
     }
 
-    /// One rendered frame: `wall_ms` long, `cpu_ms` of it the CPU's own work.
+    /// Record the interval ending at this render completion, with its own work and the
+    /// preceding redraw gap. Gameplay and the FPS overlay keep their existing clock.
     pub(super) fn record_perf_frame(
         &mut self,
-        wall_ms: f32,
+        (started, finished): (FrameClock, FrameClock),
         cpu_ms: f32,
         gpu_ms: Option<f32>,
+        between_spans: Vec<Span>,
         frame_spans: &[Span],
     ) {
-        // Spans exist only during a capture, which keeps the worst frames whatever the slow threshold is.
-        let detail = (!frame_spans.is_empty()).then(|| TickDetail {
-            cpu_ms: Some(cpu_ms),
-            spans: frame_spans.to_vec(),
-        });
-        let t = self.profile.perf.now();
+        let frame = self.profile.frames.finish(
+            started,
+            finished,
+            cpu_ms,
+            between_spans,
+            frame_spans.to_vec(),
+        );
+        let t = self.profile.perf.at(finished.at);
+        let cpu_ms = frame.as_ref().map_or(cpu_ms, |frame| frame.cpu_ms);
         if self.profile.gpu != GpuSwitch::Off
             && let Some(renderer) = self.renderer.as_mut()
         {
@@ -995,25 +1004,31 @@ impl Game<'_> {
         self.profile.perf.set_connection(connection);
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
-        self.profile.perf.frame_with_gpu(
-            t,
-            wall_ms,
-            cpu_ms,
-            gpu_ms,
-            detail,
-            || WorldCounts {
-                players: self.lan.as_ref().map_or(0, |h| {
-                    h.hub
-                        .guests
-                        .iter()
-                        .filter(|g| g.participates_online())
-                        .count() as u32
-                }),
-                chunks: self.world.chunks.len() as u32,
-                entities,
-            },
-            || gpu_readout(wanted, renderer),
-        );
+        if let Some(frame) = frame {
+            let detail = Some(TickDetail {
+                cpu_ms: Some(frame.cpu_ms),
+                spans: frame.spans,
+            });
+            self.profile.perf.frame_with_gpu(
+                t,
+                frame.wall_ms,
+                frame.cpu_ms,
+                gpu_ms,
+                detail,
+                || WorldCounts {
+                    players: self.lan.as_ref().map_or(0, |h| {
+                        h.hub
+                            .guests
+                            .iter()
+                            .filter(|g| g.participates_online())
+                            .count() as u32
+                    }),
+                    chunks: self.world.chunks.len() as u32,
+                    entities,
+                },
+                || gpu_readout(wanted, renderer),
+            );
+        }
         if !self.profile.perf.capturing() {
             self.profile.gpu = GpuSwitch::Off;
         }
