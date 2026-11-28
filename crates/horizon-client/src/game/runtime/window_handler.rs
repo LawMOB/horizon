@@ -297,6 +297,17 @@ impl Game<'_> {
                 Ok(true) => event_loop.exit(),
                 Ok(false) => {
                     if let Some(window) = &self.window {
+                        #[cfg(target_os = "ios")]
+                        {
+                            let id = window.id();
+                            self.handle_window_event(
+                                event_loop,
+                                id,
+                                WindowEvent::RedrawRequested,
+                                input_trace::InputOrigin::Game,
+                            );
+                        }
+                        #[cfg(not(target_os = "ios"))]
                         window.request_redraw();
                     }
                     // Yield between polls even when disk I/O is slow.
@@ -349,6 +360,26 @@ impl Game<'_> {
             return;
         }
         if let Some(w) = &self.window {
+            #[cfg(target_os = "ios")]
+            {
+                // winit 0.30 routes this UIView's request_redraw through UIKit's
+                // drawRect. Metal already paces get_current_texture; drawing here
+                // keeps acquisition out of that separate UIKit drawing callback.
+                let id = w.id();
+                let flow = event_loop::draw_before_wait(self.ios_active, || {
+                    self.frame_drawn = false;
+                    self.handle_window_event(
+                        event_loop,
+                        id,
+                        WindowEvent::RedrawRequested,
+                        input_trace::InputOrigin::Game,
+                    );
+                    self.frame_drawn
+                });
+                event_loop.set_control_flow(flow);
+                return;
+            }
+            #[cfg(not(target_os = "ios"))]
             if self.options.offscreen {
                 // Offscreen frames don't wait for the window to be drawn: an
                 // occluded window (a locked macOS session) gets no redraws.
@@ -384,6 +415,14 @@ impl Game<'_> {
 
 impl ApplicationHandler for Game<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        {
+            if !std::mem::replace(&mut self.ios_active, true) {
+                self.previous = Instant::now();
+                self.profile.frames.reset();
+            }
+            event_loop.set_control_flow(ControlFlow::Poll);
+        }
         if self.window.is_some() {
             return;
         }
@@ -444,10 +483,20 @@ impl ApplicationHandler for Game<'_> {
         self.apply_settings();
         self.previous = Instant::now();
     }
+    #[cfg(target_os = "ios")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.ios_active = false;
+        self.frame_drawn = false;
+        self.profile.frames.reset();
+        event_loop.set_control_flow(ControlFlow::Wait);
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if matches!(&event, WindowEvent::RedrawRequested)
-            && self.window.as_ref().is_some_and(|w| w.id() == id)
-        {
+        #[cfg(target_os = "ios")]
+        if matches!(&event, WindowEvent::RedrawRequested) {
+            // UIKit may still invalidate the view after a resize or the loading
+            // screen. Only the direct frame in idle drives the game's rendering.
+            return;
         }
         #[cfg(target_os = "ios")]
         if let WindowEvent::Touch(touch) = event {
@@ -529,6 +578,11 @@ impl ApplicationHandler for Game<'_> {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "ios")]
+        if !self.ios_active {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         follow_window_size(self.window.as_deref(), self.renderer.as_mut());
         // Every event-loop pass, drawn or not: a window that stops redrawing (a lost
         // device, an occluded window) must still end after a server crash.
