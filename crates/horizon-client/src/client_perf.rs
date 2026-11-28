@@ -17,13 +17,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+pub mod frame_timing;
 pub mod request;
 
 #[cfg(test)]
 mod tests;
 
 /// A frame this slow enters the slow ring when `HORIZON_SPIKES` names no other threshold.
-pub const SLOW_FRAME_MS: f32 = 50.0;
+pub const SLOW_FRAME_MS: f32 = 20.0;
 
 /// The variables that start a capture with the GPU passes timed: pass timing, and pass timing with its parts.
 pub const ENV_PASS_TIMING: &str = "HORIZON_SHADER_PACK_TIMING";
@@ -111,6 +112,14 @@ impl ClientPerf {
     /// Seconds since the game began, the clock every other time here is on.
     pub fn now(&self) -> f64 {
         self.epoch.elapsed().as_secs_f64()
+    }
+
+    /// A measured frame boundary on the capture clock, before any work to record it.
+    pub fn at(&self, instant: Instant) -> f64 {
+        match instant.checked_duration_since(self.epoch) {
+            Some(after) => after.as_secs_f64(),
+            None => -self.epoch.duration_since(instant).as_secs_f64(),
+        }
     }
 
     pub fn capturing(&self) -> bool {
