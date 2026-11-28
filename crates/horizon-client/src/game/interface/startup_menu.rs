@@ -1608,6 +1608,8 @@ mod tests {
 
     fn loading(receiver: Receiver<LoaderMsg>) -> Loading {
         Loading {
+            #[cfg(target_os = "ios")]
+            ios_active: true,
             window: None,
             renderer: None,
             boot: horizon_client::hud::HudAtlas::boot(),
