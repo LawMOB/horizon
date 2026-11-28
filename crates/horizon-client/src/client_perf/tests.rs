@@ -145,6 +145,131 @@ fn only_a_benchmark_report_can_be_embedded() {
 }
 
 #[test]
+fn slow_frames_keep_the_work_inside_their_completion_interval() {
+    use super::frame_timing::{FrameClock, FrameTiming};
+
+    let base = Instant::now();
+    let stamp = |wall_us, cpu_us| FrameClock {
+        at: base + Duration::from_micros(wall_us),
+        cpu: Some(Duration::from_micros(cpu_us)),
+    };
+    let span = |name, ms, cpu_ms| Span {
+        name,
+        ms,
+        cpu_ms,
+        depth: 0,
+    };
+    let mut frames = FrameTiming::default();
+    let mut perf = ClientPerf::new(SLOW_FRAME_MS);
+    assert!(
+        frames
+            .finish(stamp(0, 0), stamp(3_000, 1_000), 1.0, Vec::new(), Vec::new())
+            .is_none()
+    );
+    // Before capture: 13 ms between redraws plus 20 ms of work, including 17 ms in acquire.
+    let frame = frames
+        .finish(
+            stamp(16_000, 2_000),
+            stamp(36_000, 5_000),
+            3.0,
+            vec![span("frame_limiter", 2.0, 0.1)],
+            vec![span("r_acquire", 17.0, 0.2)],
+        )
+        .unwrap();
+    perf.frame(
+        0.036,
+        frame.wall_ms,
+        frame.cpu_ms,
+        None,
+        Some(TickDetail {
+            cpu_ms: Some(frame.cpu_ms),
+            spans: frame.spans,
+        }),
+        WorldCounts::default,
+    );
+    let scratch = Scratch::new("frame-interval");
+    begin(&mut perf, 0.040, &scratch.0, &no_samples());
+    frames.reset();
+    assert!(
+        frames
+            .finish(
+                stamp(50_000, 6_000),
+                stamp(53_000, 8_000),
+                2.0,
+                Vec::new(),
+                Vec::new(),
+            )
+            .is_none()
+    );
+    let slow = frames
+        .finish(
+            stamp(66_000, 9_000),
+            stamp(86_000, 12_000),
+            3.0,
+            vec![span("frame_limiter", 2.0, 0.1)],
+            vec![span("r_acquire", 17.0, 0.2)],
+        )
+        .unwrap();
+    let normal = frames
+        .finish(
+            stamp(100_000, 13_000),
+            stamp(103_000, 15_000),
+            2.0,
+            Vec::new(),
+            vec![span("geometry", 2.0, 1.5)],
+        )
+        .unwrap();
+    // The following callback's geometry belongs to its own 17 ms interval.
+    assert!((normal.wall_ms - 17.0).abs() < 0.001);
+    assert!((normal.cpu_ms - 3.0).abs() < 0.001);
+    assert!(!normal.spans.iter().any(|s| s.name == "r_acquire"));
+    for (t, frame) in [(0.086, slow), (0.103, normal)] {
+        perf.frame(
+            t,
+            frame.wall_ms,
+            frame.cpu_ms,
+            None,
+            Some(TickDetail {
+                cpu_ms: Some(frame.cpu_ms),
+                spans: frame.spans,
+            }),
+            WorldCounts::default,
+        );
+    }
+    assert!(perf.stop(0.110, R::Normal));
+    let saved = perf.take_saved(true).pop().unwrap().unwrap();
+    let c = read(&saved.path);
+    assert_eq!(c.slow_history.len(), 1);
+    assert_eq!(c.slow.len(), 1);
+    for event in [&c.slow_history[0], &c.slow[0]] {
+        assert!((event.wall_ms - 33.0).abs() < 0.001);
+        assert!((event.cpu_ms - 4.0).abs() < 0.001);
+        let cost = |name| event.top.iter().find(|s| text(&c, s.name) == name).unwrap();
+        assert!((cost("frame_work").wall_ms - 20.0).abs() < 0.001);
+        assert!((cost("frame_between_redraws").wall_ms - 13.0).abs() < 0.001);
+        assert!((cost("frame_between_redraws").cpu_ms - 1.0).abs() < 0.001);
+        assert!((cost("r_acquire").wall_ms - 17.0).abs() < 0.001);
+        assert_eq!(cost("r_acquire").depth, 1);
+        assert!(!event.top.iter().any(|s| text(&c, s.name) == "geometry"));
+    }
+    assert!(c.slow_history[0].t < 0.0);
+    assert!((c.slow[0].t - 0.046).abs() < 1e-6);
+    // A refused render discards its boundary, including a long wait before the next success.
+    frames.reset();
+    assert!(
+        frames
+            .finish(
+                stamp(1_000_000, 16_000),
+                stamp(1_003_000, 18_000),
+                2.0,
+                Vec::new(),
+                Vec::new(),
+            )
+            .is_none()
+    );
+}
+
+#[test]
 fn a_client_capture_reads_back_with_its_frames_marks_and_health() {
     let scratch = Scratch::new("readback");
     let mut perf = ClientPerf::new(SLOW_FRAME_MS);
