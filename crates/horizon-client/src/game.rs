@@ -127,6 +127,7 @@ use window_handler::ClientQuit;
 use self::api_values::TryIntoApi;
 pub(crate) use api_values::{block_jump_factor, block_speed_factor, is_ladder};
 use horizon_client::actions::Action as Mapping;
+use horizon_client::client_perf::frame_timing::FrameClock;
 use horizon_client::spans::{startup, time as span};
 use horizon_client::{
     Result,
@@ -10141,6 +10142,8 @@ impl Game<'_> {
                     self.mapped_key_event(key, event.state == ElementState::Pressed, event.repeat)?;
                 }
                 WindowEvent::RedrawRequested => {
+                    let profile_started = FrameClock::now();
+                    let between_spans = horizon_client::spans::take_raw();
                     horizon_client::spans::time("recover_device", || self.recover_device())?;
                     self.observe_fullscreen();
                     self.sync_ime();
@@ -10195,8 +10198,8 @@ impl Game<'_> {
                     let ticked = Instant::now();
                     let rendered = self.render_and_flip(elapsed)?;
                     self.native_frame_end()?;
-                    // The frame's spans, taken every frame they are recorded so they never
-                    // pile up: the slow-frame line's.
+                    // Close this render's work before the limiter and event-loop gap.
+                    let profile_finished = FrameClock::now();
                     let frame_spans = if horizon_client::spans::recording_here() {
                         horizon_client::spans::take_raw()
                     } else {
@@ -10242,7 +10245,7 @@ impl Game<'_> {
                         self.frame_stats.record_gpu(&r.gpu_times);
                         r.gpu_times.clear();
                     }
-                    self.limit_frame();
+                    horizon_client::spans::time("frame_limiter", || self.limit_frame());
                     let paused = self.pauses_game();
                     if paused != self.pause {
                         let mut cancel = false;
@@ -10307,9 +10310,10 @@ impl Game<'_> {
                         self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
                         if let Some((cpu, gpu)) = perf_times {
                             self.record_perf_frame(
-                                elapsed.as_secs_f32() * 1000.0,
+                                (profile_started, profile_finished),
                                 cpu,
                                 gpu,
+                                between_spans,
                                 &frame_spans,
                             );
                         }
@@ -10369,6 +10373,8 @@ impl Game<'_> {
                             self.client_quit.set(ClientQuit::ShuttingDown);
                             event_loop.exit();
                         }
+                    } else {
+                        self.profile.frames.reset();
                     }
                 }
                 _ => {}
@@ -11175,6 +11181,12 @@ pub(crate) fn run_with(
         options.spikes = Some(dedicated::SLOW_TICK_MS);
     }
     tick_profile::want_spans(tick_profile::SPANS_SPIKES, options.spikes.is_some());
+    // Keep iOS's slow-frame ring useful without launcher environment variables. Only
+    // this window thread records CPU spans; other threads follow their existing switches.
+    #[cfg(target_os = "ios")]
+    if options.execution_role.is_client() {
+        horizon_client::spans::record_cpu_here(true);
+    }
     // A player who allows performance statistics also says what their slow frames spent their
     // time in: this thread, which draws the frames, times its steps (wall time only).
     if options.execution_role.is_client()
