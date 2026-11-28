@@ -17,7 +17,99 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-pub mod frame_timing;
+pub mod frame_timing {
+    //! Client capture intervals end at consecutive render completions. Each interval contains
+    //! the work just rendered and the gap before its redraw, including the previous limiter.
+    use crate::spans::{self, Span};
+    use std::time::{Duration, Instant};
+
+    /// The wall and thread CPU clocks at one boundary on the render thread.
+    #[derive(Clone, Copy)]
+    pub struct FrameClock {
+        pub at: Instant,
+        pub cpu: Option<Duration>,
+    }
+
+    impl FrameClock {
+        pub fn now() -> Self {
+            Self {
+                at: Instant::now(),
+                cpu: spans::thread_cpu(),
+            }
+        }
+    }
+
+    pub struct Frame {
+        pub wall_ms: f32,
+        pub cpu_ms: f32,
+        pub spans: Vec<Span>,
+    }
+
+    /// Only a completed render can start the next interval. A refused frame or a capture
+    /// boundary resets it, so skipped work never gets attributed to the next rendered frame.
+    #[derive(Default)]
+    pub struct FrameTiming {
+        previous: Option<FrameClock>,
+    }
+
+    impl FrameTiming {
+        pub fn reset(&mut self) {
+            self.previous = None;
+        }
+
+        /// The between spans were taken at started, the work spans at finished. Their parent
+        /// spans cover disjoint parts of this interval; children retain their original nesting.
+        /// The first render has no preceding completion, so it establishes the boundary only.
+        pub fn finish(
+            &mut self,
+            started: FrameClock,
+            finished: FrameClock,
+            work_cpu_ms: f32,
+            mut between: Vec<Span>,
+            mut work: Vec<Span>,
+        ) -> Option<Frame> {
+            let previous = self.previous.replace(finished)?;
+            let gap_ms = started
+                .at
+                .saturating_duration_since(previous.at)
+                .as_secs_f32()
+                * 1000.0;
+            let work_ms = finished.at.saturating_duration_since(started.at).as_secs_f32() * 1000.0;
+            let gap_cpu_ms = cpu_ms(previous, started).unwrap_or(gap_ms).min(gap_ms);
+            let work_cpu_ms = cpu_ms(started, finished).unwrap_or(work_cpu_ms).min(work_ms);
+
+            enclose(&mut between, "frame_between_redraws", gap_ms, gap_cpu_ms);
+            enclose(&mut work, "frame_work", work_ms, work_cpu_ms);
+            between.extend(work);
+            Some(Frame {
+                wall_ms: finished
+                    .at
+                    .saturating_duration_since(previous.at)
+                    .as_secs_f32()
+                    * 1000.0,
+                cpu_ms: gap_cpu_ms + work_cpu_ms,
+                spans: between,
+            })
+        }
+    }
+
+    fn cpu_ms(from: FrameClock, to: FrameClock) -> Option<f32> {
+        Some(to.cpu?.checked_sub(from.cpu?)?.as_secs_f32() * 1000.0)
+    }
+
+    /// Spans are stored children first, as spans::take_raw and the capture writer expect.
+    fn enclose(spans: &mut Vec<Span>, name: &'static str, ms: f32, cpu_ms: f32) {
+        for span in spans.iter_mut() {
+            span.depth = span.depth.saturating_add(1);
+        }
+        spans.push(Span {
+            name,
+            ms,
+            cpu_ms,
+            depth: 0,
+        });
+    }
+}
 pub mod request;
 
 #[cfg(test)]
