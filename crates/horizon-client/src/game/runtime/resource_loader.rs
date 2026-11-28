@@ -287,6 +287,8 @@ pub(super) fn run_loading(
     )?;
     let menu = startup_menu::StartupMenu::new(&options, pack_error.as_deref())?;
     let loading = Loading {
+        #[cfg(target_os = "ios")]
+        ios_active: true,
         window: None,
         renderer: None,
         boot: horizon_client::hud::HudAtlas::boot(),
