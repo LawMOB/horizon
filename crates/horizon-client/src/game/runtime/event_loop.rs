@@ -20,6 +20,18 @@ pub(super) fn redraw_flow(frame_drawn: &mut bool, offscreen: bool, now: Instant)
     }
 }
 
+/// iOS's UIKit drawRect callback is a separate drawing schedule from Metal's drawable
+/// availability. Drive one frame before the run loop waits, and use that frame's result
+/// to choose the next wakeup. A refused surface backs off; an inactive app draws nothing.
+#[cfg(any(target_os = "ios", test))]
+pub(super) fn draw_before_wait(active: bool, draw: impl FnOnce() -> bool) -> ControlFlow {
+    if !active {
+        return ControlFlow::Wait;
+    }
+    let mut drawn = draw();
+    redraw_flow(&mut drawn, false, Instant::now())
+}
+
 pub(super) trait EventLoopCtl {
     /// Ends the loop after the current iteration (`ActiveEventLoop::exit`).
     fn exit(&self);
@@ -51,6 +63,36 @@ mod tests {
         );
         frame_drawn = true;
         assert_eq!(redraw_flow(&mut frame_drawn, false, now), ControlFlow::Poll);
+    }
+
+    #[test]
+    fn direct_redraw_draws_once_backs_off_and_stops_while_inactive() {
+        use std::cell::Cell;
+
+        let frames = Cell::new(0);
+        let draw = |available| {
+            frames.set(frames.get() + 1);
+            available
+        };
+        // No UIKit redraw is needed to produce successive frames.
+        for _ in 0..3 {
+            assert_eq!(draw_before_wait(true, || draw(true)), ControlFlow::Poll);
+        }
+        assert_eq!(frames.get(), 3);
+        // A timeout/lost surface must not become an unpaced polling loop.
+        let before = Instant::now();
+        let ControlFlow::WaitUntil(due) = draw_before_wait(true, || draw(false)) else {
+            panic!("a refused frame must back off");
+        };
+        assert!(due >= before + Duration::from_millis(16));
+        // Suspend prevents acquisition, including when an idle callback is already queued.
+        for _ in 0..2 {
+            assert_eq!(draw_before_wait(false, || draw(true)), ControlFlow::Wait);
+        }
+        assert_eq!(frames.get(), 4);
+        // Resume immediately retries the frame without waiting for a UIKit invalidation.
+        assert_eq!(draw_before_wait(true, || draw(true)), ControlFlow::Poll);
+        assert_eq!(frames.get(), 5);
     }
 
     #[test]
