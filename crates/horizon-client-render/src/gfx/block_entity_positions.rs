@@ -1,18 +1,39 @@
 //! Membership and revisions of block entities attached to section meshes.
 use super::*;
+
+/// Relighting often uploads the same membership again. Compare before copying,
+/// and reuse storage when a real block/light-source edit changes the list.
+fn replace_members<T: Clone + PartialEq>(
+    entries: &mut FxHashMap<SectionKey, Vec<T>>,
+    key: SectionKey,
+    values: &[T],
+) -> bool {
+    if values.is_empty() {
+        return entries.remove(&key).is_some();
+    }
+    match entries.entry(key) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(values.to_vec());
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            if entry.get().as_slice() == values {
+                return false;
+            }
+            let kept = entry.get_mut();
+            kept.clear();
+            kept.extend_from_slice(values);
+            true
+        }
+    }
+}
+
 impl Renderer {
     /// What goes with section `key`'s new mesh, before its quads go in: its old mesh is
     /// released. The fade it keeps.
     pub(super) fn before_mesh(&mut self, key: SectionKey, mesh: &MeshFacts) -> Option<Instant> {
         self.occlusion.set(key, mesh.visibility);
-        let changed = if mesh.block_entities.is_empty() {
-            self.block_entities.remove(&key).is_some()
-        } else {
-            let old = self
-                .block_entities
-                .insert(key, mesh.block_entities.to_vec());
-            old.as_deref() != Some(mesh.block_entities)
-        };
+        let changed = replace_members(&mut self.block_entities, key, mesh.block_entities);
         if changed {
             self.block_entity_revision = next_block_entity_revision();
             self.block_entity_membership_revisions
@@ -27,12 +48,7 @@ impl Renderer {
             self.block_entity_section_revisions
                 .insert(key, next_block_entity_revision());
         }
-        let lights_changed = if mesh.lights.is_empty() {
-            self.light_blocks.remove(&key).is_some()
-        } else {
-            let old = self.light_blocks.insert(key, mesh.lights.to_vec());
-            old.as_deref() != Some(mesh.lights)
-        };
+        let lights_changed = replace_members(&mut self.light_blocks, key, mesh.lights);
         if lights_changed {
             self.light_revision += 1;
         }
