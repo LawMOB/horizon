@@ -93,6 +93,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Horizon-iOS
-          path: dist/Horizon-iOS.ipa
+          path: dist/Horizon-jailbreak-ram.ipa
           if-no-files-found: error
           
