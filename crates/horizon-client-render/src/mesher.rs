@@ -2275,7 +2275,9 @@ impl Mesher<'_> {
         let opaque = &scratch.solid_rows;
         let (open, hidden) = row_masks(opaque);
         out.visibility = visibility_rows(&open);
-        if self.leaf_culling.is_interior() {
+        // Opaque leaves are already solid; an interior mask cannot change their quads.
+        let interior_leaves = self.cutout_leaves && self.leaf_culling.is_interior();
+        if interior_leaves {
             scratch
                 .leaf
                 .prepare(self.leaf_culling, pad, &self.tables.info, region, base_y);
@@ -2365,58 +2367,65 @@ impl Mesher<'_> {
                         ],
                         None => [x as f32, y as f32, z as f32],
                     };
-                    let mut visible = [false; 6];
+                    // Crossed plants have no cullface; multipart models may ask for only
+                    // a subset or repeat one. Resolve each requested direction once.
+                    let mut visible = [None; 6];
                     let interior_leaf = state.leaves
-                        && self.leaf_culling.is_interior()
+                        && interior_leaves
                         && scratch.leaf.interior(self.leaf_culling, x, y, z);
-                    for (d, [dx, dy, dz], opposite) in DIRECTIONS {
-                        let neighbor = pad.blocks[(cell as isize + OFFSETS[d as usize]) as usize];
-                        // `should_render_face`'s first test, without its lookups: a
-                        // full occlusion face toward this block hides the face.
-                        if full_faces[neighbor as usize] >> opposite & 1 != 0 {
-                            continue;
-                        }
-                        let other = &info[neighbor as usize];
-                        // LeavesBlock.skipRendering with opaque leaves.
-                        let opaque_leaves = !self.cutout_leaves && state.leaves && other.leaves;
-                        // Opaque Ice: faces between two ice blocks are hidden, as they are
-                        // between two opaque blocks.
-                        let opaque_ice = self.opaque_ice && state.opaque_ice && other.opaque_ice;
-                        let culled_leaf = match self.leaf_culling {
-                            LeafCullingMode::Hollow | LeafCullingMode::Hidden => {
-                                state.leaves
-                                    && other.leaves
-                                    && leaf_culling::in_section(x + dx, y + dy, z + dz)
-                                    && (self.leaf_culling == LeafCullingMode::Hollow
-                                        || leaf_culling::backed(
-                                            pad,
-                                            info,
-                                            region,
-                                            base_y,
-                                            [x + 2 * dx, y + 2 * dy, z + 2 * dz],
-                                        ))
-                            }
-                            _ => false,
-                        };
-                        visible[d as usize] = !opaque_leaves
-                            && !opaque_ice
-                            && !culled_leaf
-                            && self
-                                .visibility
-                                .should_render_face(
-                                    BlockStateId(id),
-                                    BlockStateId(neighbor),
-                                    d,
-                                    true,
-                                )
-                                .unwrap_or(true);
-                    }
                     let connected = &self.render.connected;
                     let start = [out.solid.len(), out.translucent.len()];
                     for model in &models {
                         for face in &model.faces {
-                            if face.quad.cull.is_some_and(|d| !visible[d as usize]) {
-                                continue;
+                            if let Some(d) = face.quad.cull {
+                                let shown = visible[d as usize].get_or_insert_with(|| {
+                                    let (_, [dx, dy, dz], opposite) = DIRECTIONS[d as usize];
+                                    let neighbor =
+                                        pad.blocks[(cell as isize + OFFSETS[d as usize]) as usize];
+                                    if full_faces[neighbor as usize] >> opposite & 1 != 0 {
+                                        return false;
+                                    }
+                                    let other = &info[neighbor as usize];
+                                    // Opaque leaves and ice already hide their shared faces.
+                                    if !self.cutout_leaves && state.leaves && other.leaves
+                                        || self.opaque_ice && state.opaque_ice && other.opaque_ice
+                                    {
+                                        return false;
+                                    }
+                                    let culled_leaf = match self.leaf_culling {
+                                        LeafCullingMode::Hollow | LeafCullingMode::Hidden => {
+                                            state.leaves
+                                                && other.leaves
+                                                && leaf_culling::in_section(
+                                                    x + dx,
+                                                    y + dy,
+                                                    z + dz,
+                                                )
+                                                && (self.leaf_culling == LeafCullingMode::Hollow
+                                                    || leaf_culling::backed(
+                                                        pad,
+                                                        info,
+                                                        region,
+                                                        base_y,
+                                                        [x + 2 * dx, y + 2 * dy, z + 2 * dz],
+                                                    ))
+                                        }
+                                        _ => false,
+                                    };
+                                    !culled_leaf
+                                        && self
+                                            .visibility
+                                            .should_render_face(
+                                                BlockStateId(id),
+                                                BlockStateId(neighbor),
+                                                d,
+                                                true,
+                                            )
+                                            .unwrap_or(true)
+                                });
+                                if !*shown {
+                                    continue;
+                                }
                             }
                             // A pane's top and bottom strips between stacked panes, with
                             // connected textures.
