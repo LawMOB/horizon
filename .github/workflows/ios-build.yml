@@ -4,8 +4,14 @@ on:
   push:
     branches:
       - ios-port
-    paths-ignore:
+    paths:
       - ".github/workflows/ios-build.yml"
+      - "native-mods/**"
+      - "tools/ci/ios_native_mods.py"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "packaging/ios/**"
   workflow_dispatch:
 
 concurrency:
@@ -17,26 +23,75 @@ permissions:
 
 jobs:
   ipa:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate native mods
+        run: |
+          set -o pipefail
+          python3 tools/ci/ios_native_mods.py prepare \
+            --root "$GITHUB_WORKSPACE" \
+            --out "$RUNNER_TEMP/native-mods-incoming" \
+            --env "$RUNNER_TEMP/native-mods.env" \
+            2>&1 | tee native-mods-build.log
+          cat "$RUNNER_TEMP/native-mods.env" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
           key: ios
+      - name: Install pinned horizon-mixins
+        if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
+        run: |
+          set -euo pipefail
+          cargo install --locked \
+            --git https://github.com/horizon-rust/horizon-mixins \
+            --rev "$NATIVE_MODS_MIXINS" \
+            --root "$RUNNER_TEMP/horizon-mixins" \
+            horizon-mixins-cli 2>&1 | tee -a native-mods-build.log
+      - name: Apply native mods
+        if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/horizon-mixins/bin/horizon-mixins" apply \
+            --workspace "$GITHUB_WORKSPACE" \
+            --mods "$RUNNER_TEMP/native-mods-incoming" \
+            --out "$RUNNER_TEMP/horizon-native-stage" \
+            2>&1 | tee -a native-mods-build.log
+          echo "HORIZON_BUILD_ROOT=$RUNNER_TEMP/horizon-native-stage" >> "$GITHUB_ENV"
       - name: Build
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-        run: cargo build --locked --profile ios --target aarch64-apple-ios -p horizon-game --bin horizon-client --no-default-features --features audio,horizon-extras
+        run: |
+          set -euo pipefail
+          build_root="${HORIZON_BUILD_ROOT:-$GITHUB_WORKSPACE}"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build \
+            --locked \
+            --manifest-path "$build_root/Cargo.toml" \
+            --profile ios \
+            --target aarch64-apple-ios \
+            -p horizon-game \
+            --bin horizon-client \
+            --no-default-features \
+            --features audio,horizon-extras 2>&1 | tee -a native-mods-build.log
+      - name: Upload native mod diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-native-mod-diagnostics
+          path: native-mods-build.log
+          if-no-files-found: ignore
       - name: Package
         env:
           IOS_PROFILE: jailbreak-ram
-        run: bash packaging/ios/package.sh target/aarch64-apple-ios/ios/horizon-client "$(sed -n 's/^version = "\(.*\)"/\1/p' crates/horizon-client/Cargo.toml | head -1)" dist
+        run: bash packaging/ios/package.sh target/aarch64-apple-ios/ios/horizon-client "$(sed -n 's/^version = \"\(.*\)\"/\1/p' crates/horizon-client/Cargo.toml | head -1)" dist
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-ios
-          path: dist/Horizon-jailbreak-ram.ipa
+          name: Horizon-iOS
+          path: dist/Horizon-iOS.ipa
           if-no-files-found: error
