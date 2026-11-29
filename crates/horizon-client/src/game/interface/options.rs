@@ -1,6 +1,8 @@
 //! The options screens bound to the game: drawing, input, applying settings
 //! (video, sound, chat, font, language) and the F11 fullscreen toggle.
 use super::{Game, ResizeState, Screen};
+#[cfg(target_os = "ios")]
+use horizon_client::graphics::FrameGeneration;
 use horizon_client::{
     Result,
     hdr_calibration::WindowState,
@@ -808,6 +810,24 @@ impl Game<'_> {
             return;
         }
         let limit = self.framerate_limit();
+        #[cfg(target_os = "ios")]
+        if !self.options.offscreen
+            && self.settings.horizon.frame_generation == FrameGeneration::Off
+            && self.renderer.as_ref().is_some_and(|renderer| {
+                ios_display_paces(
+                    renderer.config.present_mode,
+                    self.window
+                        .as_ref()
+                        .and_then(|window| window.current_monitor()?.refresh_rate_millihertz()),
+                    limit,
+                )
+            })
+        {
+            // As in splitscreen, FIFO already paces a cap at or above refresh.
+            // A second completion-based wait can move the next acquire past a
+            // refresh. Lower caps, unknown displays and offscreen keep the limiter.
+            return;
+        }
         match self.settings.horizon.pacing {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)
@@ -834,6 +854,20 @@ impl Game<'_> {
             r.fullbright = self.settings.extras.fullbright && !held;
         }
     }
+}
+
+/// Whether the native iOS surface already enforces this frame cap. Use the
+/// configured mode, not the vsync preference: Metal can fall back to FIFO.
+#[cfg(any(target_os = "ios", test))]
+fn ios_display_paces(
+    mode: wgpu::PresentMode,
+    refresh_millihertz: Option<u32>,
+    limit: i32,
+) -> bool {
+    mode == wgpu::PresentMode::Fifo
+        && refresh_millihertz.is_some_and(|refresh| {
+            refresh > 0 && i64::from(limit) * 1000 >= i64::from(refresh)
+        })
 }
 
 /// Fullbright is held off on another's server, where it would light what the server shows
@@ -876,6 +910,37 @@ fn windowed_again(w: &winit::window::Window) {
             at.x + (screen.width.saturating_sub(small.width) / 2) as i32,
             at.y + (screen.height.saturating_sub(small.height) / 2) as i32,
         ));
+    }
+}
+
+#[cfg(test)]
+mod ios_pacing_tests {
+    use super::ios_display_paces;
+    use wgpu::PresentMode::{Fifo, FifoRelaxed, Immediate, Mailbox};
+
+    #[test]
+    fn ios_fifo_uses_one_pacer_and_keeps_lower_caps() {
+        for (mode, refresh, cap, expected) in [
+            (Fifo, Some(60_000), 60, true),
+            (Fifo, Some(59_940), 60, true),
+            (Fifo, Some(60_000), 120, true),
+            (Fifo, Some(120_000), 120, true),
+            (Fifo, Some(120_000), 60, false),
+            (Fifo, Some(60_000), 30, false),
+            (Fifo, Some(60_000), 59, false),
+            (Fifo, None, 60, false),
+            (Fifo, Some(0), 60, false),
+            (Fifo, Some(60_000), -1, false),
+            (Immediate, Some(60_000), 60, false),
+            (Mailbox, Some(60_000), 60, false),
+            (FifoRelaxed, Some(60_000), 60, false),
+        ] {
+            assert_eq!(
+                ios_display_paces(mode, refresh, cap),
+                expected,
+                "mode {mode:?}, refresh {refresh:?}, cap {cap}",
+            );
+        }
     }
 }
 
