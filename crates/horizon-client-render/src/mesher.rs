@@ -2379,7 +2379,7 @@ impl Mesher<'_> {
                         for face in &model.faces {
                             if let Some(d) = face.quad.cull {
                                 let shown = visible[d as usize].get_or_insert_with(|| {
-                                    let (_, [dx, dy, dz], opposite) = DIRECTIONS[d as usize];
+                                    let (direction, [dx, dy, dz], opposite) = DIRECTIONS[d as usize];
                                     let neighbor =
                                         pad.blocks[(cell as isize + OFFSETS[d as usize]) as usize];
                                     if full_faces[neighbor as usize] >> opposite & 1 != 0 {
@@ -2418,7 +2418,7 @@ impl Mesher<'_> {
                                             .should_render_face(
                                                 BlockStateId(id),
                                                 BlockStateId(neighbor),
-                                                d,
+                                                direction,
                                                 true,
                                             )
                                             .unwrap_or(true)
