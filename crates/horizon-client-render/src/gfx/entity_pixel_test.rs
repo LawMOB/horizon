@@ -804,7 +804,7 @@ mod instance_run {
 mod entity_model_pixels {
     use super::*;
 
-    fn cube(overlay: u32, texture_alpha: u8, vertex_alpha: u8, cull: bool) -> Vec<Vertex> {
+    fn cube(overlay: u32, _texture_alpha: u8, vertex_alpha: u8, cull: bool) -> Vec<Vertex> {
         let (a, b, z0, z1) = (-0.8, 0.8, -0.3, 0.7);
         let faces = [
             [[a, a, z1], [b, a, z1], [b, b, z1], [a, b, z1]],
@@ -821,6 +821,38 @@ mod entity_model_pixels {
             pos, uv: [0.5; 2], layer, color: alpha, light: 0xf0f0,
             normal: [0, 127, 0, w], glint_uv: [0.0; 2],
         }).collect()
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn generic_entity_culling_keeps_two_sided_models() {
+        for (cull, front, visible) in [
+            (false, true, true),
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let mut vertices = cube(0, 255, 255, cull);
+            vertices.truncate(4);
+            if !front {
+                vertices.reverse();
+            }
+            let pixels = render_entry(
+                &vertices,
+                [4, 4],
+                &[255; 4 * 4 * 4],
+                Mat4::IDENTITY,
+                false,
+                false,
+            )
+            .expect("generic entity culling pixels");
+            let drawn = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
+            assert_eq!(drawn, visible, "cull {cull}, front {front}");
+        }
     }
 
     #[test]
