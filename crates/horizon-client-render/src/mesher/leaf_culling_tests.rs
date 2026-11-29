@@ -69,14 +69,8 @@ fn leaf_cube(f: &Fixture, min: i32, max: i32, base: i32, name: &str) -> Chunk {
     chunk
 }
 
-fn mesh(
-    f: &Fixture,
-    _chunk: &Chunk,
-    region: [[Option<&Chunk>; 3]; 3],
-    sy: i32,
-    mode: LeafCullingMode,
-) -> SectionMesh {
-    let mut mesher = Mesher {
+fn mesher(f: &Fixture, mode: LeafCullingMode) -> Mesher<'_> {
+    Mesher {
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,
@@ -96,8 +90,17 @@ fn mesh(
         leaf_culling: mode,
         hidden_states: &[],
         part_tables: Default::default(),
-    };
-    mesher.mesh(&region, sy)
+    }
+}
+
+fn mesh(
+    f: &Fixture,
+    _chunk: &Chunk,
+    region: [[Option<&Chunk>; 3]; 3],
+    sy: i32,
+    mode: LeafCullingMode,
+) -> SectionMesh {
+    mesher(f, mode).mesh(&region, sy)
 }
 
 fn around(chunk: &Chunk) -> [[Option<&Chunk>; 3]; 3] {
@@ -350,4 +353,74 @@ fn a_hidden_state_draws_nothing_and_shows_its_neighbours_face() {
     );
     hidden[dirt as usize] = true;
     assert_eq!(faces(&hidden), 0);
+}
+
+#[test]
+#[ignore = "daily"]
+fn opaque_leaves_keep_the_same_mesh_across_modes_and_reused_scratch() {
+    let f = fixture();
+    let chunk = leaf_cube(&f, 5, 9, BASE, "minecraft:oak_leaves");
+    let region = around(&chunk);
+    let mut mesher = mesher(&f, LeafCullingMode::SolidAggressive);
+    let mut scratch = MeshScratch::default();
+    let mut reused = mesher.mesh_reusing(&region, 0, SectionMesh::default(), &mut scratch);
+    assert_eq!(quads(&reused), (486, 264));
+
+    mesher.cutout_leaves = false;
+    mesher.leaf_culling = LeafCullingMode::Off;
+    let expected = mesher.mesh(&region, 0);
+    assert_eq!(quads(&expected), (150, 0));
+    for mode in LeafCullingMode::ALL {
+        mesher.leaf_culling = mode;
+        reused = mesher.mesh_reusing(&region, 0, reused, &mut scratch);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&expected.solid),
+            bytemuck::cast_slice::<_, u8>(&reused.solid),
+            "opaque leaves in {mode:?}"
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&expected.translucent),
+            bytemuck::cast_slice::<_, u8>(&reused.translucent),
+            "opaque leaves in {mode:?}"
+        );
+        assert_eq!(expected.visibility, reused.visibility);
+        assert_eq!(expected.block_entities, reused.block_entities);
+        assert_eq!(expected.lights, reused.lights);
+    }
+
+    // The worker may return to fancy leaves after skipping the mask for fast leaves.
+    mesher.cutout_leaves = true;
+    mesher.leaf_culling = LeafCullingMode::SolidAggressive;
+    reused = mesher.mesh_reusing(&region, 0, reused, &mut scratch);
+    assert_eq!(quads(&reused), (486, 264));
+}
+
+#[test]
+#[ignore = "daily"]
+fn crossed_grass_keeps_its_unculled_faces_beside_opaque_blocks() {
+    let f = fixture();
+    let mut chunk = Chunk::empty(0, 0);
+    let (x, y, z) = (8, BASE + 2, 8);
+    chunk.set(x, y, z, state(&f, "minecraft:short_grass"));
+    let alone = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::Off);
+    // Two crossed, double-sided planes: none of their four quads has a cullface.
+    assert_eq!(alone.solid.len(), 16);
+    let layer = alone.solid[0].layer;
+    let stone = state(&f, "minecraft:stone");
+    for (direction, [dx, dy, dz], _) in DIRECTIONS {
+        if direction != Direction::Up {
+            chunk.set(x + dx, y + dy, z + dz, stone);
+        }
+    }
+    let surrounded = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::Off);
+    let grass: Vec<_> = surrounded
+        .solid
+        .iter()
+        .copied()
+        .filter(|vertex| vertex.layer == layer)
+        .collect();
+    assert_eq!(
+        bytemuck::cast_slice::<_, u8>(&alone.solid),
+        bytemuck::cast_slice::<_, u8>(&grass)
+    );
 }
