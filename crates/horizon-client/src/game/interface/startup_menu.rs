@@ -1150,6 +1150,16 @@ impl Loading {
         event_loop: &dyn EventLoopCtl,
         event: WindowEvent,
     ) -> Result<()> {
+        if self.showing_startup_progress()
+            && !matches!(
+                &event,
+                WindowEvent::CloseRequested
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::RedrawRequested
+            )
+        {
+            return Ok(());
+        }
         if let WindowEvent::KeyboardInput { event, .. } = &event
             && let PhysicalKey::Code(key) = event.physical_key
         {
@@ -1429,7 +1439,7 @@ impl Loading {
                 title.focused_button = None;
             }
         }
-        if self.menu.pending.is_some() {
+        if self.menu.pending.is_some() || self.showing_startup_progress() {
             horizon_client::level_loading::draw_loading_overlay(
                 batch,
                 &gui.atlas,
@@ -1855,14 +1865,16 @@ mod tests {
     }
 
     #[test]
-    fn the_world_renderer_waits_for_the_first_title_frame() {
+    fn the_handoff_waits_for_an_early_title_frame_only_on_desktop() {
         let (_send, receiver) = std::sync::mpsc::channel();
         let mut loading = loading(receiver);
         // No menu bundle yet: nothing to wait for.
         assert!(loading.ready_for_handoff());
-        // The title artwork is up but no frame of it was presented.
+        assert_eq!(loading.showing_startup_progress(), cfg!(target_os = "ios"));
+        // Desktop presents its early title first. iOS stays on progress and
+        // does not delay the final renderer/audio handoff for a title frame.
         loading.ui_at = Some(Instant::now());
-        assert!(!loading.ready_for_handoff());
+        assert_eq!(loading.ready_for_handoff(), cfg!(target_os = "ios"));
         loading.title_drawn = true;
         assert!(loading.ready_for_handoff());
         // A window never asked to redraw doesn't hold the start for long.
@@ -1951,6 +1963,7 @@ mod tests {
         loading.gui = Some(gui(&root));
         loading.menu.pending = Some(PendingWorldEntry::StudioReplay(root));
         loading.show_startup_resource_error("missing entity-models.json");
+        assert!(!loading.showing_startup_progress());
         assert!(loading.menu.pending.is_none());
         assert!(loading.menu.options_open);
         assert_eq!(
