@@ -825,6 +825,38 @@ mod entity_model_pixels {
 
     #[test]
     #[ignore = "daily"]
+    fn unlit_geometry_keeps_its_texel_while_models_use_the_lightmap() {
+        for (overlay, expected) in [
+            (0_u32, [64_u8, 48, 192]),
+            (2, [128, 64, 192]),
+            (6, [128, 64, 192]),
+        ] {
+            let mut vertices = cube(overlay, 255, 255, false);
+            vertices.truncate(4);
+            for vertex in &mut vertices {
+                vertex.normal = [0; 4];
+            }
+            let atlas = [128, 64, 192, 255].repeat(16);
+            let pixels = render_entry(
+                &vertices,
+                [4, 4],
+                &atlas,
+                Mat4::IDENTITY,
+                false,
+                false,
+            )
+            .expect("lit and unlit entity pixels");
+            let at = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+            let center = &pixels[at..at + 4];
+            for (&channel, expected) in center.iter().take(3).zip(expected) {
+                assert!(channel.abs_diff(expected) <= 1, "overlay {overlay}: {center:?}");
+            }
+            assert_eq!(center[3], 255);
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn generic_entity_culling_keeps_two_sided_models() {
         for (cull, front, visible) in [
             (false, true, true),
