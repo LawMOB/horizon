@@ -25,7 +25,7 @@ struct Test {
 }
 @group(0) @binding(0) var<storage, read> tests: array<Test>;
 // Per test: the stamp of the frame whose test saw the box.
-@group(0) @binding(1) var<storage, read_write> results: array<u32>;
+@group(0) @binding(1) var<storage, read_write> results: array<atomic<u32>>;
 // Phase 2's draws, 5 words each, with instance counts of 0 until seen.
 @group(0) @binding(2) var<storage, read_write> phase2: array<u32>;
 // Camera-relative origin of each visible section.
@@ -112,15 +112,22 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
 // The box is seen at this fragment: store the stamp, and give its phase 2
 // draws their instance.
 fn see(t: u32) {
-    if results[t] != params.stamp {
-        results[t] = params.stamp;
-        let test = tests[t].data;
-        for (var k = 0u; k < (test.z & 0xffffu); k++) {
-            phase2[(test.y + k) * 5u + 1u] = 1u;
-        }
-        for (var k = 0u; k < (test.z >> 16u); k++) {
-            phase2[(test.w + k) * 5u + 1u] = 1u;
-        }
+    // Many fragments can see the same box. The stamp is atomic even when
+    // they store the same value; only the first writer enables its draws.
+    if atomicLoad(&results[t]) == params.stamp {
+        return;
+    }
+    if atomicExchange(&results[t], params.stamp) == params.stamp {
+        return;
+    }
+    // Each test owns these draw entries. No other fragment writes them;
+    // phase 2 consumes them only after this render pass finishes.
+    let test = tests[t].data;
+    for (var k = 0u; k < (test.z & 0xffffu); k++) {
+        phase2[(test.y + k) * 5u + 1u] = 1u;
+    }
+    for (var k = 0u; k < (test.z >> 16u); k++) {
+        phase2[(test.w + k) * 5u + 1u] = 1u;
     }
 }
 
