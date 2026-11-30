@@ -61,12 +61,10 @@ impl Game<'_> {
     ) -> (Vec<Vertex>, Option<(glam::Mat4, f32)>) {
         let body_color =
             0x00FF_FFFF | (((1.0 - rain).clamp(0.0, 1.0) * 255.0).round() as u32) << 24;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(8);
         let atlas = &self.gui.atlas;
-        let frame = |angle: f32| {
-            glam::Mat4::from_rotation_y((-90.0f32).to_radians())
-                * glam::Mat4::from_rotation_x(angle.to_radians())
-        };
+        let rotation = glam::Mat4::from_rotation_y((-90.0f32).to_radians());
+        let frame = |angle: f32| rotation * glam::Mat4::from_rotation_x(angle.to_radians());
         let mut body = |name: &str, angle: f32, size: f32, moon: bool| {
             let Some(r) = atlas.sprites.get(name).copied() else {
                 return;
@@ -102,19 +100,18 @@ impl Game<'_> {
             }
         };
         body("environment/celestial/sun", sky.sun_angle, 30.0, false);
-        let phases = [
-            "full_moon",
-            "waning_gibbous",
-            "third_quarter",
-            "waning_crescent",
-            "new_moon",
-            "waxing_crescent",
-            "first_quarter",
-            "waxing_gibbous",
+        const MOON_PHASES: [&str; 8] = [
+            "environment/celestial/moon/full_moon",
+            "environment/celestial/moon/waning_gibbous",
+            "environment/celestial/moon/third_quarter",
+            "environment/celestial/moon/waning_crescent",
+            "environment/celestial/moon/new_moon",
+            "environment/celestial/moon/waxing_crescent",
+            "environment/celestial/moon/first_quarter",
+            "environment/celestial/moon/waxing_gibbous",
         ];
-        let phase = phases[sky.moon_phase as usize];
         body(
-            &format!("environment/celestial/moon/{phase}"),
+            MOON_PHASES[sky.moon_phase as usize],
             sky.moon_angle,
             20.0,
             true,
@@ -496,7 +493,9 @@ impl Game<'_> {
     ) -> Vec<horizon_client::weather::Vertex> {
         use horizon_client::weather;
         let (intensity, _) = self.view_weather(alpha as f32);
-        if intensity <= 0.0 {
+        // The 32x32 direction table supports at most a 15-block radius.
+        let radius = self.settings.weather_radius.clamp(0, 15);
+        if intensity <= 0.0 || radius == 0 {
             return Vec::new();
         }
         let atlas = &self.gui.atlas;
@@ -511,8 +510,6 @@ impl Game<'_> {
             camera.y.floor() as i32,
             camera.z.floor() as i32,
         );
-        // The 32x32 direction table supports at most a 15-block radius.
-        let radius = self.settings.weather_radius.clamp(0, 15);
         let eye = camera.to_array();
         let view = self
             .view_frustum
@@ -520,12 +517,22 @@ impl Game<'_> {
             .filter(|_| self.pack_ids.is_none() && self.native_shaders.picked.is_empty());
         let mut rain = Vec::new();
         let mut snow_vertices = Vec::new();
+        let bottom = cy.saturating_sub(radius);
+        let ceiling = cy.saturating_add(radius);
         // Saturation keeps extreme camera coordinates from overflowing the loop.
         for z in cz.saturating_sub(radius)..=cz.saturating_add(radius) {
             for x in cx.saturating_sub(radius)..=cx.saturating_add(radius) {
+                // A nonempty column stays within this vertical interval. Reject
+                // it before querying its heightmap, biome or light when possible.
+                if let Some(view) = view {
+                    let (lo, hi) = weather::column_bounds(x, bottom, ceiling, z, eye);
+                    if !view.intersects(glam::Vec3::from_array(lo), glam::Vec3::from_array(hi)) {
+                        continue;
+                    }
+                }
                 let top = self.rain_height(x, z);
-                let y0 = cy.saturating_sub(radius).max(top);
-                let y1 = cy.saturating_add(radius).max(top);
+                let y0 = bottom.max(top);
+                let y1 = ceiling.max(top);
                 if y1 == y0 {
                     continue;
                 }
@@ -686,6 +693,31 @@ mod crack_sprite_tests {
                 translucent: classic
             })
         );
+    }
+
+    #[test]
+    fn weather_prequery_bounds_enclose_each_nonempty_column() {
+        use horizon_client::weather;
+
+        for cy in [i32::MIN, -64, 70, 320, i32::MAX] {
+            let eye = [0.25, f64::from(cy) + 0.25, -2.5];
+            for radius in [1_i32, 5, 15] {
+                let bottom = cy.saturating_sub(radius);
+                let ceiling = cy.saturating_add(radius);
+                let (lo, hi) = weather::column_bounds(5, bottom, ceiling, -10, eye);
+                for top in [i32::MIN, bottom, cy, ceiling, i32::MAX] {
+                    let (y0, y1) = (bottom.max(top), ceiling.max(top));
+                    if y0 == y1 {
+                        continue;
+                    }
+                    let (actual_lo, actual_hi) = weather::column_bounds(5, y0, y1, -10, eye);
+                    for axis in 0..3 {
+                        assert!(lo[axis] <= actual_lo[axis]);
+                        assert!(hi[axis] >= actual_hi[axis]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
