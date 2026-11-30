@@ -46,17 +46,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ios-release-official-cgu16-lto-off
-      - name: Install pinned horizon-mixins
+      - name: Download and install pinned horizon-mixins
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
-        env:
-          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           set -euo pipefail
+          mixins_archive="$RUNNER_TEMP/horizon-mixins.tar.gz"
+          mixins_source="$RUNNER_TEMP/horizon-mixins-src"
+          curl --fail --location --retry 3 --retry-delay 2 --show-error \
+            "https://codeload.github.com/horizon-rust/horizon-mixins/tar.gz/$NATIVE_MODS_MIXINS" \
+            --output "$mixins_archive"
+          mkdir -p "$mixins_source"
+          tar -xzf "$mixins_archive" --strip-components=1 -C "$mixins_source"
           cargo install --locked \
-            --git https://github.com/horizon-rust/horizon-mixins \
-            --rev "$NATIVE_MODS_MIXINS" \
+            --path "$mixins_source/crates/horizon-mixins-cli" \
             --root "$RUNNER_TEMP/horizon-mixins" \
-            horizon-mixins-cli 2>&1 | tee -a native-mods-build.log
+            2>&1 | tee -a native-mods-build.log
       - name: Apply native mods
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
