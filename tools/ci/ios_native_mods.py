@@ -156,7 +156,14 @@ def prepare(args: argparse.Namespace) -> int:
         print("No native .hnmod files found in native-mods/; building without native mods.")
         return 0
 
-    source_revision = checkout_revision(root)
+    # The iOS fork may be republished or receive commits that only add build
+    # files/mod bundles. Its Git HEAD is therefore not necessarily the Horizon
+    # source revision against which native mods were built. The workflow passes
+    # the known upstream source baseline explicitly; direct invocations retain
+    # the old HEAD-based fallback.
+    source_revision = args.source_revision or checkout_revision(root)
+    if not REVISION.fullmatch(source_revision):
+        fail(f"invalid configured Horizon source revision {source_revision!r}")
     parsed = [read_bundle(path, args.game) for path in bundles]
     expected_horizon = parsed[0]["horizon"]
     expected_mixins = parsed[0]["mixins"]
@@ -178,10 +185,12 @@ def prepare(args: argparse.Namespace) -> int:
             )
 
     if source_revision != expected_horizon:
+        names = ", ".join(bundle["path"].name for bundle in parsed)
         fail(
-            f"native mod compatibility check failed: bundle(s) require Horizon "
-            f"{expected_horizon}, but this checkout is {source_revision}. "
-            "Use a mod built for this exact Horizon revision."
+            f"native mod compatibility check failed for {names}: require Horizon "
+            f"{expected_horizon}, but this iOS build targets {source_revision}. "
+            "Rebuild/port the mod for this exact Horizon revision; changing only "
+            "horizon-native.json would not update its internal hook targets."
         )
 
     shutil.rmtree(out, ignore_errors=True)
@@ -220,6 +229,10 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     prepare_parser = subparsers.add_parser("prepare")
     prepare_parser.add_argument("--root", required=True)
+    prepare_parser.add_argument(
+        "--source-revision",
+        help="upstream Horizon source revision represented by this iOS checkout",
+    )
     prepare_parser.add_argument("--out", required=True)
     prepare_parser.add_argument("--env", required=True)
     prepare_parser.add_argument("--game", default="26.3")
