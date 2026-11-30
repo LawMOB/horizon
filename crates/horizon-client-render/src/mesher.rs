@@ -2370,6 +2370,10 @@ impl Mesher<'_> {
                     // Crossed plants have no cullface; multipart models may ask for only
                     // a subset or repeat one. Resolve each requested direction once.
                     let mut visible = [None; 6];
+                    // 3D foliage and multipart models often repeat a tint index
+                    // on many faces. Cache the base tint only for this block;
+                    // each quad still applies its own colour and lighting.
+                    let mut tint_cache = None;
                     let interior_leaf = state.leaves
                         && interior_leaves
                         && scratch.leaf.interior(self.leaf_culling, x, y, z);
@@ -2462,6 +2466,7 @@ impl Mesher<'_> {
                                 (id, state),
                                 world,
                                 interior_leaf,
+                                &mut tint_cache,
                             );
                         }
                     }
@@ -2494,6 +2499,7 @@ impl Mesher<'_> {
         (id, state): (u32, &Info),
         world: BlockPos,
         interior_leaf: bool,
+        tint_cache: &mut Option<(i32, Option<u32>)>,
     ) {
         let q = &face.quad;
         // A quad's own light (a model's glowing part) may raise the tier; whether it
@@ -2533,14 +2539,21 @@ impl Mesher<'_> {
             };
             ([lighting::gray(directional); 4], [coords; 4], [1.0f32; 4])
         };
-        let tint = self.tables.tint_at(
-            (id, state),
-            q.tint_index,
-            tints,
-            pos,
-            self.nether_shading,
-            false,
-        );
+        let tint = match *tint_cache {
+            Some((index, tint)) if index == q.tint_index => tint,
+            _ => {
+                let tint = self.tables.tint_at(
+                    (id, state),
+                    q.tint_index,
+                    tints,
+                    pos,
+                    self.nether_shading,
+                    false,
+                );
+                *tint_cache = Some((q.tint_index, tint));
+                tint
+            }
+        };
         let tint = match q.color {
             Some(c) => {
                 let t = tint.unwrap_or(0xFF_FFFF);
