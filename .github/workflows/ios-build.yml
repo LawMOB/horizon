@@ -79,8 +79,32 @@ jobs:
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
           set -euo pipefail
+          mixins_workspace="$RUNNER_TEMP/horizon-native-input"
+          mkdir -p "$mixins_workspace"
+          rsync -a \
+            --exclude=.git/ \
+            --exclude=target/ \
+            --exclude=.local/ \
+            --exclude=.horizon-mixins/ \
+            --exclude=node_modules/ \
+            "$GITHUB_WORKSPACE/" "$mixins_workspace/"
+          if [[ -L "$mixins_workspace/CLAUDE.md" ]]; then
+            claude_target="$(readlink "$mixins_workspace/CLAUDE.md")"
+            if [[ "$claude_target" != "AGENTS.md" || ! -f "$mixins_workspace/AGENTS.md" ]]; then
+              echo "ERROR: unexpected CLAUDE.md symlink target: $claude_target" >&2
+              exit 1
+            fi
+            rm "$mixins_workspace/CLAUDE.md"
+            cp "$mixins_workspace/AGENTS.md" "$mixins_workspace/CLAUDE.md"
+          fi
+          remaining_symlink="$(find "$mixins_workspace" -type l -print -quit)"
+          if [[ -n "$remaining_symlink" ]]; then
+            echo "ERROR: unsupported symlink in temporary workspace: $remaining_symlink" >&2
+            exit 1
+          fi
+          set -euo pipefail
           "$RUNNER_TEMP/horizon-mixins/bin/horizon-mixins" apply \
-            --workspace "$GITHUB_WORKSPACE" \
+            --workspace "$mixins_workspace" \
             --mods "$RUNNER_TEMP/native-mods-incoming" \
             --out "$RUNNER_TEMP/horizon-native-stage" \
             2>&1 | tee -a native-mods-build.log
