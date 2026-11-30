@@ -86,9 +86,8 @@ pub(super) struct Loading {
 /// world renderer anyway (a hidden window may never be asked to redraw).
 pub(super) const TITLE_FRAME_WAIT: Duration = Duration::from_secs(1);
 impl Loading {
-    /// The world renderer is built on the main thread, so building it before
-    /// the title is on the screen holds the title back by that build. Wait for
-    /// one title frame first, unless a world is waiting to open.
+    /// Desktop shows an early title while resources load. iOS keeps a loading
+    /// overlay until the main-thread renderer/audio handoff has completed.
     pub(super) fn ready_for_handoff(&self) -> bool {
         // A failed iOS generation stays on its error dialog until a resource
         // reload replaces it; exit() cannot stop UIKit's event loop.
@@ -105,9 +104,17 @@ impl Loading {
         {
             return false;
         }
+        if cfg!(target_os = "ios") {
+            return true;
+        }
         self.title_drawn
             || self.menu.pending.is_some()
             || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
+    }
+    /// The title must not become interactive before its final renderer and
+    /// audio output exist. Resource failures still expose the recovery menu.
+    pub(super) fn showing_startup_progress(&self) -> bool {
+        cfg!(target_os = "ios") && !matches!(&self.loaded, Some(Err(_)))
     }
     pub(super) fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "ios")]
@@ -401,12 +408,17 @@ impl Loading {
             self.started.elapsed().as_millis()
         );
         let renderer_ms = renderer_at.elapsed().as_millis();
-        // Audio is created on the main thread, after the core is ready.
-        let audio = if !options.execution_role.is_client() {
-            Audio::silent(&loaded.pack.source)
-        } else {
-            Audio::with_device(&loaded.pack.source, &self.settings.sound_device)
-        };
+        // Audio is created on the main thread, after the core is ready. Time
+        // it separately: a late first song does not identify the blocking stage.
+        let audio_at = Instant::now();
+        let audio = startup::time("audio.startup", || {
+            if !options.execution_role.is_client() {
+                Audio::silent(&loaded.pack.source)
+            } else {
+                Audio::with_device(&loaded.pack.source, &self.settings.sound_device)
+            }
+        });
+        let audio_ms = audio_at.elapsed().as_millis();
         // The menu read its language from the prepared root alone (`set_root`) and
         // `load_resources` skips it on this path: read it again with the mods' layers, in the
         // language picked in the menu.
@@ -460,9 +472,10 @@ impl Loading {
         );
         game.settings.save(&Game::options_path());
         log::info!(
-            "Horizon: startup handoff {} ms (renderer {} ms, start_game {} ms)",
+            "Horizon: startup handoff {} ms (renderer {} ms, audio {} ms, start_game {} ms)",
             handoff_at.elapsed().as_millis(),
             renderer_ms,
+            audio_ms,
             game_ms
         );
         Ok(Some(split::Split::new(game)))
