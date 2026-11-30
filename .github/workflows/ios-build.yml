@@ -97,12 +97,12 @@ jobs:
             rm "$mixins_workspace/CLAUDE.md"
             cp "$mixins_workspace/AGENTS.md" "$mixins_workspace/CLAUDE.md"
           fi
+          printf "%s\n" "$NATIVE_MODS_HORIZON" > "$mixins_workspace/.horizon-revision"
           remaining_symlink="$(find "$mixins_workspace" -type l -print -quit)"
           if [[ -n "$remaining_symlink" ]]; then
             echo "ERROR: unsupported symlink in temporary workspace: $remaining_symlink" >&2
             exit 1
           fi
-          set -euo pipefail
           "$RUNNER_TEMP/horizon-mixins/bin/horizon-mixins" apply \
             --workspace "$mixins_workspace" \
             --mods "$RUNNER_TEMP/native-mods-incoming" \
