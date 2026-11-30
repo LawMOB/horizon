@@ -48,6 +48,8 @@ jobs:
           key: ios-release-official-cgu16-lto-off
       - name: Install pinned horizon-mixins
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
         run: |
           set -euo pipefail
           cargo install --locked \
