@@ -834,9 +834,186 @@ mod tests {
             ),
         ] {
             let module = naga::front::wgsl::parse_str(&source(depth_test)).unwrap();
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), capabilities)
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{depth_test:?}: {e:?}"));
+            if depth_test == DepthTest::InShader {
+                // Metal takes the shader depth test and its atomic result stamp.
+                for (stage, entry) in [
+                    (naga::ShaderStage::Vertex, "vs_box"),
+                    (naga::ShaderStage::Fragment, "fs_box"),
+                ] {
+                    let (_, translated) = naga::back::msl::write_string(
+                        &module,
+                        &info,
+                        &naga::back::msl::Options {
+                            fake_missing_bindings: true,
+                            ..Default::default()
+                        },
+                        &naga::back::msl::PipelineOptions {
+                            entry_point: Some((stage, entry.to_owned())),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{entry}: {e}"));
+                    for name in translated.entry_point_names {
+                        name.unwrap_or_else(|e| panic!("{entry}: {e:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Overlapping fragments must enable every draw of a visible box, while
+    /// hidden boxes stay disabled across frames that reuse the result slots.
+    #[test]
+    fn shader_occlusion_enables_complete_visible_runs_across_frames() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+            return;
+        };
+        if !adapter.get_downlevel_capabilities().flags.contains(
+            wgpu::DownlevelFlags::VERTEX_STORAGE
+                | wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE,
+        ) {
+            eprintln!("skipped: the adapter lacks writable fragment storage");
+            return;
+        }
+        let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+        let mut cull = Cull::new(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            DepthTest::InShader,
+        )
+        .expect("the shader depth-test pipeline");
+        cull.always = true;
+        // Orthographic clip depth is 1 + z / 20. The first two boxes have
+        // nearest depths 0.5 and 0.2. The large and near boxes count as seen.
+        let mut projection = glam::Mat4::from_scale(glam::Vec3::splat(0.05));
+        projection.w_axis.z = 1.0;
+        let bounds = [
+            [[-8.0, -8.0, -12.0], [8.0, 8.0, -10.0]],
+            [[-8.0, -8.0, -18.0], [8.0, 8.0, -16.0]],
+            [[-18.0, -18.0, -12.0], [18.0, 18.0, -10.0]],
+            [[-0.1; 3], [0.1; 3]],
+        ];
+        let origins = buffer(&device, "Test origins", 16, TESTS_USAGE);
+        queue.write_buffer(&origins, 0, bytemuck::cast_slice(&[0.0f32; 4]));
+        let globals = buffer(
+            &device,
+            "Test projection",
+            64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        queue.write_buffer(
+            &globals,
+            0,
+            bytemuck::cast_slice(&projection.to_cols_array()),
+        );
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Occlusion test depth"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth = depth.create_view(&Default::default());
+        cull.bind_depth(&device, &depth);
+        // Add readback usage only in this test. The first/last commands are
+        // guards, and each box owns two draws in one pass and three in the other.
+        let commands = bounds.len() * 5 + 2;
+        cull.phase2_capacity = commands as u64;
+        cull.phase2 = buffer(
+            &device,
+            "Readable phase 2",
+            commands as u64 * WORDS,
+            PHASE2_USAGE | wgpu::BufferUsages::COPY_SRC,
+        );
+        for (clear, visible) in [
+            (0.3, [true, false, true, true]),
+            (0.6, [false, false, true, true]),
+            (0.0, [true; 4]),
+        ] {
+            assert!(cull.begin(&device));
+            let mut draws = vec![[6u32, 0, 0, 0, 0]; commands];
+            draws[0] = [6, 77, 1, 2, 3];
+            draws[commands - 1] = [6, 88, 4, 5, 6];
+            for (i, bounds) in bounds.iter().enumerate() {
+                let first = 1 + i * 5;
+                for k in 0..5 {
+                    draws[first + k] = [
+                        6 * (k + 1) as u32,
+                        0,
+                        k as u32,
+                        10 + i as u32,
+                        i as u32,
+                    ];
+                }
+                let test = cull.deferred(0, i as u32, 5, 90, *bounds).unwrap();
+                cull.place(test, 0, first as u32, 2);
+                cull.place(test, 1, first as u32 + 2, 3);
+            }
+            let mut expected = draws.clone();
+            for (i, seen) in visible.into_iter().enumerate() {
+                for draw in &mut expected[1 + i * 5..1 + (i + 1) * 5] {
+                    draw[1] = u32::from(seen);
+                }
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Occlusion test clear"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            let mut uploads = super::super::upload::Uploads::new(&device);
+            cull.upload(
+                &device,
+                &mut uploads,
+                &mut encoder,
+                &draws,
+                &origins,
+                &globals,
+            );
+            cull.test_pass(&mut encoder, None);
+            let result_bytes = bounds.len() as u64 * 4;
+            let draw_bytes = commands as u64 * WORDS;
+            let read = buffer(
+                &device,
+                "Occlusion results",
+                result_bytes + draw_bytes,
+                READBACK_USAGE,
+            );
+            encoder.copy_buffer_to_buffer(&cull.results, 0, &read, 0, result_bytes);
+            encoder.copy_buffer_to_buffer(&cull.phase2, 0, &read, result_bytes, draw_bytes);
+            uploads.finish(&encoder);
+            queue.submit([encoder.finish()]);
+            read.slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = read.slice(..).get_mapped_range().unwrap();
+            let results: Vec<u32> = bytemuck::pod_collect_to_vec(&data[..result_bytes as usize]);
+            for (i, seen) in visible.into_iter().enumerate() {
+                assert_eq!(results[i] == cull.stamp, seen, "depth {clear}, box {i}");
+            }
+            let got: Vec<[u32; 5]> = bytemuck::pod_collect_to_vec(&data[result_bytes as usize..]);
+            assert_eq!(got, expected, "complete draw commands at depth {clear}");
         }
     }
 
