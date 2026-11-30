@@ -44,7 +44,7 @@ jobs:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ios
+          key: ios-release-official-cgu16-lto-off
       - name: Install pinned horizon-mixins
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
@@ -64,19 +64,22 @@ jobs:
             --out "$RUNNER_TEMP/horizon-native-stage" \
             2>&1 | tee -a native-mods-build.log
           echo "HORIZON_BUILD_ROOT=$RUNNER_TEMP/horizon-native-stage" >> "$GITHUB_ENV"
-      - name: Build
+      - name: Build official game (release)
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_INCREMENTAL: "0"
         run: |
           set -euo pipefail
           build_root="${HORIZON_BUILD_ROOT:-$GITHUB_WORKSPACE}"
           CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build \
             --locked \
             --manifest-path "$build_root/Cargo.toml" \
-            --profile ios \
+            --release \
             --target aarch64-apple-ios \
-            -p horizon-game \
-            --bin horizon-client \
+            -p horizon-official \
+            --bin horizon-official \
             --no-default-features \
             --features audio,horizon-extras 2>&1 | tee -a native-mods-build.log
       - name: Upload native mod diagnostics
@@ -86,12 +89,12 @@ jobs:
           name: ios-native-mod-diagnostics
           path: native-mods-build.log
           if-no-files-found: ignore
-      - name: Package
+      - name: Package for TrollStore Lite (jailbreak RAM)
         env:
           IOS_PROFILE: jailbreak-ram
-        run: bash packaging/ios/package.sh target/aarch64-apple-ios/ios/horizon-client "$(sed -n 's/^version = \"\(.*\)\"/\1/p' crates/horizon-client/Cargo.toml | head -1)" dist
+        run: bash packaging/ios/package.sh target/aarch64-apple-ios/release/horizon-official "$(sed -n 's/^version = \"\(.*\)\"/\1/p' crates/horizon-official/Cargo.toml | head -1)" dist
       - uses: actions/upload-artifact@v4
         with:
-          name: Horizon-iOS
+          name: Horizon-ios
           path: dist/Horizon-jailbreak-ram.ipa
           if-no-files-found: error
