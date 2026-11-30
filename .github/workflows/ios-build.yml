@@ -32,9 +32,10 @@ jobs:
           python-version: "3.12"
       - name: Validate native mods
         run: |
-          set -o pipefail
+          set -euo pipefail
           python3 tools/ci/ios_native_mods.py prepare \
             --root "$GITHUB_WORKSPACE" \
+            --source-revision 5b03907f8377206a4a750769c43d71ed97a546af \
             --out "$RUNNER_TEMP/native-mods-incoming" \
             --env "$RUNNER_TEMP/native-mods.env" \
             2>&1 | tee native-mods-build.log
@@ -57,7 +58,7 @@ jobs:
       - name: Apply native mods
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           "$RUNNER_TEMP/horizon-mixins/bin/horizon-mixins" apply \
             --workspace "$GITHUB_WORKSPACE" \
             --mods "$RUNNER_TEMP/native-mods-incoming" \
