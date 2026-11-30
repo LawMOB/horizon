@@ -89,7 +89,7 @@ jobs:
           name: ios-native-mod-diagnostics
           path: native-mods-build.log
           if-no-files-found: ignore
-      - name: Package for TrollStore Lite (jailbreak RAM)
+      - name: Package
         env:
           IOS_PROFILE: jailbreak-ram
         run: bash packaging/ios/package.sh target/aarch64-apple-ios/release/horizon-official "$(sed -n 's/^version = \"\(.*\)\"/\1/p' crates/horizon-official/Cargo.toml | head -1)" dist
