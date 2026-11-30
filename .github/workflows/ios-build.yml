@@ -46,21 +46,35 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ios-release-official-cgu16-lto-off
-      - name: Download and install pinned horizon-mixins
+      - name: Build pinned horizon-mixins from local source
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
           set -euo pipefail
-          mixins_archive="$RUNNER_TEMP/horizon-mixins.tar.gz"
-          mixins_source="$RUNNER_TEMP/horizon-mixins-src"
-          curl --fail --location --retry 3 --retry-delay 2 --show-error \
-            "https://codeload.github.com/horizon-rust/horizon-mixins/tar.gz/$NATIVE_MODS_MIXINS" \
-            --output "$mixins_archive"
-          mkdir -p "$mixins_source"
-          tar -xzf "$mixins_archive" --strip-components=1 -C "$mixins_source"
-          cargo install --locked \
-            --path "$mixins_source/crates/horizon-mixins-cli" \
-            --root "$RUNNER_TEMP/horizon-mixins" \
-            2>&1 | tee -a native-mods-build.log
+          expected_mixins="e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
+          if [[ "$NATIVE_MODS_MIXINS" != "$expected_mixins" ]]; then
+            echo "ERROR: bundled horizon-mixins source supports $expected_mixins, but the mod requires $NATIVE_MODS_MIXINS" >&2
+            exit 1
+          fi
+          mixins_archive="$GITHUB_WORKSPACE/native-mods/horizon-mixins-e59da9094f0c-patched-52eaeef7cac1-src.tar.gz"
+          mixins_source="$RUNNER_TEMP/horizon-mixins-e59da9094f0c-patched-52eaeef7cac1"
+          if [[ ! -f "$mixins_archive" ]]; then
+            echo "ERROR: bundled horizon-mixins source archive not found at $mixins_archive" >&2
+            exit 1
+          fi
+          tar -xzf "$mixins_archive" -C "$RUNNER_TEMP"
+          if [[ ! -f "$mixins_source/Cargo.toml" ]]; then
+            echo "ERROR: bundled horizon-mixins source not found at $mixins_source" >&2
+            exit 1
+          fi
+          (
+            cd "$mixins_source"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/horizon-mixins-target" \
+              cargo +1.95.0 build --locked --release -p horizon-mixins-cli
+          ) 2>&1 | tee -a native-mods-build.log
+          mkdir -p "$RUNNER_TEMP/horizon-mixins/bin"
+          cp "$RUNNER_TEMP/horizon-mixins-target/release/horizon-mixins" \
+            "$RUNNER_TEMP/horizon-mixins/bin/horizon-mixins"
+          chmod +x "$RUNNER_TEMP/horizon-mixins/bin/horizon-mixins"
       - name: Apply native mods
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
