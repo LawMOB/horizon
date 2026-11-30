@@ -126,15 +126,19 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.clip = globals.view_proj * vec4(position, 1.0);
     out.proj = vec4(out.clip.xy * 0.5 + out.clip.w * 0.5, out.clip.zw);
     out.uv = uv;
-    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
-    let lm = textureSampleLevel(lightmap, lightmap_sampler,
-        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
     // Celestial bodies, clouds, beacon beams, End portals and breaking cracks are unlit.
     let unlit = overlay == 2u || overlay == 4u || overlay == 6u || overlay == 9u || overlay == 10u
         || overlay == 11u || overlay == 12u;
-    out.light_color = select(lm, vec4(1.0), unlit);
-    if globals.colored_count.x > 0u && !unlit {
-        out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
+    out.light_color = vec4(1.0);
+    // Do not run dynamic-light loops or sample the lightmap for unlit vertices.
+    // The ordinary model path still samples the live day/night lightmap.
+    if !unlit {
+        let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
+        out.light_color = textureSampleLevel(lightmap, lightmap_sampler,
+            clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
+        if globals.colored_count.x > 0u {
+            out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
+        }
     }
     // Overlay 6 (beacon beams): the light bytes carry the sprite's v range; 11 and 12
     // (cracks): the destroy stage sprite's origin.
@@ -154,13 +158,17 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.color = c;
     out.back_color = back;
     out.overlay_color = overlay_texel(overlay);
-    // Sky geometry (clouds, celestial bodies) is exempt from render-distance fog.
-    let eye = position - globals.view_origin.xyz;
-    out.fog_distance.x = select(length(eye), 0.0, overlay >= 2u && overlay <= 4u);
-    out.fog_distance.y = select(max(length(eye.xz), abs(eye.y)), 0.0, overlay >= 2u && overlay <= 4u);
+    // Sky geometry is exempt from render-distance fog. Clouds need only their
+    // own distance; keep the two world-fog lengths for ordinary geometry.
+    out.fog_distance = vec2(0.0);
+    if overlay == 4u {
+        out.fog_distance.x = length(position);
+    } else if overlay < 2u || overlay > 4u {
+        let eye = position - globals.view_origin.xyz;
+        out.fog_distance = vec2(length(eye), max(length(eye.xz), abs(eye.y)));
+    }
     out.overlay = overlay;
     out.glint_uv = vec2(0.0);
-    if overlay == 4u { out.fog_distance.x = length(position); }
     return out;
 }
 @vertex fn vs_entity(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
