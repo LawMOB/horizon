@@ -5,7 +5,7 @@
 // 1's depth; then `count2`, `scan2` and `scatter2` write phase 2's draws.
 @group(0) @binding(9) var<storage, read> box_list: array<u32>;
 @group(0) @binding(10) var<storage, read> box_origins: array<vec4<u32>>;
-@group(0) @binding(11) var<storage, read_write> box_runs: array<u32>;
+@group(0) @binding(11) var<storage, read_write> box_runs: array<atomic<u32>>;
 @group(0) @binding(12) var<storage, read> box_sections: array<Section>;
 
 // The corners (bit 0: x, bit 1: y, bit 2: z) of the box's 12 triangles,
@@ -40,14 +40,14 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
 }
 
 // Seen at this fragment, which runs only where the depth test passes (forced
-// before it: a fragment that failed would still write). Every writer stores
-// the same stamp.
+// before it: a fragment that failed would still write). Concurrent fragments
+// store the same stamp atomically; compute consumes it after this pass.
 @fragment
 @early_depth_test(force)
 fn fs_box(in: BoxOut) -> @location(0) vec4<f32> {
     let at = in.id * RUN_WORDS + SEEN_WORD;
-    if box_runs[at] != params.occl.x {
-        box_runs[at] = params.occl.x;
+    if atomicLoad(&box_runs[at]) != params.occl.x {
+        atomicStore(&box_runs[at], params.occl.x);
     }
     return vec4(0.0);
 }
