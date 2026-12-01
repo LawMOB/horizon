@@ -41,6 +41,10 @@ app=$stage/Payload/Horizon.app
 mkdir -p "$app"
 cp "$binary" "$app/horizon-client"
 chmod 755 "$app/horizon-client"
+# Native identity/metadata must be part of the signed app, beside its executable.
+if [[ -n "${IOS_NATIVE_PACKAGES:-}" ]]; then
+  bash "$here/native-mods.sh" "$IOS_NATIVE_PACKAGES" "$app"
+fi
 instance=${IOS_INSTANCE:-}
 [[ -z "$instance" || "$instance" =~ ^[0-9]{4,12}$ ]] || { echo "IOS_INSTANCE must be 4-12 digits" >&2; exit 1; }
 if [[ -n "$instance" ]]; then
