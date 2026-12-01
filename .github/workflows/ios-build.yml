@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +152,13 @@ jobs:
       - name: Package
         env:
           IOS_PROFILE: jailbreak-ram
-        run: bash packaging/ios/package.sh target/aarch64-apple-ios/release/horizon-official "$(sed -n 's/^version = \"\(.*\)\"/\1/p' crates/horizon-official/Cargo.toml | head -1)" dist
+        run: |
+          set -euo pipefail
+          build_root="${HORIZON_BUILD_ROOT:-$GITHUB_WORKSPACE}"
+          if [[ -d "$build_root/native-data" ]]; then
+            export IOS_NATIVE_PACKAGES="$build_root/native-data"
+          fi
+          bash packaging/ios/package.sh target/aarch64-apple-ios/release/horizon-official "$(sed -n 's/^version = \"\(.*\)\"/\1/p' crates/horizon-official/Cargo.toml | head -1)" dist
       - uses: actions/upload-artifact@v4
         with:
           name: Horizon-ios
