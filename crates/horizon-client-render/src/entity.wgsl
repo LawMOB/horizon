@@ -668,19 +668,46 @@ fn weather_texel(uv: vec2<f32>, rect: vec4<f32>, dimensions: vec2<u32>) -> vec2<
 
 struct WeatherTime { values: vec4<f32> }
 @group(1) @binding(1) var<uniform> weather_time: WeatherTime;
-@vertex fn vs_weather(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
-    @location(2) rect: vec4<f32>, @location(3) animation: vec4<f32>,
-    @location(4) bases: vec4<u32>, @location(5) color: vec4<f32>,
-    @location(6) light: vec4<u32>, @location(7) snow: u32) -> Out {
-    let phase = weather_phase(animation, bases, snow, weather_time.values);
-    var out = entity_vertex(position, uv + phase, 0u, color, light, vec4(0.0));
+// Weather only needs the transformed position, atlas coordinates, lighting, fog and
+// its flat atlas rectangle. Keeping it out of the general Out interface avoids carrying
+// portal, glint, overlay and culling varyings for every rain vertex.
+struct WeatherOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) fog_distance: vec2<f32>,
+    @location(3) light_color: vec4<f32>,
+    @location(4) @interpolate(flat) weather_rect: vec4<f32>,
+}
+fn weather_vertex(position: vec3<f32>, uv: vec2<f32>, rect: vec4<f32>,
+    color: vec4<f32>, light: vec4<u32>) -> WeatherOut {
+    var out: WeatherOut;
+    out.clip = globals.view_proj * vec4(position, 1.0);
+    out.uv = uv;
+    out.color = color;
+    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
+    out.light_color = textureSampleLevel(lightmap, lightmap_sampler,
+        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
+    if globals.colored_count.x > 0u {
+        out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)),
+            out.light_color.a);
+    }
+    let eye = position - globals.view_origin.xyz;
+    out.fog_distance = vec2(length(eye), max(length(eye.xz), abs(eye.y)));
     out.weather_rect = rect;
     return out;
 }
-@fragment fn fs_weather(in: Out) -> @location(0) vec4<f32> {
+@vertex fn vs_weather(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+    @location(2) rect: vec4<f32>, @location(3) animation: vec4<f32>,
+    @location(4) bases: vec4<u32>, @location(5) color: vec4<f32>,
+    @location(6) light: vec4<u32>, @location(7) snow: u32) -> WeatherOut {
+    let phase = weather_phase(animation, bases, snow, weather_time.values);
+    return weather_vertex(position, uv + phase, rect, color, light);
+}
+@fragment fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
     return frame_stored(weather_color(in));
 }
-fn weather_color(in: Out) -> vec4<f32> {
+fn weather_color(in: WeatherOut) -> vec4<f32> {
     // Repeat within this sprite, never across the atlas. The atlas uses nearest
     // filtering and no mipmaps, so fractional UVs have no seam derivatives.
     let texel = weather_texel(in.uv, in.weather_rect, textureDimensions(atlas));
