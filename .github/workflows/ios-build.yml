@@ -8,6 +8,7 @@ on:
       - ".github/workflows/ios-build.yml"
       - "native-mods/**"
       - "tools/ci/ios_native_mods.py"
+      - "tools/ci/ios_native_modules.rs"
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -23,7 +24,7 @@ permissions:
 
 jobs:
   ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -103,6 +104,15 @@ jobs:
             echo "ERROR: unsupported symlink in temporary workspace: $remaining_symlink" >&2
             exit 1
           fi
+          # The source index follows mod declarations, not generated OUT_DIR includes.
+          # Use the launcher's preparation only in this disposable copy.
+          module_tool="$mixins_workspace/crates/horizon-mod-api-gen/src/bin/ios-native-modules.rs"
+          cp "$GITHUB_WORKSPACE/tools/ci/ios_native_modules.rs" "$module_tool"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo run --locked \
+            --manifest-path "$mixins_workspace/Cargo.toml" \
+            -p horizon-mod-api-gen --bin ios-native-modules -- "$mixins_workspace" \
+            2>&1 | tee -a native-mods-build.log
+          rm "$module_tool"
           "$RUNNER_TEMP/horizon-mixins/bin/horizon-mixins" apply \
             --workspace "$mixins_workspace" \
             --mods "$RUNNER_TEMP/native-mods-incoming" \
