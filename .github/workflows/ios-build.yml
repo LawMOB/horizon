@@ -124,6 +124,8 @@ jobs:
           echo "HORIZON_BUILD_ROOT=$RUNNER_TEMP/horizon-native-stage" >> "$GITHUB_ENV"
       - name: Build official game (release)
         env:
+          # Staged sources have no .git; use the validated Horizon revision.
+          HORIZON_GAME_BUILD_ID: ${{ env.NATIVE_MODS_HORIZON || github.sha }}
           IPHONEOS_DEPLOYMENT_TARGET: "15.0"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_LTO: "false"
