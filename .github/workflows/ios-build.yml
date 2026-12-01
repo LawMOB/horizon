@@ -70,6 +70,9 @@ jobs:
           (
             cd "$mixins_source"
             CARGO_TARGET_DIR="$RUNNER_TEMP/horizon-mixins-target" \
+              cargo +1.95.0 test --locked --release -p horizon-mixins-cli \
+                --test integration source_paths::
+            CARGO_TARGET_DIR="$RUNNER_TEMP/horizon-mixins-target" \
               cargo +1.95.0 build --locked --release -p horizon-mixins-cli
           ) 2>&1 | tee -a native-mods-build.log
           mkdir -p "$RUNNER_TEMP/horizon-mixins/bin"
