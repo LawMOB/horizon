@@ -13,6 +13,10 @@ struct Frame {
     bindings: wgpu::BindGroupLayout,
     atlas: wgpu::TextureView,
     atlas_texture: wgpu::Texture,
+    #[cfg(test)]
+    lightmap_texture: wgpu::Texture,
+    #[cfg(test)]
+    uniform: wgpu::Buffer,
 }
 
 /// The software Vulkan adapter (lavapipe, llvmpipe) the pixel tests draw on.
@@ -119,7 +123,7 @@ fn software_frame(
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::bytes_of(&globals),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -174,6 +178,10 @@ fn software_frame(
         bindings,
         atlas: atlas_view,
         atlas_texture,
+        #[cfg(test)]
+        lightmap_texture: lightmap,
+        #[cfg(test)]
+        uniform,
     })
 }
 
@@ -963,6 +971,184 @@ mod entity_model_pixels {
                         .iter()
                         .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod unlit_vertex_pixels {
+    use super::*;
+
+    // Freeze the previous lighting/fog equations while sharing the unchanged
+    // vertex transforms. Diagnostic fragments expose both changed outputs,
+    // including those a material's normal fragment entry does not consume.
+    const REFERENCE: &str = r#"
+@vertex fn vs_unlit_reference(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>,
+    @location(5) normal: vec4<f32>, @location(6) glint_uv: vec2<f32>) -> Out {
+    let overlay = layer & 0xffffu;
+    var out = entity_vertex(position, uv, overlay, color, light, normal);
+    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
+    let lm = textureSampleLevel(lightmap, lightmap_sampler,
+        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
+    let unlit = overlay == 2u || overlay == 4u || overlay == 6u || overlay == 9u || overlay == 10u
+        || overlay == 11u || overlay == 12u;
+    out.light_color = select(lm, vec4(1.0), unlit);
+    if globals.colored_count.x > 0u && !unlit {
+        out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
+    }
+    let eye = position - globals.view_origin.xyz;
+    out.fog_distance.x = select(length(eye), 0.0, overlay >= 2u && overlay <= 4u);
+    out.fog_distance.y = select(max(length(eye.xz), abs(eye.y)), 0.0, overlay >= 2u && overlay <= 4u);
+    if overlay == 4u { out.fog_distance.x = length(position); }
+    out.glint_uv = glint_uv;
+    out.tier = (layer >> 16u) & 0xffu;
+    return out;
+}
+@fragment fn fs_unlit_light(in: Out) -> @location(0) vec4<f32> {
+    return in.light_color;
+}
+@fragment fn fs_unlit_fog(in: Out) -> @location(0) vec4<f32> {
+    return vec4(in.fog_distance / 4.0, 0.0, 1.0);
+}
+"#;
+
+    fn draw(frame: &Frame, pipeline: &wgpu::RenderPipeline, overlay: u32) -> Vec<u8> {
+        let vertices = [
+            [-0.9, -0.9, 0.5], [0.9, -0.9, 0.5], [0.9, 0.9, 0.5],
+            [-0.9, -0.9, 0.5], [0.9, 0.9, 0.5], [-0.9, 0.9, 0.5],
+        ].map(|pos| Vertex {
+            pos,
+            uv: [0.5; 2],
+            layer: overlay,
+            color: u32::MAX,
+            light: 0x1060,
+            normal: [0; 4],
+            glint_uv: [0.0; 2],
+        });
+        let vertex = frame.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let mut encoder = frame.device.create_command_encoder(&Default::default());
+        {
+            let color = frame.color.create_view(&Default::default());
+            let depth = frame.depth.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &frame.group, &[]);
+            pass.set_vertex_buffer(0, vertex.slice(..));
+            pass.draw(0..6, 0..1);
+        }
+        readback(frame, encoder).expect("unlit vertex software Vulkan readback")
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn unlit_lighting_and_material_fog_match_previous_vertex_equations() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let frame = software_frame([1, 1], &[255; 4], Mat4::IDENTITY, 0.0, [SIZE, SIZE])
+            .expect("unlit vertex software Vulkan frame");
+        let mut globals = Globals::zeroed();
+        globals.view_proj = Mat4::IDENTITY.to_cols_array_2d();
+        globals.view_origin = [2.0, -1.0, 0.5, 0.0];
+        globals.time[2] = 2.0;
+        globals.dynamic_lights[0] = [0.0, 0.0, 0.0, 5.0];
+        globals.dynamic_lights[1] = [0.5, -0.5, 0.5, 7.0];
+        globals.colored_count[0] = 1;
+        globals.colored_lights[0] = [0.5, 0.0, 0.5, 3.0];
+        globals.colored_lights[1] = [0.05, 0.1, 0.15, 0.5];
+        frame.queue.write_buffer(&frame.uniform, 0, bytemuck::bytes_of(&globals));
+        let lightmap: Vec<u8> = (0..16u8).flat_map(|y| {
+            (0..16u8).flat_map(move |x| [32 + x * 5, 64 + y * 7, 48 + (x + y) * 3, 160 + x + y])
+        }).collect();
+        frame.queue.write_texture(
+            frame.lightmap_texture.as_image_copy(),
+            &lightmap,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64),
+                rows_per_image: None,
+            },
+            frame.lightmap_texture.size(),
+        );
+        let shader = frame.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl((entity_shader() + REFERENCE).into()),
+        });
+        let layout = frame.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&frame.bindings)],
+            ..Default::default()
+        });
+        let buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &ENTITY_ATTRIBUTES,
+        })];
+        let reuse = reuse::Reuse::default();
+        let kept = reuse.on(&frame.device);
+        let make = entity_pipeline_factory(
+            &kept, &layout, &layout, &shader, &buffers, wgpu::TextureFormat::Rgba8Unorm, false,
+        );
+        let pipelines = ["vs_entity", "vs_unlit_reference"].map(|vertex| {
+            ["fs_unlit_light", "fs_unlit_fog"].map(|fragment| make(EntityPipelineOptions {
+                label: "Unlit vertex regression",
+                cull_mode: None,
+                depth_write: true,
+                compare: wgpu::CompareFunction::GreaterEqual,
+                bias: Default::default(),
+                blend: wgpu::BlendState::REPLACE,
+                clouds: false,
+                vertex,
+                fragment,
+                write_mask: wgpu::ColorWrites::ALL,
+            }))
+        });
+        let center = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+        for overlay in [0, 2, 3, 4, 6, 9, 10, 11, 12, 36] {
+            for channel in 0..2 {
+                let optimized = draw(&frame, &pipelines[0][channel], overlay);
+                let previous = draw(&frame, &pipelines[1][channel], overlay);
+                assert_eq!(optimized, previous, "overlay {overlay}, channel {channel}");
+                let pixel = &optimized[center..center + 4];
+                if channel == 0 {
+                    if matches!(overlay, 2 | 4 | 6 | 9 | 10 | 11 | 12) {
+                        assert_eq!(pixel, &[255; 4], "unlit overlay {overlay}");
+                    } else {
+                        assert_ne!(pixel, &[255; 4], "lit overlay {overlay}");
+                        assert!(pixel[3] > 0 && pixel[3] < 255, "lit lightmap alpha {overlay}");
+                    }
+                } else if matches!(overlay, 2 | 3) {
+                    assert_eq!(pixel, &[0, 0, 0, 255]);
+                } else if overlay == 4 {
+                    assert!(pixel[0] > 0);
+                    assert_eq!(pixel[1], 0, "cloud fog has no cylindrical distance");
+                } else {
+                    assert!(pixel[0] > 0 && pixel[1] > 0, "world fog overlay {overlay}");
+                }
             }
         }
     }
