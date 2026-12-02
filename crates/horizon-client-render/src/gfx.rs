@@ -1360,74 +1360,6 @@ impl SolidPipeline {
     }
 }
 
-/// Only the inputs read by vanilla's lightmap calculation. Camera, fog, and sky
-/// geometry do not invalidate it; fullbright ignores every world/effect input.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum LightmapInputs {
-    Fullbright,
-    World {
-        sky_factor: f32,
-        sky_color: [f32; 3],
-        block_tint: [f32; 3],
-        ambient: [f32; 3],
-        darkness: f32,
-        gamma: f32,
-        night_vision: f32,
-        flicker: f32,
-        boss_darken: f32,
-    },
-}
-impl LightmapInputs {
-    fn pixels(self) -> [u8; 16 * 16 * 4] {
-        let Self::World {
-            sky_factor,
-            sky_color,
-            block_tint,
-            ambient,
-            darkness,
-            gamma,
-            night_vision,
-            flicker,
-            boss_darken,
-        } = self else {
-            return [255; 16 * 16 * 4];
-        };
-        // These sixteen block terms are shared by every sky row. Preserve the
-        // original operations and addition order so the quantized pixels agree.
-        let brightness = |level: f32| level / (4.0 - 3.0 * level);
-        let block_colors: [Vec3; 16] = std::array::from_fn(|b| {
-            let level = b as f32 / 15.0;
-            let block_brightness = brightness(level) * (1.4 + flicker);
-            let parabolic = (2.0 * level - 1.0).powi(2);
-            let tint = Vec3::from(block_tint).lerp(Vec3::ONE, 0.9 * parabolic);
-            tint * block_brightness
-        });
-        let ambient = Vec3::from(ambient).max(Vec3::splat(0.6 * night_vision));
-        let mut pixels = [0u8; 16 * 16 * 4];
-        for s in 0..16 {
-            let sky_brightness = brightness(s as f32 / 15.0) * sky_factor;
-            let sky_color = ambient + Vec3::from(sky_color) * sky_brightness;
-            for (b, block_color) in block_colors.iter().enumerate() {
-                let mut color = sky_color + *block_color;
-                color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
-                color -= Vec3::splat(darkness);
-                color = color.clamp(Vec3::ZERO, Vec3::ONE);
-                let max = color.max_element().max(1e-6);
-                let inverted = 1.0 - max;
-                let scaled = 1.0 - inverted.powi(4);
-                let not_gamma = color * (scaled / max);
-                color = color.lerp(not_gamma, gamma);
-                let i = (s * 16 + b) * 4;
-                pixels[i] = (color.x * 255.0) as u8;
-                pixels[i + 1] = (color.y * 255.0) as u8;
-                pixels[i + 2] = (color.z * 255.0) as u8;
-                pixels[i + 3] = 255;
-            }
-        }
-        pixels
-    }
-}
-
 pub struct Renderer {
     msaa: msaa::Msaa,
     instance: wgpu::Instance,
@@ -1711,7 +1643,6 @@ pub struct Renderer {
     shrink_gate: ShrinkGate,
     /// Whether `lightmap` holds `lightmap_pixels` yet.
     lightmap_uploaded: bool,
-    lightmap_inputs: Option<LightmapInputs>,
     sprite_minimum_size: u32,
     /// Each sprite layer's own side, before the arrays scaled it up (`mipmap::Settings::native_size`).
     sprite_native: Vec<u32>,
@@ -4637,7 +4568,6 @@ impl Renderer {
                 .then(maintenance_governor::Governor::default),
             shrink_gate: ShrinkGate::default(),
             lightmap_uploaded: false,
-            lightmap_inputs: None,
             sprite_minimum_size,
             sprite_native: sprite_mips.iter().map(|s| s.native_size).collect(),
             mipmap_option: 4,
@@ -7128,26 +7058,41 @@ impl Renderer {
         flicker: f32,
         boss_darken: f32,
     ) {
-        let inputs = if self.fullbright {
-            LightmapInputs::Fullbright
-        } else {
-            LightmapInputs::World {
-                sky_factor: sky.sky_light_factor,
-                sky_color: sky.sky_light_color,
-                block_tint: sky.block_light_tint,
-                ambient: sky.ambient_light_color,
-                darkness,
-                gamma,
-                night_vision,
-                flicker,
-                boss_darken,
+        // lightmap.fsh: per (block, sky) level.
+        let brightness = |level: f32| level / (4.0 - 3.0 * level);
+        let mut pixels = [0u8; 16 * 16 * 4];
+        for s in 0..16 {
+            for b in 0..16 {
+                let block_level = b as f32 / 15.0;
+                let sky_level = s as f32 / 15.0;
+                let block_brightness = brightness(block_level) * (1.4 + flicker);
+                let sky_brightness = brightness(sky_level) * sky.sky_light_factor;
+                // NightVisionColor defaults to 0x999999.
+                let mut color =
+                    Vec3::from(sky.ambient_light_color).max(Vec3::splat(0.6 * night_vision));
+                color += Vec3::from(sky.sky_light_color) * sky_brightness;
+                let parabolic = (2.0 * block_level - 1.0).powi(2);
+                let block_color = Vec3::from(sky.block_light_tint).lerp(Vec3::ONE, 0.9 * parabolic);
+                color += block_color * block_brightness;
+                // lightmap.fsh: a boss bar mixes the light toward 70/60/60%.
+                color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
+                color -= Vec3::splat(darkness);
+                color = color.clamp(Vec3::ZERO, Vec3::ONE);
+                let max = color.max_element().max(1e-6);
+                let inverted = 1.0 - max;
+                let scaled = 1.0 - inverted.powi(4);
+                let not_gamma = color * (scaled / max);
+                color = color.lerp(not_gamma, gamma);
+                let i = (s * 16 + b) * 4;
+                pixels[i] = (color.x * 255.0) as u8;
+                pixels[i + 1] = (color.y * 255.0) as u8;
+                pixels[i + 2] = (color.z * 255.0) as u8;
+                pixels[i + 3] = 255;
             }
-        };
-        if self.lightmap_uploaded && self.lightmap_inputs == Some(inputs) {
-            return;
         }
-        let pixels = inputs.pixels();
-        self.lightmap_inputs = Some(inputs);
+        if self.fullbright {
+            pixels.fill(255);
+        }
         // The lightmap changes with the time of day, flicker and effects,
         // not every frame: upload only what differs from the texture.
         if pixels == self.lightmap_pixels && self.lightmap_uploaded {
@@ -11960,93 +11905,6 @@ mod frame_policy_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cached_lightmap_inputs_keep_the_previous_pixels_and_fullbright() {
-        fn baseline(sky: &Sky, effects: [f32; 5]) -> [u8; 16 * 16 * 4] {
-            let [darkness, gamma, night_vision, flicker, boss_darken] = effects;
-            // lightmap.fsh: per (block, sky) level.
-            let brightness = |level: f32| level / (4.0 - 3.0 * level);
-            let mut pixels = [0u8; 16 * 16 * 4];
-            for s in 0..16 {
-                for b in 0..16 {
-                    let block_level = b as f32 / 15.0;
-                    let sky_level = s as f32 / 15.0;
-                    let block_brightness = brightness(block_level) * (1.4 + flicker);
-                    let sky_brightness = brightness(sky_level) * sky.sky_light_factor;
-                    // NightVisionColor defaults to 0x999999.
-                    let mut color =
-                        Vec3::from(sky.ambient_light_color).max(Vec3::splat(0.6 * night_vision));
-                    color += Vec3::from(sky.sky_light_color) * sky_brightness;
-                    let parabolic = (2.0 * block_level - 1.0).powi(2);
-                    let block_color = Vec3::from(sky.block_light_tint).lerp(Vec3::ONE, 0.9 * parabolic);
-                    color += block_color * block_brightness;
-                    // lightmap.fsh: a boss bar mixes the light toward 70/60/60%.
-                    color = color.lerp(color * Vec3::new(0.7, 0.6, 0.6), boss_darken);
-                    color -= Vec3::splat(darkness);
-                    color = color.clamp(Vec3::ZERO, Vec3::ONE);
-                    let max = color.max_element().max(1e-6);
-                    let inverted = 1.0 - max;
-                    let scaled = 1.0 - inverted.powi(4);
-                    let not_gamma = color * (scaled / max);
-                    color = color.lerp(not_gamma, gamma);
-                    let i = (s * 16 + b) * 4;
-                    pixels[i] = (color.x * 255.0) as u8;
-                    pixels[i + 1] = (color.y * 255.0) as u8;
-                    pixels[i + 2] = (color.z * 255.0) as u8;
-                    pixels[i + 3] = 255;
-                }
-            }
-
-            pixels
-        }
-        let mut seed = 0x4538_93ae_u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed >> 16) as f32 / 65535.0
-        };
-        for _ in 0..256 {
-            let sky = Sky {
-                sky_light_factor: next(),
-                sky_light_color: [next(), next(), next()],
-                block_light_tint: [next(), next(), next()],
-                ambient_light_color: [next() * 0.2, next() * 0.2, next() * 0.2],
-                ..Default::default()
-            };
-            let effects = [next(), next(), next(), next() - 0.5, next()];
-            let [darkness, gamma, night_vision, flicker, boss_darken] = effects;
-            let inputs = LightmapInputs::World {
-                sky_factor: sky.sky_light_factor,
-                sky_color: sky.sky_light_color,
-                block_tint: sky.block_light_tint,
-                ambient: sky.ambient_light_color,
-                darkness,
-                gamma,
-                night_vision,
-                flicker,
-                boss_darken,
-            };
-            assert_eq!(inputs.pixels(), baseline(&sky, effects));
-            assert_ne!(inputs, LightmapInputs::Fullbright);
-        }
-        // Fullbright is independent of daytime, dimension, flicker and effects.
-        assert_eq!(LightmapInputs::Fullbright.pixels(), [255; 16 * 16 * 4]);
-        let dark = LightmapInputs::World {
-            sky_factor: 0.0,
-            sky_color: [0.0; 3],
-            block_tint: [0.0; 3],
-            ambient: [0.0; 3],
-            darkness: 1.0,
-            gamma: 0.0,
-            night_vision: 0.0,
-            flicker: 0.0,
-            boss_darken: 0.0,
-        };
-        for rgba in dark.pixels().chunks_exact(4) {
-            assert_eq!(rgba, &[0, 0, 0, 255]);
-        }
-    }
-
     /// #16769: a graphics driver that never answers the device search must end the
     /// start with a message, not hold it on the boot screen forever.
     #[test]
