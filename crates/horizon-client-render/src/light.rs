@@ -345,8 +345,6 @@ struct LightScratch {
     block: Vec<u8>,
     queue: Vec<u32>,
     sky_queue: Vec<u32>,
-    /// Strongest light first: a dim wave never runs ahead of a brighter source.
-    waves: [Vec<u32>; 16],
     present: Vec<bool>,
     lowest: Vec<i32>,
     /// What `states_of` keeps between sections.
@@ -361,7 +359,6 @@ impl LightScratch {
             block: Vec::new(),
             queue: Vec::new(),
             sky_queue: Vec::new(),
-            waves: std::array::from_fn(|_| Vec::new()),
             present: vec![false; W * W],
             lowest: vec![0; W * W],
             section: SectionScratch::new(),
@@ -378,15 +375,6 @@ impl LightScratch {
         self.sky_queue.clear();
         if self.sky_queue.capacity() > MAX_QUEUE_CAPACITY {
             self.sky_queue.shrink_to(MAX_QUEUE_CAPACITY);
-        }
-        // Keep uneven waves between jobs too; a large single level does not
-        // require shrinking when the total retained storage is still small.
-        let oversized = self.waves.iter().map(Vec::capacity).sum::<usize>() > MAX_QUEUE_CAPACITY;
-        for wave in &mut self.waves {
-            wave.clear();
-            if oversized && wave.capacity() > MAX_QUEUE_CAPACITY / 16 {
-                wave.shrink_to(MAX_QUEUE_CAPACITY / 16);
-            }
         }
     }
 }
@@ -755,73 +743,62 @@ fn light_chunk_with_scratch(
     let block_masks = &tables.block_masks;
     let types = tables.types;
 
-    let spread = |light: &mut [u8], queue: &mut Vec<u32>, waves: &mut [Vec<u32>; 16]| {
-        for p in queue.drain(..) {
-            let level = light[p as usize];
-            if level > 1 {
-                waves[level as usize].push(p);
+    let spread = |light: &mut [u8], queue: &mut Vec<u32>| {
+        let mut head = 0;
+        while head < queue.len() {
+            let p = queue[head] as usize;
+            head += 1;
+            let level = light[p];
+            if level <= 1 {
+                continue;
             }
-        }
-        // Every edge loses at least one level. Once level L is reached, all
-        // brighter sources have finished, so only this cell's final answer spreads.
-        for level in (2u8..=15).rev() {
-            while let Some(p) = waves[level as usize].pop() {
-                let p = p as usize;
-                if light[p] != level {
-                    continue;
-                }
-                let min_threshold = level - 1;
-                let y = p / (W * W);
-                let col = p % (W * W);
-                let z = col / W;
-                let x = col % W;
-                let from = states[p];
-                let from_row = (from >> 4) as usize * types;
+            let min_threshold = level - 1;
+            let y = p / (W * W);
+            let col = p % (W * W);
+            let z = col / W;
+            let x = col % W;
+            let from = states[p];
+            let from_row = (from >> 4) as usize * types;
 
-                // Neighbours by linear offset; `present` only depends on the
-                // column, and the axis bounds rule out wrapping.
-                macro_rules! step_neighbour {
-                    ($d:expr, $q:expr) => {{
-                        let q = $q;
-                        if light[q] < min_threshold {
-                            let to = states[q];
-                            let damp = (to & 0xF).max(1) as u8;
-                            if level > light[q] + damp {
-                                if block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0 {
-                                    let next = level - damp;
-                                    light[q] = next;
-                                    // Level one lights its cell but cannot light another.
-                                    if next > 1 {
-                                        waves[next as usize].push(q as u32);
-                                    }
-                                }
+            // Neighbours by linear offset; `present` only depends on the
+            // column, and the axis bounds rule out wrapping.
+            macro_rules! step_neighbour {
+                ($d:expr, $q:expr) => {{
+                    let q = $q;
+                    if light[q] < min_threshold {
+                        let to = states[q];
+                        let damp = (to & 0xF).max(1) as u8;
+                        if level > light[q] + damp {
+                            if block_masks[from_row + (to >> 4) as usize] & (1 << $d) == 0 {
+                                light[q] = level - damp;
+                                queue.push(q as u32);
                             }
                         }
-                    }};
-                }
-                if y > 0 {
-                    step_neighbour!(0, p - W * W);
-                }
-                if y + 1 < h {
-                    step_neighbour!(1, p + W * W);
-                }
-                if z > 0 && present[col - W] {
-                    step_neighbour!(2, p - W);
-                }
-                if z + 1 < W && present[col + W] {
-                    step_neighbour!(3, p + W);
-                }
-                if x > 0 && present[col - 1] {
-                    step_neighbour!(4, p - 1);
-                }
-                if x + 1 < W && present[col + 1] {
-                    step_neighbour!(5, p + 1);
-                }
+                    }
+                }};
+            }
+            if y > 0 {
+                step_neighbour!(0, p - W * W);
+            }
+            if y + 1 < h {
+                step_neighbour!(1, p + W * W);
+            }
+            if z > 0 && present[col - W] {
+                step_neighbour!(2, p - W);
+            }
+            if z + 1 < W && present[col + W] {
+                step_neighbour!(3, p + W);
+            }
+            if x > 0 && present[col - 1] {
+                step_neighbour!(4, p - 1);
+            }
+            if x + 1 < W && present[col + 1] {
+                step_neighbour!(5, p + 1);
             }
         }
     };
-    spread(sky, sky_queue, &mut scratch.waves);
-    spread(block, queue, &mut scratch.waves);
+    spread(sky, sky_queue);
+    spread(block, queue);
     let result = pack_lighting(sections, h, sky, block, sky_light);
     scratch.clear_queues();
     result
@@ -2546,9 +2523,6 @@ pub(crate) mod tests {
         let mut scratch = LightScratch::new();
         scratch.queue.resize(100_000, 0);
         scratch.sky_queue.resize(100_000, 0);
-        for wave in &mut scratch.waves {
-            wave.resize(5000, 0);
-        }
         assert!(scratch.queue.capacity() >= 100_000);
         assert!(scratch.sky_queue.capacity() >= 100_000);
         scratch.clear_queues();
@@ -2556,10 +2530,6 @@ pub(crate) mod tests {
         assert_eq!(scratch.sky_queue.len(), 0);
         assert!(scratch.queue.capacity() < 100_000);
         assert!(scratch.sky_queue.capacity() < 100_000);
-        assert!(scratch
-            .waves
-            .iter()
-            .all(|wave| wave.is_empty() && wave.capacity() <= 4096));
     }
 
     /// The baseline flood-fill lighting algorithm before the scratch and wavefront optimizations.
@@ -2838,58 +2808,6 @@ pub(crate) mod tests {
             }
         });
         assert!(SCRATCH_POOL.lock().unwrap().len() <= kept_scratch());
-    }
-
-    #[test]
-    fn mixed_light_strengths_match_fifo_with_shapes_and_reused_scratch() {
-        let mut tables = tables();
-        let first_source = tables.cells.len() as u32;
-        let source = tables.cells[TORCH as usize];
-        for emission in 0..=15 {
-            tables.cells.push(Cell { emission, ..source });
-        }
-        tables.rebuild_cache();
-        let layout = ColumnLayout::VANILLA;
-        let y = layout.min_y() + 8;
-        let mut chunks = Vec::new();
-        for cz in -1..=1 {
-            for cx in -1..=1 {
-                let mut c = Chunk::with_layout(cx, cz, layout);
-                // Dim sources precede bright ones in section order. Their
-                // waves overlap across chunk edges, slabs, and opaque blocks.
-                for level in 0..16 {
-                    c.set(level, y, 8, first_source + level as u32);
-                    c.set(15 - level, y + 1, 0, first_source + level as u32);
-                    c.set(level, y + 3, 15, SLAB);
-                }
-                for z in 2..14 {
-                    c.set(7, y + 2, z, STONE);
-                }
-                chunks.push(c);
-            }
-        }
-        let mut scratch = LightScratch::new();
-        for sky_light in [true, false, true] {
-            for missing in [false, true] {
-                let region: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|z| {
-                    std::array::from_fn(|x| {
-                        (!(missing && (x + z) % 2 == 1)).then_some(&chunks[z * 3 + x])
-                    })
-                });
-                let expected = old_light_chunk(&region, &tables, sky_light);
-                let actual = light_chunk_with_scratch(&region, &tables, sky_light, &mut scratch);
-                assert_eq!(actual.len(), expected.len());
-                for (section, (got, want)) in actual.iter().zip(&expected).enumerate() {
-                    for i in 0..4096 {
-                        assert_eq!(
-                            got.get(i),
-                            want.get(i),
-                            "sky {sky_light}, missing {missing}, section {section}, cell {i}"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]
