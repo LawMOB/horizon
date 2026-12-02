@@ -637,7 +637,8 @@ impl<'a> Draw<'a> {
             ));
         }
         let vertex = match entry {
-            "fs_sky" | "fs_sky_base" => "vs_sky",
+            "fs_sky" => "vs_sky",
+            "fs_sky_base" => "vs_sky_base",
             "fs_sunrise" => "test_sunrise",
             "fs_native_model" => "test_model",
             "fs_native_fluid" => "test_fluid",
@@ -1583,4 +1584,244 @@ fn actual_oit_cloud_writes_its_own_light() {
 fn actual_oit_additive_adds_converted_light_without_coverage() {
     let _gpu = crate::gfx::test_gpu::lock();
     check_oit_writer(false, "lightning", 0, 4, &[180]);
+}
+
+/// Compare the production base-sky path with its former normalized fragment ray.
+/// A full image exercises interpolation away from the screen centre as well as
+/// horizon and disc boundaries; HDR keeps float colour and opaque coverage.
+#[test]
+#[ignore = "daily"]
+fn interpolated_base_sky_matches_fragment_rays_across_the_frame() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
+        return;
+    };
+    if !crate::gfx::test_gpu::supports_texture_usage(
+        &adapter,
+        F::Rgba16Float,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    ) {
+        return;
+    }
+    let (device, queue) = crate::gfx::test_gpu::device(&adapter);
+    let source = super::super::terrain_shader()
+        + r#"
+@fragment fn fs_sky_base_reference(in: SkyOut) -> @location(0) vec4<f32> {
+    return sky_finished(sky_along_ray_base(view_ray(in.ndc)));
+}
+"#;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("production and reference sky rays"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: std::mem::size_of::<super::super::Globals>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bindings)],
+        ..Default::default()
+    });
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &bindings,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform.as_entire_binding(),
+        }],
+    });
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 49;
+    const ROW: u32 = WIDTH * 8;
+    let frame = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reference and optimized sky"),
+        size: wgpu::Extent3d {
+            width: WIDTH,
+            height: HEIGHT,
+            depth_or_array_layers: 2,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: F::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let views: [_; 2] = std::array::from_fn(|layer| {
+        frame.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: layer as u32,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+    });
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(ROW * HEIGHT * 2),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let cameras: [(f32, f32, f32, f32, f32); 9] = [
+        (90.3, -46.7, 70.0, 4.0 / 3.0, 128.0),
+        (90.3, 46.7, 70.0, 4.0 / 3.0, 128.0),
+        (0.0, 0.0, 70.0, 1.0, 128.0),
+        (180.0, 0.0001, 30.0, 16.0 / 9.0, 64.0),
+        (-90.0, -0.0001, 110.0, 9.0 / 16.0, 768.0),
+        (45.0, -89.0, 110.0, 16.0 / 9.0, 768.0),
+        (270.0, 89.0, 30.0, 4.0 / 3.0, 768.0),
+        (0.0, 0.0, 150.0, 2.0, 768.0),
+        (22.5, -2.0, 90.0, 2.0, 768.0),
+    ];
+    let mut spatial_variation = false;
+    for (written, linear, gain) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let constants = [
+            ("HDR_WRITE_LIGHT", f64::from(u8::from(written))),
+            ("FRAME_LINEAR", f64::from(u8::from(linear))),
+        ];
+        let pipelines = [("vs_sky", "fs_sky_base_reference"), ("vs_sky_base", "fs_sky_base")]
+            .map(|(vertex, fragment)| {
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(fragment),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some(vertex),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some(fragment),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: F::Rgba16Float,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            });
+        for (yaw, pitch, fov, aspect, fog_end) in cameras {
+            let inverse = glam::Mat4::from_rotation_y(-yaw.to_radians())
+                * glam::Mat4::from_rotation_x(-pitch.to_radians());
+            let globals = super::super::Globals {
+                inverse_view: inverse.to_cols_array_2d(),
+                fog_color: [0.2, 0.3, 0.4, 1.0],
+                sky_color: [0.7, 0.8, 0.9, 1.0],
+                fog_ends: [fog_end, fog_end, 0.0, 0.0],
+                misc: [0.0, 0.0, aspect, (fov.to_radians() * 0.5).tan()],
+                hdr_light: [
+                    0.0,
+                    0.0,
+                    f32::from(u8::from(written)),
+                    f32::from(u8::from(gain)),
+                ],
+                hdr_settings: [4.0, 0.0, 1.0, 0.0],
+                ..bytemuck::Zeroable::zeroed()
+            };
+            queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&globals));
+            let mut encoder = device.create_command_encoder(&Default::default());
+            for (pipeline, view) in pipelines.iter().zip(&views) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            encoder.copy_texture_to_buffer(
+                frame.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(ROW),
+                        rows_per_image: Some(HEIGHT),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: WIDTH,
+                    height: HEIGHT,
+                    depth_or_array_layers: 2,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            readback.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let bytes = readback.get_mapped_range(..).unwrap();
+            let layer_size = (ROW * HEIGHT) as usize;
+            for pixel in 0..(WIDTH * HEIGHT) as usize {
+                for channel in 0..4 {
+                    let offset = pixel * 8 + channel * 2;
+                    let reference = half::f16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+                        .to_f32();
+                    let optimized = half::f16::from_le_bytes([
+                        bytes[layer_size + offset],
+                        bytes[layer_size + offset + 1],
+                    ])
+                    .to_f32();
+                    assert!(reference.is_finite() && optimized.is_finite());
+                    // Stage interpolation changes f32 rounding before storage.
+                    // Keep the allowed colour error below one 8-bit SDR code.
+                    assert!(
+                        (reference - optimized).abs() <= 0.002,
+                        "sky pixel {pixel} channel {channel}: {reference} vs {optimized}; \
+                         yaw={yaw} pitch={pitch} FOV={fov} aspect={aspect} fog={fog_end} \
+                         HDR={written} linear={linear} gain={gain}"
+                    );
+                    if channel == 3 {
+                        assert_eq!(
+                            optimized, 1.0,
+                            "fullscreen sky must keep opaque coverage"
+                        );
+                    } else if bytes[offset..offset + 2] != bytes[channel * 2..channel * 2 + 2] {
+                        spatial_variation = true;
+                    }
+                }
+            }
+            drop(bytes);
+            readback.unmap();
+        }
+    }
+    assert!(
+        spatial_variation,
+        "sky fixture must exercise a spatial colour gradient"
+    );
 }
