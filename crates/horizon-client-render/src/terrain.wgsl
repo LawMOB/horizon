@@ -941,6 +941,19 @@ struct SkyOut {
     out.ndc = p;
     return out;
 }
+// Only the base disc uses this ray. Its intersection depends on x/y and
+// z/y, so keep it unnormalized and interpolate the linear view transform.
+// The pack and sunrise paths retain their normalized per-pixel view_ray.
+struct SkyBaseOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) ray: vec3<f32>,
+}
+@vertex fn vs_sky_base(@builtin(vertex_index) i: u32) -> SkyBaseOut {
+    let p = vec2(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1));
+    let ray = (globals.inverse_view * vec4(p.x * globals.misc.z * globals.misc.w,
+        p.y * globals.misc.w, -1.0, 0.0)).xyz;
+    return SkyBaseOut(vec4(p, 0.0, 1.0), ray);
+}
 fn view_ray(ndc: vec2<f32>) -> vec3<f32> {
     return normalize((globals.inverse_view * vec4(ndc.x * globals.misc.z * globals.misc.w,
         ndc.y * globals.misc.w, -1.0, 0.0)).xyz);
@@ -1067,8 +1080,8 @@ fn sky_finished(color: vec3<f32>) -> vec4<f32> {
 @fragment fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     return sky_finished(sky_along_ray(view_ray(in.ndc)));
 }
-@fragment fn fs_sky_base(in: SkyOut) -> @location(0) vec4<f32> {
-    return sky_finished(sky_along_ray_base(view_ray(in.ndc)));
+@fragment fn fs_sky_base(in: SkyBaseOut) -> @location(0) vec4<f32> {
+    return sky_finished(sky_along_ray_base(in.ray));
 }
 // The sunrise/sunset fan as geometry: the clip position is projected by the
 // CPU with the sky's unjittered view, and the apex weight (1 at the apex, 0 at
