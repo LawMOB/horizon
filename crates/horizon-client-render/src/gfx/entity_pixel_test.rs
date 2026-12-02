@@ -235,6 +235,18 @@ fn render_entry(
     hdr: bool,
     model: bool,
 ) -> std::result::Result<Vec<u8>, String> {
+    render_entry_runs(vertices, atlas_size, atlas, view_proj, hdr, model, None)
+}
+
+fn render_entry_runs(
+    vertices: &[Vertex],
+    atlas_size: [u32; 2],
+    atlas: &[u8],
+    view_proj: Mat4,
+    hdr: bool,
+    model: bool,
+    runs: Option<&[entity_batch::ModelRun]>,
+) -> std::result::Result<Vec<u8>, String> {
     // The HDR mark pass is gone (the entity shader has no `fs_hdr_mark`): `hdr` changes nothing.
     let _ = hdr;
     let _gpu = crate::gfx::test_gpu::lock();
@@ -259,7 +271,7 @@ fn render_entry(
     })];
     let reuse = reuse::Reuse::default();
     let kept = reuse.on(&frame.device);
-    let make = |fragment, depth_write, bias, blend, write_mask| {
+    let make = |use_model| {
         entity_pipeline_factory(
             &kept,
             &layout,
@@ -271,27 +283,30 @@ fn render_entry(
         )(EntityPipelineOptions {
             label: "Entities",
             cull_mode: None,
-            depth_write,
+            depth_write: true,
             compare: wgpu::CompareFunction::GreaterEqual,
-            bias,
-            blend,
+            bias: wgpu::DepthBiasState {
+                constant: 128,
+                slope_scale: 0.0,
+                clamp: 0.0,
+            },
+            blend: wgpu::BlendState::ALPHA_BLENDING,
             clouds: false,
-            vertex: if model { "vs_entity_model" } else { "vs_entity" },
-            fragment,
-            write_mask,
+            vertex: if use_model {
+                "vs_entity_model"
+            } else {
+                "vs_entity"
+            },
+            fragment: if use_model {
+                "fs_entity_model"
+            } else {
+                "fs_entity"
+            },
+            write_mask: wgpu::ColorWrites::ALL,
         })
     };
-    let pipeline = make(
-        if model { "fs_entity_model" } else { "fs_entity" },
-        true,
-        wgpu::DepthBiasState {
-            constant: 128,
-            slope_scale: 0.0,
-            clamp: 0.0,
-        },
-        wgpu::BlendState::ALPHA_BLENDING,
-        wgpu::ColorWrites::ALL,
-    );
+    let pipeline = make(model);
+    let model_pipeline = runs.map(|_| make(true));
     let vertex = frame
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -338,7 +353,11 @@ fn render_entry(
         pass.set_bind_group(0, &frame.group, &[]);
         pass.set_vertex_buffer(0, vertex.slice(..));
         pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        if let (Some(runs), Some(model_pipeline)) = (runs, model_pipeline.as_ref()) {
+            entity_batch::draw_models(&mut pass, runs, model_pipeline, &pipeline);
+        } else {
+            pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        }
     }
     readback(&frame, encoder)
 }
@@ -884,6 +903,59 @@ mod entity_model_pixels {
                 .iter()
                 .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
             assert_eq!(drawn, visible, "cull {cull}, front {front}");
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn ordered_model_runs_match_generic_pixels_with_blending_and_near_clipping() {
+        for texture_alpha in [20_u8, 128, 255] {
+            let mut posed = cube(0, texture_alpha, 192, false);
+            for vertex in &mut posed {
+                vertex.color = u32::from_le_bytes([96, 64, 255, 192]);
+            }
+            // Coincident faces make the alpha-blended equal-depth order visible.
+            // The glint between ordinary models must not reorder either side.
+            let mut cpu = cube(36, texture_alpha, 160, false);
+            for vertex in &mut cpu {
+                vertex.color = u32::from_le_bytes([255, 64, 48, 160]);
+            }
+            cpu.extend(cube(1, texture_alpha, 128, false));
+            let mut batch = EntityBatch::default();
+            batch.update(&cpu, &[], &[], &[], false);
+            let mut runs = entity_batch::ModelRuns::default();
+            runs.push(posed.len() as u32, true);
+            runs.append(&batch.model_runs);
+            assert_eq!(runs.get().unwrap().len(), 3);
+            posed.extend_from_slice(&batch.combined);
+            assert_eq!(runs.vertices(), posed.len() as u32);
+            let atlas = [96, 128, 192, texture_alpha].repeat(16);
+            // The perspective camera is inside the cubes. Their side faces
+            // cross its near plane, unlike the identity projection fixture.
+            for projection in [Mat4::IDENTITY, world_projection(90.0, 1.0, 1000.0)] {
+                let generic = render_entry(&posed, [4, 4], &atlas, projection, false, false)
+                    .expect("generic mixed entity pixels");
+                let split = render_entry_runs(
+                    &posed,
+                    [4, 4],
+                    &atlas,
+                    projection,
+                    false,
+                    false,
+                    runs.get(),
+                )
+                .expect("ordered model/general entity pixels");
+                assert_eq!(split, generic, "texture alpha {texture_alpha}");
+                if texture_alpha >= 128 {
+                    assert!(
+                        split
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|p| p[..3] != [0, 0, 0])
+                    );
+                }
+            }
         }
     }
 
