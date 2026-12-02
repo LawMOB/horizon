@@ -8,7 +8,6 @@ pub(super) mod biome_facts;
 mod borrowed_panic_tests;
 mod borrowed_tick;
 mod breeding;
-mod camera_near_culling;
 mod combat_adaptations;
 mod conversion_identity;
 mod death_tail;
@@ -7933,16 +7932,6 @@ impl Game<'_> {
             let range = edge * 64.0 * scale;
             let distance_squared = d.length_squared();
             if distance_squared >= range * range {
-                continue;
-            }
-            // The model may cover most of the view when the camera enters it.
-            if camera_near_culling::hide_mob_near_camera(
-                self.camera_type,
-                is_player,
-                camera,
-                mob,
-                alpha,
-            ) {
                 continue;
             }
             let beam = horizon_client::mobs::guardian::beam(mob, alpha as f32);
