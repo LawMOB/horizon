@@ -38,13 +38,6 @@ pub(super) fn set_up_surface(
         .ok_or("surface has no supported configuration")?;
     config.format = surface_format(&caps.formats, config.format);
     config.view_formats = vec![config.format.remove_srgb_suffix()];
-    // iOS captures show long, CPU-idle drawable acquisition while GPU work is near the
-    // refresh budget. Keep FIFO, but allow CAMetalLayer's triple-buffered queue so the
-    // render thread can record the next frame instead of waiting on the second drawable.
-    config.desired_maximum_frame_latency = surface_frame_latency(
-        config.desired_maximum_frame_latency,
-        cfg!(target_os = "ios"),
-    );
     // Screenshots copy the presented frame back from the swapchain, frame
     // generation's present thread copies its frames in.
     if caps.usages.contains(wgpu::TextureUsages::COPY_SRC) {
@@ -71,15 +64,6 @@ pub(super) fn set_up_surface(
     Renderer::configure(device, surface, &config, None, device_lost)?;
     Ok((config, caps))
 }
-/// Use the three-slot surface queue on iOS; preserve wgpu's choice elsewhere.
-fn surface_frame_latency(current: u32, ios: bool) -> u32 {
-    if ios {
-        3
-    } else {
-        current
-    }
-}
-
 /// What `pick_adapter` knows of one of a backend's adapters.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AdapterChoice {
@@ -269,15 +253,7 @@ pub(super) fn log_sprite_split(info: &wgpu::AdapterInfo, split: u32, layers: u32
 }
 #[cfg(test)]
 mod tests {
-    use super::{AdapterChoice, pick_adapter, surface_frame_latency};
-    #[test]
-    fn ios_uses_three_surface_slots_and_other_platforms_keep_their_choice() {
-        assert_eq!(surface_frame_latency(2, true), 3);
-        assert_eq!(surface_frame_latency(1, true), 3);
-        assert_eq!(surface_frame_latency(2, false), 2);
-        assert_eq!(surface_frame_latency(3, false), 3);
-    }
-
+    use super::{AdapterChoice, pick_adapter};
     /// #13493: a hybrid laptop under Wayland. The NVIDIA GPU can't present to the window,
     /// so the integrated GPU that drives the compositor is next, never the one that failed.
     #[test]
