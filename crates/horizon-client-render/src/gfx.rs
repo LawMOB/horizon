@@ -1656,6 +1656,7 @@ pub struct Renderer {
     static_entity_indices: wgpu::Buffer,
     static_entity_index_quads: u32,
     entity_batch: EntityBatch,
+    entity_model_draws: entity_batch::ModelRuns,
     /// Ordinary entity models posed on the GPU; `None` without compute shaders.
     entity_skin: Option<entity_skin::EntitySkin>,
     group: wgpu::BindGroup,
@@ -4600,6 +4601,7 @@ impl Renderer {
             static_entity_indices,
             static_entity_index_quads,
             entity_batch: EntityBatch::default(),
+            entity_model_draws: entity_batch::ModelRuns::default(),
             entity_skin,
             group,
             fluid_group,
@@ -8833,6 +8835,17 @@ impl Renderer {
             skin.map_or(0, |s| s.vertices)
         };
         let entity_quads = entity_quads + posed / 4;
+        self.entity_model_draws.clear();
+        if posed > 0 {
+            if let Some(skinner) = self.entity_skin.as_ref()
+                && skinner.model_runs.vertices() == posed
+            {
+                self.entity_model_draws.append(&skinner.model_runs);
+            } else {
+                self.entity_model_draws.fallback(posed);
+            }
+        }
+        self.entity_model_draws.append(&self.entity_batch.model_runs);
         let weather_quads = frame.weather.len() as u32 / 4;
         let world_quads = entity_quads
             + text_quads
@@ -10344,7 +10357,22 @@ impl Renderer {
                 pass.set_bind_group(0, &self.entity_group, &[]);
                 pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
                 if self.prepared_draws.is_empty() {
-                    pass.draw_indexed(0..entity_quads * 6, 0, 0..1);
+                    let runs = self.entity_model_draws.get().filter(|runs| {
+                        entity_stage.is_none() && !pack_entities && runs.len() > 1
+                    });
+                    if let Some(runs) = runs {
+                        // Keep the posed-prefix/CPU order, alpha blending and
+                        // equal-depth ties. A glint no longer makes the crowd
+                        // use the general fragment shader.
+                        entity_batch::draw_models(
+                            &mut pass,
+                            runs,
+                            &self.model_entity_pipeline,
+                            &self.entity_pipeline,
+                        );
+                    } else {
+                        pass.draw_indexed(0..entity_quads * 6, 0, 0..1);
+                    }
                 } else {
                     prepared_model::draw_ordered(
                         &mut pass,
