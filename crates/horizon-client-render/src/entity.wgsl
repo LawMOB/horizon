@@ -126,19 +126,15 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.clip = globals.view_proj * vec4(position, 1.0);
     out.proj = vec4(out.clip.xy * 0.5 + out.clip.w * 0.5, out.clip.zw);
     out.uv = uv;
+    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
+    let lm = textureSampleLevel(lightmap, lightmap_sampler,
+        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
     // Celestial bodies, clouds, beacon beams, End portals and breaking cracks are unlit.
     let unlit = overlay == 2u || overlay == 4u || overlay == 6u || overlay == 9u || overlay == 10u
         || overlay == 11u || overlay == 12u;
-    out.light_color = vec4(1.0);
-    // Do not run dynamic-light loops or sample the lightmap for unlit vertices.
-    // The ordinary model path still samples the live day/night lightmap.
-    if !unlit {
-        let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
-        out.light_color = textureSampleLevel(lightmap, lightmap_sampler,
-            clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
-        if globals.colored_count.x > 0u {
-            out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
-        }
+    out.light_color = select(lm, vec4(1.0), unlit);
+    if globals.colored_count.x > 0u && !unlit {
+        out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
     }
     // Overlay 6 (beacon beams): the light bytes carry the sprite's v range; 11 and 12
     // (cracks): the destroy stage sprite's origin.
@@ -158,17 +154,13 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.color = c;
     out.back_color = back;
     out.overlay_color = overlay_texel(overlay);
-    // Sky geometry is exempt from render-distance fog. Clouds need only their
-    // own distance; keep the two world-fog lengths for ordinary geometry.
-    out.fog_distance = vec2(0.0);
-    if overlay == 4u {
-        out.fog_distance.x = length(position);
-    } else if overlay < 2u || overlay > 4u {
-        let eye = position - globals.view_origin.xyz;
-        out.fog_distance = vec2(length(eye), max(length(eye.xz), abs(eye.y)));
-    }
+    // Sky geometry (clouds, celestial bodies) is exempt from render-distance fog.
+    let eye = position - globals.view_origin.xyz;
+    out.fog_distance.x = select(length(eye), 0.0, overlay >= 2u && overlay <= 4u);
+    out.fog_distance.y = select(max(length(eye.xz), abs(eye.y)), 0.0, overlay >= 2u && overlay <= 4u);
     out.overlay = overlay;
     out.glint_uv = vec2(0.0);
+    if overlay == 4u { out.fog_distance.x = length(position); }
     return out;
 }
 @vertex fn vs_entity(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
@@ -668,46 +660,19 @@ fn weather_texel(uv: vec2<f32>, rect: vec4<f32>, dimensions: vec2<u32>) -> vec2<
 
 struct WeatherTime { values: vec4<f32> }
 @group(1) @binding(1) var<uniform> weather_time: WeatherTime;
-// Weather only needs the transformed position, atlas coordinates, lighting, fog and
-// its flat atlas rectangle. Keeping it out of the general Out interface avoids carrying
-// portal, glint, overlay and culling varyings for every rain vertex.
-struct WeatherOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
-    @location(2) fog_distance: vec2<f32>,
-    @location(3) light_color: vec4<f32>,
-    @location(4) @interpolate(flat) weather_rect: vec4<f32>,
-}
-fn weather_vertex(position: vec3<f32>, uv: vec2<f32>, rect: vec4<f32>,
-    color: vec4<f32>, light: vec4<u32>) -> WeatherOut {
-    var out: WeatherOut;
-    out.clip = globals.view_proj * vec4(position, 1.0);
-    out.uv = uv;
-    out.color = color;
-    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
-    out.light_color = textureSampleLevel(lightmap, lightmap_sampler,
-        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
-    if globals.colored_count.x > 0u {
-        out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)),
-            out.light_color.a);
-    }
-    let eye = position - globals.view_origin.xyz;
-    out.fog_distance = vec2(length(eye), max(length(eye.xz), abs(eye.y)));
-    out.weather_rect = rect;
-    return out;
-}
 @vertex fn vs_weather(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) rect: vec4<f32>, @location(3) animation: vec4<f32>,
     @location(4) bases: vec4<u32>, @location(5) color: vec4<f32>,
-    @location(6) light: vec4<u32>, @location(7) snow: u32) -> WeatherOut {
+    @location(6) light: vec4<u32>, @location(7) snow: u32) -> Out {
     let phase = weather_phase(animation, bases, snow, weather_time.values);
-    return weather_vertex(position, uv + phase, rect, color, light);
+    var out = entity_vertex(position, uv + phase, 0u, color, light, vec4(0.0));
+    out.weather_rect = rect;
+    return out;
 }
-@fragment fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
+@fragment fn fs_weather(in: Out) -> @location(0) vec4<f32> {
     return frame_stored(weather_color(in));
 }
-fn weather_color(in: WeatherOut) -> vec4<f32> {
+fn weather_color(in: Out) -> vec4<f32> {
     // Repeat within this sprite, never across the atlas. The atlas uses nearest
     // filtering and no mipmaps, so fractional UVs have no seam derivatives.
     let texel = weather_texel(in.uv, in.weather_rect, textureDimensions(atlas));
