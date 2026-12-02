@@ -188,9 +188,7 @@ impl Input<'_> {
         let bottom = (CLOUD_HEIGHT - self.camera.y) as f32;
         // The inward faces of the 3x3 cells around the camera are only seen from inside the
         // layer; outside it they are back-facing, so the mesh need not follow the camera there.
-        // Fast clouds always draw both flat sides: crossing the layer or a
-        // subcell changes only the uniform, never their geometry.
-        let inside_layer = !self.fast && bottom <= 0.0 && bottom + 4.0 >= 0.0;
+        let inside_layer = bottom <= 0.0 && bottom + 4.0 >= 0.0;
         let (sub_x, sub_z) = if inside_layer {
             (
                 (x / 12.0).floor() as i32 - cell_x as i32,
@@ -205,8 +203,8 @@ impl Input<'_> {
             // One more ring than the range, for the cells the snapped origin can uncover.
             radius: radius_cells(self.range) + SNAP_CELLS as i32,
             fast: self.fast,
-            top: !self.fast && bottom <= 0.0,
-            bottom: !self.fast && bottom + 4.0 >= 0.0,
+            top: bottom <= 0.0,
+            bottom: bottom + 4.0 >= 0.0,
             sub_x,
             sub_z,
         };
@@ -528,42 +526,6 @@ mod tests {
         let (rebuilt, uniform) = mesh.prepare(&input);
         assert!(rebuilt);
         assert_eq!(input.camera.x as f32 + uniform.offset[0], cell as f32);
-    }
-
-    #[test]
-    fn fast_clouds_keep_geometry_through_height_and_color_changes() {
-        let texture = (8, 8, (0..64).map(|i| i % 3 != 0).collect());
-        let mut input = Input {
-            texture: &texture,
-            uv: [0.5; 2],
-            camera: glam::DVec3::new(1.0, 100.0, 1.0),
-            time: 0,
-            partial_tick: 0.0,
-            range: 2,
-            fast: true,
-            color: [1.0; 4],
-        };
-        let mut mesh = Mesh::default();
-        assert!(mesh.prepare(&input).0);
-        let edge = SNAP_CELLS as f64 * 12.0 - 4.0;
-        for (x, y, z, color) in [
-            (1.0, CLOUD_HEIGHT, 1.0, [1.0, 0.7, 0.4, 1.0]),
-            (edge, CLOUD_HEIGHT + 2.0, edge, [0.1, 0.2, 0.3, 0.8]),
-            (12.0, CLOUD_HEIGHT + 5.0, 12.0, [0.3, 0.4, 0.5, 0.5]),
-            (1.0, CLOUD_HEIGHT - 1.0, 1.0, [1.0; 4]),
-        ] {
-            input.camera = glam::DVec3::new(x, y, z);
-            input.color = color;
-            let (rebuilt, uniform) = mesh.prepare(&input);
-            assert!(!rebuilt);
-            assert_eq!(uniform.offset[1], (CLOUD_HEIGHT - y) as f32);
-            let mut fresh = Mesh::default();
-            fresh.prepare(&input);
-            assert_eq!(
-                bytemuck::cast_slice::<_, u8>(&mesh.vertices),
-                bytemuck::cast_slice::<_, u8>(&fresh.vertices)
-            );
-        }
     }
 
     #[test]
