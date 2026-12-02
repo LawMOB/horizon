@@ -89,11 +89,7 @@ pub fn par_chunks_mut_with<T: Send>(
     // the lock is only held while a chunk is taken, never while it runs.
     let pending: std::sync::Mutex<Vec<&mut [T]>> =
         std::sync::Mutex::new(items.chunks_mut(chunk).collect());
-    let work = || {
-        while let Some(slice) = pending.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            f(slice);
-        }
-    };
+    let work = || drain_chunks(&pending, &f);
     std::thread::scope(|scope| {
         let helpers = worker_count().saturating_sub(1).clamp(1, count - 1);
         let threads: Vec<_> = (0..helpers)
@@ -110,9 +106,31 @@ pub fn par_chunks_mut_with<T: Send>(
     });
 }
 
+/// Take each chunk before processing it: the queue's guard must be gone while
+/// `f` runs, so another thread can take the next chunk at the same time.
+fn drain_chunks<T>(pending: &std::sync::Mutex<Vec<&mut [T]>>, f: impl Fn(&mut [T])) {
+    loop {
+        let next = pending.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let Some(slice) = next else { break };
+        f(slice);
+    }
+}
+
 #[cfg(test)]
 mod par_chunks_tests {
-    use super::par_chunks_mut_with;
+    use super::{drain_chunks, par_chunks_mut_with};
+
+    #[test]
+    fn chunk_processing_releases_the_queue() {
+        let mut items = [0usize; 4];
+        let pending = std::sync::Mutex::new(items.chunks_mut(2).collect());
+        drain_chunks(&pending, |chunk| {
+            assert!(pending.try_lock().is_ok(), "chunk work holds the queue lock");
+            chunk.fill(7);
+        });
+        drop(pending);
+        assert_eq!(items, [7; 4]);
+    }
 
     /// Every item is visited exactly once, in parallel and on the caller
     /// alone: each adds one to itself, whatever thread its chunk ran on.
