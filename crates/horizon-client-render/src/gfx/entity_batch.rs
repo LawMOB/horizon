@@ -88,6 +88,100 @@ pub(super) fn model_overlay(layer: u32) -> bool {
     matches!(layer & 0xffff, 0 | 1 | 5 | 16..=31)
 }
 
+/// Consecutive ordinary vertices using one fragment shader. These are draw
+/// ranges only: vertex order, alpha blending and equal-depth ties stay put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ModelRun {
+    pub first: u32,
+    pub count: u32,
+    pub model: bool,
+}
+
+/// A special layer must not move an otherwise ordinary crowd to the general
+/// shader. Highly interleaved layers retain the original single-draw path.
+#[derive(Default)]
+pub(super) struct ModelRuns {
+    runs: Vec<ModelRun>,
+    vertices: u32,
+    fallback: bool,
+}
+
+impl ModelRuns {
+    pub(super) const LIMIT: usize = 16;
+
+    pub(super) fn clear(&mut self) {
+        self.runs.clear();
+        self.vertices = 0;
+        self.fallback = false;
+    }
+
+    pub(super) fn vertices(&self) -> u32 {
+        self.vertices
+    }
+
+    pub(super) fn get(&self) -> Option<&[ModelRun]> {
+        (!self.fallback).then_some(&self.runs)
+    }
+
+    pub(super) fn fallback(&mut self, vertices: u32) {
+        self.runs.clear();
+        self.vertices = vertices;
+        self.fallback = true;
+    }
+
+    pub(super) fn push(&mut self, count: u32, model: bool) {
+        if count == 0 {
+            return;
+        }
+        let first = self.vertices;
+        self.vertices += count;
+        if self.fallback {
+            return;
+        }
+        if let Some(last) = self.runs.last_mut()
+            && last.model == model
+        {
+            last.count += count;
+        } else if self.runs.len() < Self::LIMIT {
+            self.runs.push(ModelRun {
+                first,
+                count,
+                model,
+            });
+        } else {
+            self.fallback(self.vertices);
+        }
+    }
+
+    /// Join a posed prefix and the CPU ordinary stream, merging their boundary
+    /// when the shaders match. Storage is retained and bounded across frames.
+    pub(super) fn append(&mut self, other: &Self) {
+        if other.fallback {
+            self.fallback(self.vertices + other.vertices);
+        } else {
+            for run in &other.runs {
+                self.push(run.count, run.model);
+            }
+        }
+    }
+}
+
+/// Draw the validated ranges without changing triangle order. The pipelines
+/// share layouts and differ only in their vertex/fragment entry points.
+pub(super) fn draw_models<'a>(
+    pass: &mut wgpu::RenderPass<'a>,
+    runs: &[ModelRun],
+    model: &'a wgpu::RenderPipeline,
+    general: &'a wgpu::RenderPipeline,
+) {
+    for run in runs {
+        pass.set_pipeline(if run.model { model } else { general });
+        let first = run.first / 4 * 6;
+        pass.draw_indexed(first..first + run.count / 4 * 6, 0, 0..1);
+    }
+    pass.set_pipeline(general);
+}
+
 /// Ordinary vertices before every prepared cut, in one walk of the pre-batch stream.
 ///
 /// `EntityBatch::update` packs ordinary material first and draws the rest in later
@@ -164,6 +258,7 @@ pub(super) struct EntityBatch {
     /// True if every ordinary material vertex uses a model-shader overlay.
     /// Other materials and separately drawn frame tails do not affect it.
     pub(super) model_only: bool,
+    pub(super) model_runs: ModelRuns,
     /// Additive quads tagged `OIT_ENTITY` that the last `update` moved into the
     /// last material (improved transparency on): the dragon's eyes, which share
     /// the additive buffer with its rays.
@@ -227,6 +322,7 @@ impl EntityBatch {
         }
         let mut counts = [0usize; MATERIALS];
         self.model_only = true;
+        self.model_runs.clear();
         let mut start = 0;
         while start < quads.len() {
             let kind = material(quads[start][0].layer, oit);
@@ -234,10 +330,17 @@ impl EntityBatch {
                 .iter()
                 .position(|quad| material(quad[0].layer, oit) != kind)
                 .map_or(quads.len(), |n| start + 1 + n);
-            if kind == 0 && self.model_only {
-                self.model_only = entities[start * 4..end * 4]
-                    .iter()
-                    .all(|vertex| model_overlay(vertex.layer));
+            if kind == 0 {
+                let mut ordinary = quads[start..end].iter();
+                while let Some(quad) = ordinary.next() {
+                    if self.model_runs.get().is_none() {
+                        self.model_runs.push((ordinary.len() as u32 + 1) * 4, false);
+                        break;
+                    }
+                    let model = quad.iter().all(|vertex| model_overlay(vertex.layer));
+                    self.model_only &= model;
+                    self.model_runs.push(4, model);
+                }
             }
             self.runs[kind].push((start, end - start));
             counts[kind] += end - start;
@@ -391,6 +494,68 @@ mod tests {
         assert!(!batch.model_only, "unknown overlays use the general shader");
         batch.update(&[], &quad(2), &[], &[], false);
         assert!(batch.model_only, "empty ordinary draw resets the selection");
+    }
+
+    #[test]
+    fn mixed_model_runs_keep_material_order_offsets_and_bounded_fallback() {
+        let quad = |layer| {
+            [Vertex {
+                layer,
+                ..geometry(1, false)[0]
+            }; 4]
+        };
+        let entities: Vec<_> = [0, 1, SHADOW_OVERLAY, 36, 0, 7, 16]
+            .into_iter()
+            .flat_map(quad)
+            .collect();
+        let mut batch = EntityBatch::default();
+        batch.update(&entities, &quad(2), &quad(36), &[], false);
+        let run = |first, count, model| ModelRun { first, count, model };
+        assert_eq!(
+            batch.model_runs.get().unwrap(),
+            &[
+                run(0, 8, true),
+                run(8, 4, false),
+                run(12, 4, true),
+                run(16, 4, false),
+                run(20, 4, true),
+            ],
+        );
+        let expected: Vec<_> = entities
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|q| material(q[0].layer, false) == 0)
+            .flat_map(|q| q.iter().copied())
+            .collect();
+        assert_eq!(
+            bytemuck::cast_slice::<Vertex, u8>(&batch.combined[..24]),
+            bytemuck::cast_slice::<Vertex, u8>(&expected),
+        );
+        let mut combined = ModelRuns::default();
+        combined.push(8, true);
+        combined.append(&batch.model_runs);
+        assert_eq!(combined.vertices(), 32);
+        assert_eq!(combined.get().unwrap()[0], run(0, 16, true));
+        assert_eq!(combined.get().unwrap()[1], run(16, 4, false));
+
+        let mut mixed = quad(0);
+        mixed[3].layer = 36;
+        batch.update(&mixed, &[], &[], &[], false);
+        assert_eq!(batch.model_runs.get().unwrap(), &[run(0, 4, false)]);
+        let fragmented: Vec<_> = (0..ModelRuns::LIMIT + 1)
+            .flat_map(|i| quad(if i.is_multiple_of(2) { 0 } else { 36 }))
+            .collect();
+        batch.update(&fragmented, &[], &[], &[], false);
+        assert!(batch.model_runs.get().is_none());
+        assert_eq!(batch.model_runs.vertices(), fragmented.len() as u32);
+        combined.clear();
+        combined.push(8, true);
+        combined.append(&batch.model_runs);
+        assert!(combined.get().is_none());
+        assert_eq!(combined.vertices(), 8 + fragmented.len() as u32);
+        batch.update(&quad(0), &[], &[], &[], false);
+        assert_eq!(batch.model_runs.get().unwrap(), &[run(0, 4, true)]);
     }
 
     #[test]
