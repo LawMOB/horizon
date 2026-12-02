@@ -202,13 +202,61 @@ fn camera_relative_bounds_are_rebased_before_querying() {
     culler.camera = [10.25, -4.5, 7.75];
     let key = culler
         .query_camera_bounds(
-            glam::Vec3::new(2.0, 4.0, -1.0),
-            glam::Vec3::new(-2.0, -1.0, 3.0),
+            glam::Vec3::new(4.0, 4.0, -1.0),
+            glam::Vec3::new(2.0, -1.0, 3.0),
         )
         .unwrap();
-    assert_eq!(key.min.map(f64::from_bits), [8.25, -5.5, 6.75]);
-    assert_eq!(key.max.map(f64::from_bits), [12.25, -0.5, 10.75]);
+    assert_eq!(key.min.map(f64::from_bits), [12.25, -5.5, 6.75]);
+    assert_eq!(key.max.map(f64::from_bits), [14.25, -0.5, 10.75]);
     assert_eq!(culler.stats_value()["entity_vertices_scanned"], 2);
+}
+
+#[test]
+fn bounds_containing_the_camera_need_no_occlusion_query() {
+    let mut culler = AsyncOcclusionCuller::new().unwrap();
+    culler.camera = [10.25, -4.5, 7.75];
+    assert!(
+        culler
+            .query_camera_bounds(glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0))
+            .is_none()
+    );
+    // Every face is inclusive: a plane cannot fit between the eye and that face.
+    for axis in 0..3 {
+        for upper in [false, true] {
+            let mut lo = [-1.0; 3];
+            let mut hi = [1.0; 3];
+            if upper {
+                hi[axis] = 0.0;
+            } else {
+                lo[axis] = 0.0;
+            }
+            assert!(
+                culler
+                    .query_camera_bounds(glam::Vec3::from_array(lo), glam::Vec3::from_array(hi))
+                    .is_none()
+            );
+        }
+    }
+    // Outward quarter-block rounding can bring a nearby box onto the eye.
+    assert!(
+        culler
+            .query_camera_bounds(
+                glam::Vec3::new(0.01, -1.0, -1.0),
+                glam::Vec3::new(0.24, 1.0, 1.0),
+            )
+            .is_none()
+    );
+    // A separated box must still enter the normal occlusion path.
+    assert!(
+        culler
+            .query_camera_bounds(
+                glam::Vec3::new(0.26, -1.0, -1.0),
+                glam::Vec3::new(0.49, 1.0, 1.0),
+            )
+            .is_some()
+    );
+    let eye = Vec3::new(10.25, -4.5, 7.75);
+    assert!(culler.query_entity_bounds(Aabb::new(eye, eye)).is_none());
 }
 
 #[test]
