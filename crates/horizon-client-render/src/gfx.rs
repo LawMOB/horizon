@@ -2812,7 +2812,7 @@ impl Renderer {
         );
         let sky_base = pipeline(
             "Sky base",
-            "vs_sky",
+            "vs_sky_base",
             "fs_sky_base",
             &[],
             tri,
