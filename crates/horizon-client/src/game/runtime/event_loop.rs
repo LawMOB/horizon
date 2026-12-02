@@ -22,14 +22,25 @@ pub(super) fn redraw_flow(frame_drawn: &mut bool, offscreen: bool, now: Instant)
 
 /// iOS's UIKit drawRect callback is a separate drawing schedule from Metal's drawable
 /// availability. Drive one frame before the run loop waits, and use that frame's result
-/// to choose the next wakeup. A refused surface backs off; an inactive app draws nothing.
+/// to choose the next wakeup. A refused surface backs off from the attempt's start,
+/// including time already spent acquiring or limiting it; an inactive app draws nothing.
 #[cfg(any(target_os = "ios", test))]
 pub(super) fn draw_before_wait(active: bool, draw: impl FnOnce() -> bool) -> ControlFlow {
+    draw_before_wait_with_clock(active, Instant::now, draw)
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn draw_before_wait_with_clock(
+    active: bool,
+    now: impl FnOnce() -> Instant,
+    draw: impl FnOnce() -> bool,
+) -> ControlFlow {
     if !active {
         return ControlFlow::Wait;
     }
+    let attempted_at = now();
     let mut drawn = draw();
-    redraw_flow(&mut drawn, false, Instant::now())
+    redraw_flow(&mut drawn, false, attempted_at)
 }
 
 pub(super) trait EventLoopCtl {
@@ -93,6 +104,43 @@ mod tests {
         // Resume immediately retries the frame without waiting for a UIKit invalidation.
         assert_eq!(draw_before_wait(true, || draw(true)), ControlFlow::Poll);
         assert_eq!(frames.get(), 5);
+    }
+
+    #[test]
+    fn refused_draw_retry_counts_time_already_spent_in_the_attempt() {
+        use std::cell::Cell;
+
+        let started = Instant::now();
+        for spent in [3, 16, 32].map(Duration::from_millis) {
+            let now = Cell::new(started);
+            let flow = draw_before_wait_with_clock(
+                true,
+                || now.get(),
+                || {
+                    now.set(started + spent);
+                    false
+                },
+            );
+            assert_eq!(
+                flow,
+                ControlFlow::WaitUntil(started + Duration::from_millis(16)),
+            );
+            let ControlFlow::WaitUntil(due) = flow else {
+                panic!("a refused frame must keep its retry deadline");
+            };
+            assert_eq!(
+                due.saturating_duration_since(now.get()),
+                Duration::from_millis(16).saturating_sub(spent),
+            );
+        }
+        assert_eq!(
+            draw_before_wait_with_clock(
+                false,
+                || panic!("an inactive app must not start an attempt"),
+                || panic!("an inactive app must not draw"),
+            ),
+            ControlFlow::Wait,
+        );
     }
 
     #[test]
