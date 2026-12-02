@@ -932,21 +932,18 @@ struct NativeModelOut {
 // it; the dark disc (y = -4) below the horizon when the camera is low.
 struct SkyOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) ray: vec3<f32>,
+    @location(0) ndc: vec2<f32>,
 }
 @vertex fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     let p = vec2(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1));
     var out: SkyOut;
     out.clip = vec4(p, 0.0, 1.0);
-    out.ray = unnormalized_view_ray(p);
+    out.ndc = p;
     return out;
 }
-fn unnormalized_view_ray(ndc: vec2<f32>) -> vec3<f32> {
-    return (globals.inverse_view * vec4(ndc.x * globals.misc.z * globals.misc.w,
-        ndc.y * globals.misc.w, -1.0, 0.0)).xyz;
-}
 fn view_ray(ndc: vec2<f32>) -> vec3<f32> {
-    return normalize(unnormalized_view_ray(ndc));
+    return normalize((globals.inverse_view * vec4(ndc.x * globals.misc.z * globals.misc.w,
+        ndc.y * globals.misc.w, -1.0, 0.0)).xyz);
 }
 const PI: f32 = 3.14159265;
 // Interpolated (spherical, cylindrical) distance where the ray meets a disc
@@ -1068,11 +1065,10 @@ fn sky_finished(color: vec3<f32>) -> vec4<f32> {
     return vec4(color, 1.0);
 }
 @fragment fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
-    return sky_finished(sky_along_ray(normalize(in.ray)));
+    return sky_finished(sky_along_ray(view_ray(in.ndc)));
 }
 @fragment fn fs_sky_base(in: SkyOut) -> @location(0) vec4<f32> {
-    // disc_distance uses only ray ratios, so its length need not be restored.
-    return sky_finished(sky_along_ray_base(in.ray));
+    return sky_finished(sky_along_ray_base(view_ray(in.ndc)));
 }
 // The sunrise/sunset fan as geometry: the clip position is projected by the
 // CPU with the sky's unjittered view, and the apex weight (1 at the apex, 0 at
@@ -1093,8 +1089,7 @@ struct SunriseOut {
     return vec4(0.0);
 }
 @fragment fn fs_dark_disc(in: SkyOut) -> @location(0) vec4<f32> {
-    // As above, the disc intersection is invariant under a positive ray scale.
-    let d = in.ray;
+    let d = view_ray(in.ndc);
     let dist = disc_distance(d, -4.0);
     if dist.x < 0.0 { discard; }
     return frame_stored(vec4(sky_fog(vec3(0.0), dist), 1.0));
