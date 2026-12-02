@@ -18,7 +18,7 @@ const PREFIX: &str = "horizon_sky_";
 /// The fragment entry that calls the pack: vanilla's colour in, an opaque colour out.
 const PACK_ENTRY: &str = "
 @fragment fn horizon_sky_fs_pack(in: horizon_sky_SkyOut) -> @location(0) vec4<f32> {
-    let d = normalize(in.ray);
+    let d = horizon_sky_view_ray(in.ndc);
     let color = vec4(horizon_line_in(horizon_sky_sky_along_ray(d)), 1.0);
     return vec4(horizon_line_out(sky(SkyInput(d, color)).rgb), 1.0);
 }
