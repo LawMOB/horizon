@@ -219,84 +219,6 @@ pub fn draw_part(
     }
 }
 
-thread_local! {
-    /// Geometry is only needed during a layered draw, never across poses or atlases.
-    static LAYER_GEOMETRY: std::cell::RefCell<Vec<Vertex>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-}
-
-/// Banner layers share a pose and normals. Transform the cloth once, then
-/// apply each material in the same layer/face/emissive order as draw_part.
-fn draw_part_layers(
-    part: &ModelPart,
-    name: &str,
-    parent: Mat4,
-    adjust: &dyn Fn(&str, &mut [f32; 9]),
-    paints: &[Option<Paint>],
-    out: &mut Vec<Vertex>,
-) {
-    let mut layers = paints.iter().flatten();
-    let Some(first) = layers.next() else { return };
-    let world_lights =
-        |p: &Paint| p.lights == diffuse_lights(false) || p.lights == diffuse_lights(true);
-    // Other lighting bakes a quantized shade into each tint. Keep that path
-    // exact, and avoid scratch work when only one material actually draws.
-    if layers.next().is_none() || !paints.iter().flatten().all(world_lights) {
-        for paint in paints.iter().flatten() {
-            draw_part(part, name, parent, adjust, *paint, out);
-        }
-        return;
-    }
-    LAYER_GEOMETRY.with_borrow_mut(|geometry| {
-        geometry.clear();
-        let unit = Rect {
-            u0: 0.0,
-            v0: 0.0,
-            u1: 1.0,
-            v1: 1.0,
-            w: 16,
-            h: 16,
-        };
-        draw_part(
-            part,
-            name,
-            parent,
-            adjust,
-            Paint {
-                sprite: unit,
-                tint: 0xFFFFFF,
-                glow: None,
-                ..*first
-            },
-            geometry,
-        );
-        for paint in paints.iter().flatten() {
-            let color = pack_color(paint.tint, 255, 1.0);
-            for quad in geometry.chunks_exact(4) {
-                for (sprite, light) in std::iter::once((paint.sprite, paint.light))
-                    .chain(paint.glow.map(|sprite| (sprite, FULL_BRIGHT)))
-                {
-                    out.extend(quad.iter().map(|vertex| Vertex {
-                        uv: [
-                            sprite.u0 + (sprite.u1 - sprite.u0) * vertex.uv[0],
-                            sprite.v0 + (sprite.v1 - sprite.v0) * vertex.uv[1],
-                        ],
-                        color,
-                        light,
-                        ..*vertex
-                    }));
-                }
-            }
-        }
-        geometry.clear();
-        // Custom models can be arbitrarily large; do not retain their peak allocation.
-        if geometry.capacity() > 4096 {
-            *geometry = Vec::new();
-        }
-    });
-}
-
 /// `Direction.toYRot` for horizontal facings (south 0, west 90, north 180, east 270).
 fn y_rot(facing: &str) -> f32 {
     match facing {
@@ -3521,19 +3443,20 @@ impl BlockEntityRenderer {
             let none = |_: &str, _: &mut [f32; 9]| {};
             draw_part(main, "root", transform, &none, paint, out);
         }
+        if let Some(paint) = paint(flag_texture, 0xFFFFFF) {
+            draw_part(flag, "root", transform, &wave, paint, out);
+        }
         if crumbling {
-            if let Some(paint) = paint(flag_texture, 0xFFFFFF) {
-                draw_part(flag, "root", transform, &wave, paint, out);
-            }
             return;
         }
-        let mut layers = [None; 18];
-        layers[0] = paint(flag_texture, 0xFFFFFF);
-        layers[1] = paint("entity/banner/base", *color);
-        for (i, (texture, tint)) in (scene.banner)(pos).iter().take(16).enumerate() {
-            layers[i + 2] = paint(texture, *tint);
+        if let Some(paint) = paint("entity/banner/base", *color) {
+            draw_part(flag, "root", transform, &wave, paint, out);
         }
-        draw_part_layers(flag, "root", transform, &wave, &layers, out);
+        for (texture, tint) in (scene.banner)(pos).iter().take(16) {
+            if let Some(paint) = paint(texture, *tint) {
+                draw_part(flag, "root", transform, &wave, paint, out);
+            }
+        }
     }
 }
 
@@ -4054,85 +3977,6 @@ mod tests {
             Kind::None
         ));
     }
-    #[test]
-    fn layered_cloth_matches_independent_draws_with_emissive_and_custom_parts() {
-        let face = [
-            [0.0, 0.0, 0.0, 0.125, -0.25],
-            [16.0, 0.0, 0.0, 0.875, -0.25],
-            [16.0, 16.0, 0.0, 0.875, 1.25],
-            [0.0, 16.0, 0.0, 0.125, 1.25],
-        ];
-        let pose = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let child = ModelPart {
-            pose: [1.0, 2.0, 3.0, 0.2, -0.3, 0.5, 1.0, 0.75, 1.25],
-            polygons: vec![face, face],
-            children: Vec::new(),
-        };
-        let part = ModelPart {
-            pose,
-            polygons: vec![face],
-            children: vec![("flag".to_owned(), child)],
-        };
-        let sprite = Rect {
-            u0: 0.125,
-            v0: 0.25,
-            u1: 0.5,
-            v1: 0.75,
-            w: 16,
-            h: 32,
-        };
-        let glow = Rect {
-            u0: 0.625,
-            v0: 0.25,
-            u1: 0.875,
-            v1: 0.5,
-            ..sprite
-        };
-        let base = Mat4::from_translation(Vec3::new(-2.25, 64.5, 3.125))
-            * Mat4::from_rotation_y(0.4);
-        for lights in [diffuse_lights(false), diffuse_lights(true), (Vec3::Y, Vec3::X)] {
-            let mut paints = [None; 18];
-            for (i, paint) in paints.iter_mut().enumerate() {
-                if i != 3 {
-                    *paint = Some(Paint {
-                        sprite,
-                        tint: 0x123456 + i as u32 * 0x030201,
-                        light: 32 | 96 << 8,
-                        lights,
-                        glow: (i % 2 == 0).then_some(glow),
-                    });
-                }
-            }
-            for layers in [&paints[..], &paints[..1], &paints[..0]] {
-                let visits = std::cell::Cell::new(0);
-                let animate = |name: &str, p: &mut [f32; 9]| {
-                    visits.set(visits.get() + 1);
-                    if name == "flag" {
-                        p[3] = 0.15;
-                    }
-                };
-                let mut expected = Vec::new();
-                for paint in layers.iter().flatten() {
-                    draw_part(&part, "root", base, &animate, *paint, &mut expected);
-                }
-                visits.set(0);
-                let mut actual = Vec::new();
-                draw_part_layers(&part, "root", base, &animate, layers, &mut actual);
-                assert_eq!(
-                    bytemuck::cast_slice::<Vertex, u8>(&actual),
-                    bytemuck::cast_slice::<Vertex, u8>(&expected),
-                );
-                if layers.len() == 18 && lights == diffuse_lights(false) {
-                    assert_eq!(
-                        visits.get(),
-                        2,
-                        "each model part poses once for all layers"
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn mix_light_matches_shader() {
         let lights = diffuse_lights(false);
