@@ -1043,6 +1043,12 @@ impl AsyncOcclusionCuller {
         if (0..3).any(|axis| !min[axis].is_finite() || !max[axis].is_finite()) {
             return None;
         }
+        // A complete opaque plane cannot separate the eye from bounds containing it.
+        // Fail open before cache lookup and worker work, as the plane test would.
+        // Test the conservative, quantized bounds rather than the original model.
+        if (0..3).all(|axis| self.camera[axis] >= min[axis] && self.camera[axis] <= max[axis]) {
+            return None;
+        }
         Some(CullKey {
             camera: self.camera.map(f64::to_bits),
             min: min.map(f64::to_bits),
