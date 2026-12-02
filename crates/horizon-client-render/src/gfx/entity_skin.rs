@@ -15,7 +15,7 @@
 
 use horizon_shader_api::stages::RAY_ENTITY_QUAD;
 
-use super::entity_batch::model_overlay;
+use super::entity_batch::{ModelRuns, model_overlay};
 use super::native_entity::EntityRuns;
 use super::pack_timing::PassTiming;
 use super::upload::Uploads;
@@ -181,6 +181,25 @@ impl SkinFrame {
     fn model_only(&self) -> bool {
         self.jobs.iter().all(|job| job.count == 0 || model_overlay(job.overlay))
     }
+
+    fn model_runs(&self, runs: &mut ModelRuns) {
+        runs.clear();
+        for job in self.jobs.iter().filter(|job| job.count != 0) {
+            // A normal frame is a contiguous sequence of whole quads. Other
+            // output layouts keep the original unsplit draw path.
+            if job.dst != runs.vertices()
+                || !job.count.is_multiple_of(4)
+                || job.count > self.vertices.saturating_sub(job.dst)
+            {
+                runs.fallback(self.vertices);
+                return;
+            }
+            runs.push(job.count, model_overlay(job.overlay));
+        }
+        if runs.vertices() != self.vertices {
+            runs.fallback(self.vertices);
+        }
+    }
 }
 
 /// Jobs per row of workgroups (the dispatch limit is 65535 per dimension).
@@ -198,6 +217,7 @@ pub(super) struct EntitySkin {
     /// The last successfully registered frame's ordinary jobs use only overlays
     /// handled by the model shader; silhouettes are drawn separately.
     pub(super) model_only: bool,
+    pub(super) model_runs: ModelRuns,
     /// For a native pack's `[entity]` stage: the runs of the next frame's posed vertices that
     /// it lights (`Renderer::take_entity_runs`).
     pub(super) kinds: EntityRuns,
@@ -283,6 +303,7 @@ impl EntitySkin {
             },
             staged: Vec::new(),
             model_only: false,
+            model_runs: ModelRuns::default(),
             kinds: EntityRuns::default(),
             group: None,
         })
@@ -303,6 +324,7 @@ impl EntitySkin {
         frame: &SkinFrame,
     ) -> bool {
         self.model_only = false;
+        self.model_runs.clear();
         if frame.reset {
             self.model.clear();
             self.model_buffer = None;
@@ -315,6 +337,7 @@ impl EntitySkin {
             let registered = self.model_buffer.is_some() || frame.jobs.is_empty();
             if registered {
                 self.model_only = frame.model_only();
+                frame.model_runs(&mut self.model_runs);
             }
             return registered;
         }
@@ -344,6 +367,7 @@ impl EntitySkin {
             self.model_buffer = Some(buffer);
         }
         self.model_only = frame.model_only();
+        frame.model_runs(&mut self.model_runs);
         true
     }
 
@@ -624,6 +648,50 @@ mod tests {
         assert!(frame.model_only(), "padding writes no fragments");
         frame.clear_draws();
         assert!(frame.model_only(), "an empty frame retains no previous overlays");
+    }
+
+    #[test]
+    fn model_runs_follow_posed_destinations_and_reject_gaps() {
+        use super::super::entity_batch::ModelRun;
+        let mut frame = SkinFrame::default();
+        for (dst, count, overlay) in [(0, 8, 0), (8, 4, 36), (12, 12, 31)] {
+            frame.jobs.push(SkinJob {
+                dst,
+                count,
+                overlay,
+                ..Default::default()
+            });
+        }
+        frame.jobs.push(SkinJob {
+            dst: 999,
+            count: 0,
+            overlay: 38,
+            ..Default::default()
+        });
+        frame.vertices = 24;
+        let mut runs = ModelRuns::default();
+        frame.model_runs(&mut runs);
+        let run = |first, count, model| ModelRun { first, count, model };
+        assert_eq!(
+            runs.get().unwrap(),
+            &[run(0, 8, true), run(8, 4, false), run(12, 12, true)],
+        );
+        frame.jobs[1].dst = 12;
+        frame.model_runs(&mut runs);
+        assert!(runs.get().is_none(), "a gap retains the unsplit draw");
+        assert_eq!(runs.vertices(), 24);
+        frame.jobs[1].dst = 8;
+        frame.jobs[1].count = 3;
+        frame.model_runs(&mut runs);
+        assert!(runs.get().is_none(), "a partial quad cannot select a pipeline");
+        frame.jobs[1].count = 4;
+        frame.vertices = 20;
+        frame.model_runs(&mut runs);
+        assert!(runs.get().is_none(), "jobs cannot extend beyond the draw");
+        frame.clear_draws();
+        frame.model_runs(&mut runs);
+        assert!(runs.get().unwrap().is_empty());
+        assert_eq!(runs.vertices(), 0);
     }
 
     #[test]
