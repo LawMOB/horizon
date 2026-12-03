@@ -108,6 +108,7 @@ struct Draw<'a> {
     layout: wgpu::PipelineLayout,
     bindings: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
     raw: bool,
     hdr_lighting: bool,
     material_frame: Option<super::super::native_post::NativeFrame>,
@@ -544,6 +545,7 @@ impl<'a> Draw<'a> {
             layout,
             bindings,
             group,
+            uniform,
             raw: false,
             hdr_lighting: true,
             material_frame: None,
@@ -1824,4 +1826,100 @@ fn interpolated_base_sky_matches_fragment_rays_across_the_frame() {
         spatial_variation,
         "sky fixture must exercise a spatial colour gradient"
     );
+}
+
+/// The actual terrain vertex and fragments keep settled sections and the near/far fade-in
+/// identical to the former equation, including opaque leaf texels and cutout holes.
+#[test]
+#[ignore = "daily"]
+fn settled_terrain_visibility_keeps_the_fade_and_cutout_pixels() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("terrain visibility and former fade equation"),
+        source: wgpu::ShaderSource::Wgsl(
+            (super::super::terrain_shader()
+                + r#"
+override TEST_TIER: u32 = 0u;
+override TEST_OVERLAY: u32 = 0u;
+@vertex fn test_vertex(@builtin(vertex_index) i: u32) -> TerrainWire {
+    let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
+    let origin = globals.colored_lights[0];
+    let position = vec3(0.0);
+    var o = terrain_vertex(position, vec2(0.5), TEST_TIER, vec4(1.0),
+        vec2(240u), origin.xyz, origin.w);
+    if TEST_OVERLAY != 0u {
+        // The previous, unconditional equation is the reference, not the optimized result.
+        o.visibility = mix(1.0, instance_visibility(origin.w),
+            clamp((length(position + origin.xyz) - 16.0) / 16.0, 0.0, 1.0));
+    }
+    o.clip = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    return to_wire(o);
+}
+"#)
+                .into(),
+        ),
+    });
+    const FOG: [f32; 4] = [0.1, 0.3, 0.6, 1.0];
+    const BACKGROUND: [f64; 4] = [0.125, 0.25, 0.5, 0.75];
+    // Expected visibility is independent of the shader branch: settled, within 16 blocks,
+    // halfway through the 16..32 transition, then beyond it.
+    let cases = [
+        (8.0, 1.0, 1.0),
+        (24.0, 1.0, 1.0),
+        (512.0, 1.0, 1.0),
+        (8.0, 0.25, 1.0),
+        (16.0, 0.25, 1.0),
+        (24.0, 0.25, 0.625),
+        (32.0, 0.25, 0.25),
+        (512.0, 0.75, 0.75),
+    ];
+    let mut globals = super::super::Globals {
+        view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+        fog_color: FOG,
+        fog: [1e9, 2e9, 1e9, 2e9],
+        filtering: [0.0, 1.0, 0.0, 0.0],
+        ..bytemuck::Zeroable::zeroed()
+    };
+    for alpha in [64, 255] {
+        let mut draw = Draw::new(&device, &queue, true, &globals, alpha);
+        draw.shader = shader.clone();
+        draw.hdr_lighting = false;
+        for (opaque, entry) in [(true, "fs_opaque"), (false, "fs_solid")] {
+            let layer = if opaque {
+                u32::from(crate::mesher::OPAQUE_LAYER)
+            } else {
+                0
+            };
+            for (distance, visibility, expected_visibility) in cases {
+                globals.colored_lights[0] =
+                    super::super::section_instance([distance, 0.0, 0.0], 0, visibility);
+                queue.write_buffer(&draw.uniform, 0, bytemuck::bytes_of(&globals));
+                let reference = draw.render(false, entry, layer, 1, BACKGROUND);
+                let actual = draw.render(false, entry, layer, 0, BACKGROUND);
+                assert_eq!(
+                    actual, reference,
+                    "{entry}: distance={distance}, visibility={visibility}, alpha={alpha}"
+                );
+                if !opaque && alpha < 128 {
+                    assert_eq!(actual, BACKGROUND.map(|c| c as f32), "cutout hole");
+                } else {
+                    for channel in 0..3 {
+                        let texel = [200.0, 100.0, 50.0][channel] / 255.0;
+                        let expected = FOG[channel] * (1.0 - expected_visibility)
+                            + texel * expected_visibility;
+                        assert!(
+                            (actual[channel] - expected).abs() < 0.001,
+                            "{entry} channel {channel}: {} vs {expected}; \
+                             distance={distance}, visibility={visibility}, alpha={alpha}",
+                            actual[channel]
+                        );
+                    }
+                    assert_eq!(actual[3], 1.0, "terrain coverage");
+                }
+            }
+        }
+    }
 }
