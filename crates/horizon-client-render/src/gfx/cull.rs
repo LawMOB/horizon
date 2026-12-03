@@ -46,7 +46,15 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
+use wgpu::util::DeviceExt;
+
 const WORDS: u64 = 5 * 4;
+/// The box's 12 triangles, counter-clockwise seen from outside. Shared corner
+/// indices let the GPU reuse the vertex shader's projected box bounds.
+const BOX_INDICES: [u16; 36] = [
+    0, 6, 2, 0, 4, 6, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 7, 3, 2, 6, 7, 0, 3, 1, 0, 2, 3, 4, 5,
+    7, 4, 7, 6,
+];
 /// A tested section's box, around its origin: its cell grown by a block.
 pub const SECTION_BOX: [[f32; 3]; 2] = [[-1.0; 3], [17.0; 3]];
 /// Mesh bounds already contain `BOUNDS_PAD`; grow them to a block of padding
@@ -160,6 +168,7 @@ struct DepthGroup {
 
 pub struct Cull {
     pipeline: wgpu::RenderPipeline,
+    box_indices: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     group: Option<Group>,
     depth_test: DepthTest,
@@ -222,7 +231,7 @@ const RESULTS_USAGE: wgpu::BufferUsages =
 const READBACK_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::COPY_DST);
 
-/// The first `n` values of a packed lookup in WGSL `source` (`fn name`, as cull.wgsl's
+/// The first `n` values of a packed lookup in WGSL `source` (`fn name`, as gpu_occlusion.wgsl's
 /// `box_triangle_corner`): four bits each, eight a word, its words in the order of its cases.
 #[cfg(test)]
 pub(super) fn packed_lookup(source: &str, name: &str, n: usize) -> Vec<u32> {
@@ -419,6 +428,11 @@ impl Cull {
         }
         Some(Self {
             pipeline,
+            box_indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Section culling box indices"),
+                contents: bytemuck::cast_slice(&BOX_INDICES),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
             layout,
             group: None,
             depth_test,
@@ -639,7 +653,7 @@ impl Cull {
     }
 
     /// In the world pass after phase 1 (`Early`): draw the tested boxes
-    /// against its depth. Leaves the pass's pipeline and group 0 changed.
+    /// against its depth. Leaves the pass's pipeline, group 0 and index buffer changed.
     pub fn test(&self, pass: &mut wgpu::RenderPass<'_>) {
         let Some(Group { group, .. }) = &self.group else {
             return;
@@ -649,7 +663,8 @@ impl Cull {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
-        pass.draw(0..36, 0..self.test_data.len() as u32);
+        pass.set_index_buffer(self.box_indices.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..BOX_INDICES.len() as u32, 0, 0..self.test_data.len() as u32);
     }
 
     /// Before the world pass (`InShader`): the binding of the depth the
@@ -702,7 +717,8 @@ impl Cull {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.set_bind_group(1, depth, &[]);
-        pass.draw(0..36, 0..self.test_data.len() as u32);
+        pass.set_index_buffer(self.box_indices.slice(..), wgpu::IndexFormat::Uint16);
+        pass.draw_indexed(0..BOX_INDICES.len() as u32, 0, 0..self.test_data.len() as u32);
     }
 
     /// After the world passes: copy the results for reading back, when a
@@ -1017,20 +1033,19 @@ mod tests {
         }
     }
 
-    /// The box's 12 triangles, as cull.wgsl and gpu_occlusion.wgsl draw them: two per face,
+    /// The box's indexed and GPU-driven triangles: two per face,
     /// counter-clockwise seen from outside, corners by bit (x 1, y 2, z 4).
     #[test]
-    fn the_packed_box_corners_are_the_box_triangles() {
+    fn the_indexed_and_packed_box_corners_are_the_box_triangles() {
         let triangles = [
             0, 6, 2, 0, 4, 6, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 7, 3, 2, 6, 7, 0, 3, 1, 0, 2,
             3, 4, 5, 7, 4, 7, 6,
         ];
-        for source in [
-            include_str!("cull.wgsl"),
-            include_str!("gpu_occlusion.wgsl"),
-        ] {
-            assert_eq!(packed_lookup(source, "box_triangle_corner", 36), triangles);
-        }
+        assert_eq!(BOX_INDICES.map(u32::from), triangles);
+        assert_eq!(
+            packed_lookup(include_str!("gpu_occlusion.wgsl"), "box_triangle_corner", 36),
+            triangles
+        );
     }
 
     #[test]
