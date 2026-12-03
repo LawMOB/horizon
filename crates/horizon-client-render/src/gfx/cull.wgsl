@@ -33,23 +33,6 @@ struct Test {
 @group(0) @binding(4) var<uniform> globals: Globals;
 @group(0) @binding(5) var<uniform> params: Params;
 
-// The corners (bit 0: x, bit 1: y, bit 2: z) of the box's 12 triangles,
-// counter-clockwise seen from outside: 0 6 2, 0 4 6, 1 3 7, 1 7 5, 0 1 5, 0 5 4,
-// 2 7 3, 2 6 7, 0 3 1, 0 2 3, 4 5 7, 4 7 6.
-// Packed four bits each, eight a word, read through a switch: a constant array indexed by the
-// vertex would be a private array, which Adreno's Vulkan compiler (build 0676.41) fails to link.
-fn box_triangle_corner(v: u32) -> u32 {
-    var word: u32;
-    switch v / 8u {
-        case 0u: { word = 0x31640260u; }
-        case 1u: { word = 0x05105717u; }
-        case 2u: { word = 0x76237245u; }
-        case 3u: { word = 0x54320130u; }
-        default: { word = 0x00006747u; }
-    }
-    return (word >> (v % 8u * 4u)) & 0xfu;
-}
-
 struct Box {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) test: u32,
@@ -70,6 +53,8 @@ fn corner(origin: vec3<f32>, low: vec3<f32>, high: vec3<f32>, c: u32) -> vec3<f3
 // the section may show there. A box failing everywhere would have every
 // fragment of its section fail the depth test against the final depth,
 // which is only nearer.
+// An index buffer supplies the eight shared corner IDs (bits x 1, y 2, z 4),
+// so the screen rectangle need not be recalculated for every triangle corner.
 @vertex
 fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box {
     let test = tests[t];
@@ -97,15 +82,17 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
     let near = all(origin < vec3(1.0) - low) && all(origin > vec3(-1.0) - high);
     if near || (!behind && size.x * size.y > params.big * 4.0) {
         var p = vec2(-1.0, 1.0);
-        if v == 1u {
+        if v == 6u {
             p.y -= 0.05;
         } else if v == 2u {
             p.x += 0.05;
         }
-        out.position = select(vec4(0.0, 0.0, 0.0, 1.0), vec4(p, 1.0, 1.0), v < 3u);
+        // The first indexed triangle is 0, 6, 2: the original small triangle.
+        // The remaining ones are degenerate or back-facing.
+        out.position = vec4(p, 1.0, 1.0);
         return out;
     }
-    out.position = globals.view_proj * vec4(corner(origin, low, high, box_triangle_corner(v)), 1.0);
+    out.position = globals.view_proj * vec4(corner(origin, low, high, v), 1.0);
     return out;
 }
 
