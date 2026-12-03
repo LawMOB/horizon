@@ -1139,7 +1139,7 @@ mod forced_ring;
 mod mesh_job;
 mod relight_now;
 mod viewed_meshing;
-use bounded::nearest_first;
+use bounded::{mesh_room, nearest_first, take_mesh_sections};
 use dynamic_emission::light_region_ready;
 use forced_cover::ForcedCover;
 use mesh_job::{Faces, mesh_section};
@@ -2291,16 +2291,24 @@ impl Streaming {
         // jobs went stale long before a worker reached them (#3629). What
         // stays dirty is asked for again, from the current centre, as
         // capacity frees; `requeue` then has a small queue to keep close.
-        // Meshes waiting for upload count too: when uploads fall behind (a
-        // low frame rate at a wide distance), meshing on held gigabytes of
-        // them until the system swapped.
-        let room = (self.workers * 32).saturating_sub(self.meshing.len() + self.upload_backlog);
+        // Meshes waiting for upload count too, including those completed by
+        // this update: when uploads fall behind (a low frame rate at a wide
+        // distance), meshing on held gigabytes of them until the system swapped.
+        let mut room = mesh_room(
+            self.workers * 32,
+            self.meshing.len(),
+            self.upload_backlog,
+            uploads.len(),
+        );
         nearest_first(&mut candidates, room);
-        for (_, x, z, sections) in candidates.drain(..) {
+        for (_, x, z, _) in candidates.drain(..) {
+            if room == 0 {
+                break;
+            }
             let Some(region) = Self::region(world, x, z) else {
                 continue;
             };
-            world.dirty_sections.take_column(x, z);
+            let sections = take_mesh_sections(&mut world.dirty_sections, (x, z), &mut room);
             for sy in sections.iter().map(|sy| sy as i32) {
                 let first = self.meshed.insert((x, z));
                 self.sequence += 1;
