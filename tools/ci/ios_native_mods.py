@@ -130,6 +130,196 @@ def read_bundle(path: Path, expected_game: str) -> dict:
         }
 
 
+STARTUP_MOD_ID = "horizon_ios_native_startup"
+RUST_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def combine_startup_overwrites(parsed: list[dict], out: Path, horizon: str) -> None:
+    """Replace standard per-bundle main overwrites with one shared startup."""
+    if any(bundle["id"] == STARTUP_MOD_ID for bundle in parsed):
+        fail(f"native mod id {STARTUP_MOD_ID!r} is reserved for startup coordination")
+
+    entry_modules: list[str] = []
+    built_mods: list[str] = []
+    for bundle in parsed:
+        directory = out / bundle["id"]
+        mixin_path = directory / "horizon-mixin.toml"
+        source = mixin_path.read_text(encoding="utf-8")
+        startup_sources: list[str] = []
+        sections: list[str] = []
+        current: list[str] = []
+        for line in source.splitlines(keepends=True):
+            stripped = line.strip()
+            header = stripped.split("#", 1)[0].rstrip()
+            if header.startswith("[") and header.endswith("]") and "=" not in header:
+                if current:
+                    sections.append("".join(current))
+                current = [line]
+            else:
+                current.append(line)
+        if current:
+            sections.append("".join(current))
+
+        kept: list[str] = []
+        for section in sections:
+            try:
+                table = tomllib.loads(section)
+            except tomllib.TOMLDecodeError:
+                kept.append(section)
+                continue
+            injections = table.get("injection", [])
+            if isinstance(injections, dict):
+                injections = [injections]
+            main_overwrites = [
+                injection for injection in injections
+                if isinstance(injection, dict)
+                and injection.get("target") == "horizon_game::main"
+                and injection.get("kind") == "OVERWRITE"
+            ]
+            if main_overwrites:
+                for injection in main_overwrites:
+                    helper = injection.get("helper")
+                    if not isinstance(helper, str) or not safe_name(helper):
+                        fail(f"{bundle['path'].name}: invalid startup helper path {helper!r}")
+                    helper_path = directory.joinpath(*PurePosixPath(helper).parts)
+                    try:
+                        helper_source = helper_path.read_text(encoding="utf-8")
+                    except OSError as exc:
+                        fail(f"{bundle['path'].name}: cannot read startup helper {helper!r}: {exc}")
+                    required_calls = (
+                        "horizon_guest_stack::prepare_main();",
+                        "horizon_mod_host::exit_if_compile_child();",
+                        "horizon_client::entry::prepare();",
+                        "horizon_mod_host::main_with(",
+                    )
+                    if any(call not in helper_source for call in required_calls):
+                        fail(
+                            f"{bundle['path'].name}: startup overwrite {helper!r} is not the "
+                            "standard Horizon mod bootstrap and cannot be combined safely"
+                        )
+                    startup_sources.append(helper_source)
+                continue
+            kept.append(section)
+        mixin_path.write_text("".join(kept), encoding="utf-8")
+
+        mixin = tomllib.loads(mixin_path.read_text(encoding="utf-8"))
+        registrations = [
+            module for module in mixin.get("module", [])
+            if isinstance(module, dict) and module.get("id") == "registration"
+        ]
+        if len(registrations) > 1:
+            fail(f"{bundle['path'].name}: multiple registration modules are declared")
+        registration_name = None
+        if registrations:
+            registration_name = registrations[0].get("name")
+            if not isinstance(registration_name, str) or not RUST_IDENT.fullmatch(registration_name):
+                fail(f"{bundle['path'].name}: invalid registration module name {registration_name!r}")
+            if registration_name in entry_modules:
+                fail(f"{bundle['path'].name}: duplicate registration module name {registration_name!r}")
+        if startup_sources and registration_name is None:
+            fail(f"{bundle['path'].name}: startup overwrite has no registration module to combine")
+        if registration_name is not None:
+            for helper_source in startup_sources:
+                required_registration = (
+                    f"horizon_mod_host::{registration_name}::entries()",
+                    f"horizon_mod_host::{registration_name}::BUILT",
+                    "&[],",
+                )
+                if any(token not in helper_source for token in required_registration):
+                    fail(
+                        f"{bundle['path'].name}: startup overwrite does not use the standard "
+                        f"registration module {registration_name!r}"
+                    )
+            entry_modules.append(registration_name)
+
+        side = "client"
+        metadata_path = directory / "data" / "horizon-mod.toml"
+        if metadata_path.is_file():
+            try:
+                package = tomllib.loads(metadata_path.read_text(encoding="utf-8"))
+            except tomllib.TOMLDecodeError as exc:
+                fail(f"{bundle['path'].name}: invalid data/horizon-mod.toml: {exc}")
+            if package.get("id") != bundle["id"] or package.get("version") != bundle["version"]:
+                fail(f"{bundle['path'].name}: packaged mod metadata does not match native manifest")
+            side = package.get("side", "client")
+        if not isinstance(side, str):
+            fail(f"{bundle['path'].name}: package side must be a string")
+        side_variant = {"client": "Client", "server": "Server", "both": "Both"}.get(side)
+        if side_variant is None:
+            fail(f"{bundle['path'].name}: unsupported package side {side!r}")
+        built_mods.append(
+            "    mod_api::__private::native::BuiltMod { "
+            f"id: {json.dumps(bundle['id'])}, version: {json.dumps(bundle['version'])}, "
+            f"side: mod_api::Side::{side_variant} "
+            "},"
+        )
+
+    registration_lines = [
+        'pub const BUILT: &[mod_api::__private::native::BuiltMod] = &[',
+        *built_mods,
+        '];',
+        '',
+        'pub fn entries() -> Vec<mod_api::ModEntry> {',
+        '    let mut entries: Vec<mod_api::ModEntry> = Vec::new();',
+    ]
+    registration_lines.extend(
+        f'    entries.extend(super::{name}::entries());' for name in entry_modules
+    )
+    registration_lines.extend(['    entries', '}', ''])
+
+    source_lines = [
+        'fn horizon_ios_native_mods_startup() {',
+        '    horizon_guest_stack::prepare_main();',
+        '    horizon_mod_host::exit_if_compile_child();',
+        '    let startup = horizon_client::entry::prepare();',
+        '    #[cfg(any(target_os = "linux", target_os = "macos", windows))]',
+        '    std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);',
+        '    let mods = horizon_mod_host::ios_native_builtin::entries();',
+        '    horizon_mod_host::main_with(',
+        '        mods,',
+        '        &[],',
+        '        horizon_mod_host::ios_native_builtin::BUILT,',
+        '        startup,',
+        '    );',
+        '}',
+        '',
+    ]
+
+    coordinator = out / STARTUP_MOD_ID
+    coordinator.mkdir()
+    (coordinator / "bootstrap.rs").write_text(chr(10).join(source_lines), encoding="utf-8")
+    (coordinator / "registration.rs").write_text(
+        chr(10).join(registration_lines), encoding="utf-8"
+    )
+    toml_lines = [
+        "[mod]",
+        f'id = "{STARTUP_MOD_ID}"',
+        'version = "1.0.0"',
+        "priority = 2147483647",
+        "",
+        "[compatibility]",
+        f'horizon_revision = "{horizon}"',
+        "",
+        "[[module]]",
+        'id = "combined_registration"',
+        'file = "crates/horizon-mod-host/src/lib.rs"',
+        'name = "ios_native_builtin"',
+        'source = "registration.rs"',
+        'visibility = "pub"',
+        "",
+        "[[injection]]",
+        'id = "combined_startup"',
+        'target = "horizon_game::main"',
+        'kind = "OVERWRITE"',
+        'helper = "bootstrap.rs"',
+        "bindings = []",
+    ]
+    (coordinator / "horizon-mixin.toml").write_text(
+        chr(10).join(toml_lines) + chr(10), encoding="utf-8"
+    )
+    print("Combined native mod startup for: " + ", ".join(bundle["id"] for bundle in parsed) + ".")
+
+
 def checkout_revision(root: Path) -> str:
     try:
         return subprocess.check_output(
@@ -206,6 +396,8 @@ def prepare(args: argparse.Namespace) -> int:
                 target = destination.joinpath(*relative.parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(archive.read(entry))
+
+    combine_startup_overwrites(parsed, out, expected_horizon)
 
     write_env(
         env_path,
