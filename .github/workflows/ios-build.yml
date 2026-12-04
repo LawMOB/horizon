@@ -8,6 +8,7 @@ on:
       - ".github/workflows/ios-build.yml"
       - "native-mods/**"
       - "tools/ci/ios_native_mods.py"
+      - "tools/ci/test_ios_native_mods.py"
       - "tools/ci/ios_native_modules.rs"
       - "crates/**"
       - "Cargo.toml"
@@ -31,6 +32,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Check native startup coordination
+        run: python3 tools/ci/test_ios_native_mods.py
       - name: Validate native mods
         run: |
           set -euo pipefail
@@ -149,7 +152,7 @@ jobs:
           name: ios-native-mod-diagnostics
           path: native-mods-build.log
           if-no-files-found: ignore
-      - name: Package
+      - name: Package for TrollStore Lite (jailbreak RAM)
         env:
           IOS_PROFILE: jailbreak-ram
         run: |
