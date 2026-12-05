@@ -1,3 +1,9 @@
+// Adapted from horizon-ios-source (MIT).
+// Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
+// See ../../LICENSE for the original license notice.
+//! The Performance page's system calls on iOS: thermal state, Low Power Mode, free memory, the
+//! display link's frame rate range, the Metal Performance HUD, MetricKit and MetalFX.
+
 use super::{FrameRateRange, LINK};
 use crate::{DeviceState, Thermal};
 use objc2::rc::Retained;
@@ -20,7 +26,52 @@ unsafe extern "C" {
     fn os_proc_available_memory() -> usize;
 }
 
+/// UIKit queries stay on the main thread at window setup and the once-a-second device poll.
+/// Frame pacing only reads this cache, without sending Objective-C messages per frame.
+static MAXIMUM_FRAME_RATE: AtomicU32 = AtomicU32::new(60);
+
+pub fn maximum_frame_rate() -> u32 {
+    MAXIMUM_FRAME_RATE.load(Ordering::Relaxed)
+}
+
+pub fn refresh_display_rate() {
+    // Safety: UIKit's documented properties, read on the main thread. The application keeps
+    // the windows and their screens alive while we inspect them. Use the window's screen for
+    // an external display; mainScreen is the fallback before the window becomes key.
+    unsafe {
+        let application: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+        let mut screen: *mut AnyObject = std::ptr::null_mut();
+        if !application.is_null() {
+            let windows: *mut AnyObject = msg_send![application, windows];
+            if !windows.is_null() {
+                let count: usize = msg_send![windows, count];
+                for index in 0..count {
+                    let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+                    if window.is_null() {
+                        continue;
+                    }
+                    let key: Bool = msg_send![window, isKeyWindow];
+                    if key.as_bool() {
+                        screen = msg_send![window, screen];
+                        break;
+                    }
+                }
+            }
+        }
+        if screen.is_null() {
+            screen = msg_send![class!(UIScreen), mainScreen];
+        }
+        if !screen.is_null() {
+            let maximum: isize = msg_send![screen, maximumFramesPerSecond];
+            if maximum > 0 {
+                MAXIMUM_FRAME_RATE.store(maximum.clamp(10, 120) as u32, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub fn device_state() -> DeviceState {
+    refresh_display_rate();
     // Safety: Foundation's documented class method and property reads; the C function takes
     // nothing.
     unsafe {
@@ -68,7 +119,7 @@ fn battery() -> (Option<u8>, bool) {
 
 pub fn set_frame_rate(fps: u32) {
     static LAST: AtomicU32 = AtomicU32::new(0);
-    let fps = fps.clamp(10, 120);
+    let fps = fps.clamp(10, maximum_frame_rate());
     let link = LINK.load(Ordering::Acquire);
     if link.is_null() || LAST.swap(fps, Ordering::Relaxed) == fps {
         return;
