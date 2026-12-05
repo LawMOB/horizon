@@ -20,6 +20,12 @@ pub const PAGE_BYTES: u64 = 256 << 20;
 /// wgpu-core adds to vertex buffers; the device's own limit still applies.
 pub const LARGE_PAGE_BYTES: u64 = (1 << 31) - (1 << 20);
 
+// iOS shares terrain buffers, their staging copies and the game's heap in RAM.
+// Bound the page that a grow holds both old and new: a dense view at a long
+// render distance starts another page instead of replacing a 256 MiB (or larger
+// translucent) buffer. Page-run batching still groups the resulting draws.
+const MOBILE_PAGE_BYTES: u64 = 64 << 20;
+
 /// Free vertex ranges: start -> length, never adjacent.
 #[derive(Debug, PartialEq)]
 struct FreeList(BTreeMap<u64, u64>);
@@ -109,10 +115,16 @@ impl Page {
 
 /// An arena with this many bytes in free ranges, at least half of its pages,
 /// has a page worth emptying (`Arena::sparsest`).
+#[cfg(not(target_os = "ios"))]
 const COMPACT_MIN_FREE: u64 = 128 << 20;
+#[cfg(target_os = "ios")]
+const COMPACT_MIN_FREE: u64 = MOBILE_PAGE_BYTES / 2;
 /// A page of at least this many bytes shrinks (`Arena::oversized`) when a page
 /// of its ranges in use halves it or is `PAGE_BYTES` smaller.
+#[cfg(not(target_os = "ios"))]
 const SHRINK_MIN_BYTES: u64 = 64 << 20;
+#[cfg(target_os = "ios")]
+const SHRINK_MIN_BYTES: u64 = MOBILE_PAGE_BYTES / 2;
 
 /// Terrain vertices in pages of at most `page_limit` vertices (devices cap
 /// buffer sizes): a section's vertices sit in one page.
@@ -213,6 +225,11 @@ impl Arena {
         // Pages of `page_bytes`, or less where the device's buffers (or the
         // storage bindings that read them whole) are smaller.
         let limits = device.limits();
+        let page_bytes = if cfg!(target_os = "ios") {
+            page_bytes.min(MOBILE_PAGE_BYTES)
+        } else {
+            page_bytes
+        };
         let mut bytes = limits.max_buffer_size.min(page_bytes);
         if usage.contains(wgpu::BufferUsages::STORAGE) {
             bytes = bytes.min(limits.max_storage_buffer_binding_size);
@@ -502,7 +519,10 @@ impl Arena {
         encoder: &mut wgpu::CommandEncoder,
         vertices: u64,
     ) -> Option<(u32, u64)> {
-        let len = Self::span(vertices).min(self.page_limit);
+        let len = Self::span(vertices);
+        if len > self.page_limit {
+            return None;
+        }
         if let Some(found) = self.alloc_existing(len) {
             return Some(found);
         }
@@ -560,7 +580,10 @@ impl Arena {
     /// A range of `vertices` in a page that exists already and is not being
     /// emptied: never grows the arena.
     pub fn alloc_existing(&mut self, vertices: u64) -> Option<(u32, u64)> {
-        let len = Self::span(vertices).min(self.page_limit);
+        let len = Self::span(vertices);
+        if len > self.page_limit {
+            return None;
+        }
         let closing = self.closing;
         self.pages
             .iter_mut()
@@ -571,7 +594,10 @@ impl Arena {
     /// `alloc_existing` for a mesh moved off the closing page: only pages in
     /// video memory, so compaction never pushes terrain into system memory.
     pub fn alloc_moved(&mut self, vertices: u64) -> Option<(u32, u64)> {
-        let len = Self::span(vertices).min(self.page_limit);
+        let len = Self::span(vertices);
+        if len > self.page_limit {
+            return None;
+        }
         let closing = self.closing;
         self.pages
             .iter_mut()
@@ -1471,6 +1497,64 @@ mod tests {
         assert!(arena.pages.is_empty());
     }
 
+    /// Filling a bounded page adds another one without moving any resident data;
+    /// freed space in an older page is still reused before another allocation.
+    #[test]
+    fn full_pages_stay_put_and_released_ranges_are_reused() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        // The same boundary as the phone's page budget, kept small for readback.
+        let mut arena = Arena::new(&device, 24, GRAIN, true);
+        arena.page_limit = 4 * GRAIN;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut uploads = super::super::upload::Uploads::new(&device);
+        let first: Vec<_> = (0..4)
+            .map(|i| {
+                let (page, start) = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
+                uploads.buffer(
+                    &mut encoder,
+                    arena.buffer(page),
+                    start * 24,
+                    &(100 + i as u32).to_le_bytes(),
+                );
+                (page, start)
+            })
+            .collect();
+        let first_buffer = arena.buffer(first[0].0).clone();
+        assert_eq!(arena.alloc(&device, &mut encoder, 5 * GRAIN), None);
+        assert_eq!(arena.alloc_existing(5 * GRAIN), None);
+        assert_eq!(arena.alloc_moved(5 * GRAIN), None);
+        let next = arena.alloc(&device, &mut encoder, GRAIN).unwrap();
+        assert_ne!(next.0, first[0].0);
+        assert_eq!(arena.buffer(first[0].0), &first_buffer);
+        uploads.buffer(
+            &mut encoder,
+            arena.buffer(next.0),
+            next.1 * 24,
+            &200u32.to_le_bytes(),
+        );
+        let allocated = arena.bytes();
+        arena.release(first[1].0, first[1].1, GRAIN);
+        assert_eq!(arena.alloc(&device, &mut encoder, GRAIN), Some(first[1]));
+        assert_eq!(arena.bytes(), allocated);
+        uploads.buffer(
+            &mut encoder,
+            arena.buffer(first[1].0),
+            first[1].1 * 24,
+            &300u32.to_le_bytes(),
+        );
+        uploads.finish(&encoder);
+        queue.submit([encoder.finish()]);
+        for (i, &(page, start)) in first.iter().enumerate() {
+            let expected = if i == 1 { 300 } else { 100 + i as u32 };
+            assert_eq!(read(&device, &queue, arena.buffer(page), start * 24), expected);
+        }
+        assert_eq!(read(&device, &queue, arena.buffer(next.0), next.1 * 24), 200);
+    }
+
     /// Every arena's pages stay within its cap and the device's limits: the
     /// whole-page storage bindings of flat draws and shader packs included.
     #[test]
@@ -1519,7 +1603,7 @@ mod tests {
         let mut exercised = false;
         for (device, _) in &devices {
             let limits = device.limits();
-            let large = limits.max_buffer_size > PAGE_BYTES;
+            let large = !cfg!(target_os = "ios") && limits.max_buffer_size > PAGE_BYTES;
             exercised |= large;
             for flat in [false, true] {
                 for split in [false, true] {
@@ -1539,7 +1623,7 @@ mod tests {
             }
         }
         if !exercised {
-            eprintln!("buffers end at PAGE_BYTES here: large pages not exercised");
+            eprintln!("large pages are capped here: large pages not exercised");
         }
     }
 
@@ -1630,8 +1714,10 @@ mod tests {
             meshes.push((99, mesh((0, 0), 64, 0)));
             // Grown past `SHRINK_MIN_BYTES` in the same encoder (the writes before
             // reach the grown buffer), then mostly freed, as after a teleport.
-            let big = (64u64 << 20).div_ceil(stride);
+            let big = SHRINK_MIN_BYTES.div_ceil(stride);
             let at = arena.alloc(&device, &mut encoder, big).unwrap();
+            assert_eq!(at.0, 0, "the live meshes and temporary range share one page");
+            assert!(arena.bytes() >= SHRINK_MIN_BYTES);
             arena.release(at.0, at.1, big);
             for (_, s) in meshes.extract_if(.., |(i, _)| ![0, 3, 6, 9, 12, 99].contains(i)) {
                 let (page, start, n) = part.of(&s).unwrap();
@@ -1736,7 +1822,7 @@ mod tests {
             })];
             arena.oversized().map(|(_, to)| to)
         };
-        let least = (64u64 << 20).div_ceil(24).next_multiple_of(GRAIN);
+        let least = SHRINK_MIN_BYTES.div_ceil(24).next_multiple_of(GRAIN);
         let quarter = least / 4 / GRAIN * GRAIN;
         assert_eq!(shrinks(least, quarter, false), Some(2 * quarter));
         assert_eq!(shrinks(least, quarter + GRAIN, false), None);
@@ -1754,6 +1840,34 @@ mod tests {
         assert_eq!(shrinks(least, quarter, true), Some(2 * quarter));
         arena.closing = Some(0);
         assert_eq!(arena.oversized(), None);
+
+        // A phone's nominal 64 MiB cap rounds DOWN to whole grains. At 24/28
+        // bytes per slot it is just below 64 MiB, so a 64 MiB shrink minimum
+        // would leave this isolated sparse page stranded forever.
+        for stride in [24, 28] {
+            let mut arena = Arena::translucent(&device, stride, 1 << 18);
+            let capacity = MOBILE_PAGE_BYTES / stride / GRAIN * GRAIN;
+            arena.page_limit = capacity;
+            let used = capacity / 4 / GRAIN * GRAIN;
+            arena.pages = vec![Some(Page {
+                buffer: buffer.clone(),
+                sources: None,
+                looks: None,
+                capacity,
+                free: FreeList(BTreeMap::from([(used, capacity - used)])),
+                host: false,
+            })];
+            assert_eq!(arena.sparsest_from(0), None, "no other page to move into");
+            if cfg!(target_os = "ios") {
+                assert_eq!(arena.oversized(), Some((0, 2 * used)), "stride {stride}");
+            } else {
+                assert_eq!(
+                    arena.oversized(),
+                    None,
+                    "desktop keeps its 64 MiB minimum"
+                );
+            }
+        }
     }
 
     #[test]
