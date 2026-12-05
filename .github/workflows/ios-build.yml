@@ -8,6 +8,7 @@ on:
       - ".github/workflows/ios-build.yml"
       - "native-mods/**"
       - "tools/ci/ios_native_mods.py"
+      - "tools/ci/test_ios_native_mods.py"
       - "tools/ci/ios_native_modules.rs"
       - "crates/**"
       - "Cargo.toml"
@@ -31,6 +32,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Check native startup coordination
+        run: python3 tools/ci/test_ios_native_mods.py
       - name: Validate native mods
         run: |
           set -euo pipefail
@@ -46,7 +49,7 @@ jobs:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ios-release-official-cgu16-lto-off
+          key: ios-release-official-cgu1-lto-thin
       - name: Build pinned horizon-mixins from local source
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
@@ -126,9 +129,9 @@ jobs:
         env:
           # Staged sources have no .git; use the validated Horizon revision.
           HORIZON_GAME_BUILD_ID: ${{ env.NATIVE_MODS_HORIZON || github.sha }}
-          IPHONEOS_DEPLOYMENT_TARGET: "15.0"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-          CARGO_PROFILE_RELEASE_LTO: "false"
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_LTO: "thin"
           CARGO_INCREMENTAL: "0"
         run: |
           set -euo pipefail
