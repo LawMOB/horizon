@@ -77,13 +77,18 @@ impl PageRuns {
         pages: &mut [(u32, Option<u32>)],
         base: usize,
     ) -> &[Run] {
-        // Group and page: one of each needs no reordering.
+        // Ordered keys need no sorting or draw copies, even across pages.
+        // One group and page also needs no regrouping.
         let page = |r: &Run| r.key & (3 << GROUP_SHIFT | u64::from(u32::MAX));
-        if self.runs.windows(2).all(|w| page(&w[0]) == page(&w[1])) {
+        if self.runs.windows(2).all(|w| w[0].key <= w[1].key)
+            || self.runs.windows(2).all(|w| page(&w[0]) == page(&w[1]))
+        {
             return &self.runs;
         }
-        // Stable: within a band and page the runs stay nearest first.
-        self.runs.sort_by_key(|r| r.key);
+        // Nonempty runs cover the draw list in order, so their distinct
+        // starts break key ties in input order. Keep the stable sort's
+        // nearest-first order without its temporary allocation.
+        self.runs.sort_unstable_by_key(|r| (r.key, r.start));
         self.scratch.clear();
         for r in &mut self.runs {
             let (s, e) = (r.start as usize, (r.start + r.len) as usize);
@@ -212,5 +217,93 @@ mod tests {
         grouped.clear();
         grouped.push(bits(1.0), 0, 0, 0, [0; 3]);
         assert!(grouped.regroup(&mut [], &mut [], 0).is_empty());
+    }
+
+    #[test]
+    fn mixed_keys_preserve_the_input_order_of_equal_keys() {
+        let mut grouped = PageRuns::default();
+        let (mut draws, mut pages) = (Vec::new(), Vec::new());
+        for n in 0..96 {
+            let page = n / 6 % 2;
+            let start = draws.len();
+            draws.push([n, 0, 0, 0, 0]);
+            pages.push((page, Some(n + 100)));
+            grouped.push_in(
+                (n % 3) as u8,
+                bits(10.0 + 64.0 * f64::from(n / 3 % 2)),
+                page,
+                start,
+                1,
+                [n, 0, 0],
+            );
+        }
+        let before_draws = draws.clone();
+        let before_pages = pages.clone();
+        let expected = [
+            [0, 12, 24, 36, 48, 60, 72, 84],
+            [6, 18, 30, 42, 54, 66, 78, 90],
+            [3, 15, 27, 39, 51, 63, 75, 87],
+            [9, 21, 33, 45, 57, 69, 81, 93],
+            [1, 13, 25, 37, 49, 61, 73, 85],
+            [7, 19, 31, 43, 55, 67, 79, 91],
+            [4, 16, 28, 40, 52, 64, 76, 88],
+            [10, 22, 34, 46, 58, 70, 82, 94],
+            [2, 14, 26, 38, 50, 62, 74, 86],
+            [8, 20, 32, 44, 56, 68, 80, 92],
+            [5, 17, 29, 41, 53, 65, 77, 89],
+            [11, 23, 35, 47, 59, 71, 83, 95],
+        ]
+        .concat();
+        let runs = grouped.regroup(&mut draws, &mut pages, 0);
+        let order: Vec<_> = runs.iter().map(|r| r.tag[0]).collect();
+        assert_eq!(order, expected);
+        for (start, &n) in expected.iter().enumerate() {
+            assert_eq!((runs[start].start, runs[start].len), (start as u32, 1));
+            assert_eq!(draws[start], before_draws[n as usize]);
+            assert_eq!(pages[start], before_pages[n as usize]);
+        }
+    }
+
+    #[test]
+    fn ordered_keys_with_repeated_pages_preserve_runs_and_draws() {
+        let (mut grouped, mut draws, mut pages) = list(&[
+            (10.0, 0, 2),
+            (20.0, 0, 1),
+            (30.0, 1, 2),
+            (40.0, 1, 1),
+            (70.0, 0, 2),
+            (80.0, 1, 1),
+        ]);
+        let before_runs = grouped.runs.clone();
+        let before_draws = draws.clone();
+        let before_pages = pages.clone();
+        let runs = grouped.regroup(&mut draws, &mut pages, 0);
+        assert_eq!(runs, before_runs.as_slice());
+        assert_eq!(draws, before_draws);
+        assert_eq!(pages, before_pages);
+    }
+
+    #[test]
+    fn empty_runs_do_not_split_equal_keys_or_reuse_their_starts() {
+        let (mut grouped, mut draws, mut pages) = list(&[
+            (5.0, 2, 0),
+            (10.0, 1, 1),
+            (15.0, 0, 0),
+            (20.0, 0, 2),
+            (25.0, 1, 0),
+            (30.0, 1, 1),
+            (35.0, 0, 0),
+            (40.0, 0, 1),
+            (80.0, 3, 0),
+        ]);
+        let runs: Vec<_> = grouped
+            .regroup(&mut draws, &mut pages, 0)
+            .iter()
+            .map(|r| (r.tag[0], r.start, r.len))
+            .collect();
+        assert_eq!(runs, [(3, 0, 2), (7, 2, 1), (1, 3, 1), (5, 4, 1)]);
+        let order: Vec<_> = draws.iter().map(|d| (d[0], d[1])).collect();
+        assert_eq!(order, [(3, 0), (3, 1), (7, 0), (1, 0), (5, 0)]);
+        assert_eq!(pages, [(0, None), (0, None), (0, None), (1, None), (1, None)]);
     }
 }
