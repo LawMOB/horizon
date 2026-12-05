@@ -43,12 +43,28 @@ pub struct DeviceState {
 pub fn device_state() -> DeviceState {
     imp::device_state()
 }
+/// The frame cap the current display can present. Unlimited options use its maximum;
+/// saved presets retain their requested FPS so they still work on ProMotion devices.
+pub fn effective_frame_cap(limit: i32) -> i32 {
+    frame_cap_for_display(limit, imp::maximum_frame_rate())
+}
+
+fn frame_cap_for_display(limit: i32, maximum: u32) -> i32 {
+    let maximum = maximum.clamp(10, 120) as i32;
+    if (1..260).contains(&limit) {
+        limit.min(maximum)
+    } else {
+        maximum
+    }
+}
+
 /// The reference implementation's minimum, maximum and preferred refresh rates.
 pub fn frame_rate_range(fps: u32) -> (f32, f32, f32) {
     let fps = fps.clamp(10, 120) as f32;
     ((fps * 2.0 / 3.0).max(10.0).round(), fps, fps)
 }
 pub fn window_ready() {
+    imp::refresh_display_rate();
     imp::request_high_frame_rate();
 }
 pub fn set_frame_rate(fps: u32) {
@@ -88,6 +104,10 @@ impl MetalFx {
 
 #[cfg(not(target_os = "ios"))]
 mod imp {
+    pub fn refresh_display_rate() {}
+    pub fn maximum_frame_rate() -> u32 {
+        120
+    }
     pub fn request_high_frame_rate() {}
     pub fn device_state() -> super::DeviceState {
         super::DeviceState::default()
@@ -121,7 +141,10 @@ mod imp {
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     mod perf;
-    pub use perf::{MetalFx, device_state, set_diagnostics, set_frame_rate, set_metal_hud};
+    pub use perf::{
+        MetalFx, device_state, maximum_frame_rate, refresh_display_rate, set_diagnostics,
+        set_frame_rate, set_metal_hud,
+    };
     static LINK: AtomicPtr<objc2::runtime::AnyObject> = AtomicPtr::new(std::ptr::null_mut());
     #[link(name = "QuartzCore", kind = "framework")]
     unsafe extern "C" {}
@@ -155,8 +178,8 @@ mod imp {
         );
     }
 
-    /// A display link asking for 120 frames a second, kept for the app's life. iOS runs a
-    /// ProMotion display at 60 Hz for an app unless something asks for more (Info.plist's
+    /// A display link asking for the screen's maximum frame rate, kept for the app's life.
+    /// iOS runs a ProMotion display at 60 Hz unless something asks for more (Info.plist's
     /// CADisableMinimumFrameDurationOnPhone allows it); the game's Metal frames, drawn from its own
     /// loop, then come as fast as the display.
     pub fn request_high_frame_rate() {
@@ -202,10 +225,11 @@ mod imp {
             let ranged: Bool =
                 msg_send![link, respondsToSelector: sel!(setPreferredFrameRateRange:)];
             if ranged.as_bool() {
-                let range = FrameRateRange::of(super::frame_rate_range(120));
+                let range = FrameRateRange::of(super::frame_rate_range(maximum_frame_rate()));
                 let _: () = msg_send![link, setPreferredFrameRateRange: range];
             } else {
-                let _: () = msg_send![link, setPreferredFramesPerSecond: 120isize];
+                let fps = maximum_frame_rate() as isize;
+                let _: () = msg_send![link, setPreferredFramesPerSecond: fps];
             }
             let run_loop: *mut AnyObject = msg_send![class!(NSRunLoop), mainRunLoop];
             let mode = NSString::from_str("kCFRunLoopCommonModes");
@@ -213,5 +237,25 @@ mod imp {
             std::mem::forget(target);
             LINK.store(link, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_cap_uses_the_display_without_overriding_lower_caps() {
+        assert_eq!(frame_cap_for_display(120, 60), 60);
+        assert_eq!(frame_cap_for_display(120, 120), 120);
+        assert_eq!(frame_cap_for_display(30, 60), 30);
+        assert_eq!(frame_cap_for_display(10, 120), 10);
+        for unlimited in [0, -1, 260, 1000] {
+            assert_eq!(frame_cap_for_display(unlimited, 60), 60);
+            assert_eq!(frame_cap_for_display(unlimited, 120), 120);
+        }
+        // The governor, dynamic resolution and display link receive the same budget.
+        let cap = frame_cap_for_display(120, 60);
+        assert_eq!(frame_rate_range(cap as u32), (40.0, 60.0, 60.0));
     }
 }
