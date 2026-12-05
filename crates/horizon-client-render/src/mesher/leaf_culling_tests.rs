@@ -13,6 +13,7 @@ use crate::{
 
 struct Fixture {
     assets: Assets,
+    facts: BlockFacts,
     biomes: Biomes,
     render: RenderAssets,
     visibility: horizon_world::block_render::FaceVisibility,
@@ -41,6 +42,7 @@ fn fixture() -> Fixture {
     let tables = MeshTables::new(&assets, &render, &facts, visibility.clone(), None).unwrap();
     Fixture {
         assets,
+        facts,
         biomes,
         render,
         visibility,
@@ -423,4 +425,158 @@ fn crossed_grass_keeps_its_unculled_faces_beside_opaque_blocks() {
         bytemuck::cast_slice::<_, u8>(&alone.solid),
         bytemuck::cast_slice::<_, u8>(&grass)
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn fast_leaf_cubes_seal_section_visibility_but_keep_light_facts() {
+    let f = fixture();
+    let leaf = state(&f, "minecraft:oak_leaves");
+    let facts = f.tables.facts(BlockStateId(leaf)).unwrap();
+    assert!(!facts.solid_render);
+    assert!(facts.light_permeable);
+    let mut chunk = Chunk::empty(0, 0);
+    // One complete leaf wall disconnects west from east only with fast leaves.
+    for y in 0..16 {
+        for z in 0..16 {
+            chunk.set(8, MIN_Y + y, z, leaf);
+        }
+    }
+    let mut mesher = mesher(&f, LeafCullingMode::Off);
+    assert_eq!(mesher.mesh(&around(&chunk), 0).visibility, ALL_VISIBLE);
+    mesher.cutout_leaves = false;
+    let visibility = mesher.mesh(&around(&chunk), 0).visibility;
+    let west_east = 1u64 << (Direction::West as u8 * 6 + Direction::East as u8);
+    let east_west = 1u64 << (Direction::East as u8 * 6 + Direction::West as u8);
+    assert_eq!(visibility & (west_east | east_west), 0);
+    assert_ne!(visibility, 0, "the spaces on either side remain connected");
+    mesher.shader_pack = true;
+    assert_eq!(mesher.mesh(&around(&chunk), 0).visibility, ALL_VISIBLE);
+    mesher.shader_pack = false;
+    // A single real opening must restore the flood-fill connection.
+    chunk.set(8, MIN_Y + 8, 8, 0);
+    assert_eq!(mesher.mesh(&around(&chunk), 0).visibility, ALL_VISIBLE);
+}
+
+#[test]
+#[ignore = "daily"]
+fn fast_leaf_cubes_hide_the_opaque_neighbours_shared_face() {
+    let f = fixture();
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(8, BASE, 8, state(&f, "minecraft:stone"));
+    chunk.set(9, BASE, 8, state(&f, "minecraft:oak_leaves"));
+    let mut mesher = mesher(&f, LeafCullingMode::Off);
+    assert_eq!(quads(&mesher.mesh(&around(&chunk), 0)), (6, 5));
+    mesher.cutout_leaves = false;
+    // The leaf face toward stone was already hidden; now stone's face toward
+    // the guaranteed opaque cube is hidden as well.
+    assert_eq!(quads(&mesher.mesh(&around(&chunk), 0)), (10, 0));
+}
+
+/// Rebuild per-face geometry caches as resource-pack baking does.
+fn transform_faces(
+    f: &mut Fixture,
+    model_name: &str,
+    mut transform: impl FnMut(&mut horizon_assets::bake::ModelQuad),
+) {
+    let mut changed = 0;
+    for (variant, model) in f.render.model_catalog.models_mut() {
+        if variant.model != model_name {
+            continue;
+        }
+        for face in &mut model.faces {
+            let mut quad = face.quad.clone();
+            transform(&mut quad);
+            *face = crate::models::catalog::BakedFace::new(
+                quad,
+                face.layer,
+                face.opaque,
+                face.translucent,
+                face.fusion,
+            );
+        }
+        model.cube = None;
+        changed += 1;
+    }
+    assert!(changed > 0, "fixture did not change {model_name}");
+    f.tables = MeshTables::new(&f.assets, &f.render, &f.facts, f.visibility.clone(), None).unwrap();
+}
+
+#[test]
+#[ignore = "daily"]
+fn fast_leaf_cubes_keep_their_boundary_toward_partial_leaf_models_in_every_mode() {
+    let mut f = fixture();
+    transform_faces(&mut f, "minecraft:block/birch_leaves", |quad| {
+        for p in &mut quad.positions {
+            p[1] *= 0.5;
+        }
+    });
+    let oak = state(&f, "minecraft:oak_leaves");
+    let birch = state(&f, "minecraft:birch_leaves");
+    assert!(f.tables.solid_with_fast_leaves[oak as usize]);
+    assert!(!f.tables.solid_with_fast_leaves[birch as usize]);
+    let (x, y, z) = (8, BASE + 2, 8);
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(x, y, z, oak);
+    let mut mesher = mesher(&f, LeafCullingMode::Off);
+    mesher.cutout_leaves = false;
+    let oak_layer = mesher.mesh(&around(&chunk), 0).solid[0].layer;
+    for (_, [dx, dy, dz], _) in DIRECTIONS {
+        // Back every partial leaf with another leaf to exercise Hidden too.
+        for distance in [1, 2] {
+            chunk.set(x + distance * dx, y + distance * dy, z + distance * dz, birch);
+        }
+    }
+    for mode in LeafCullingMode::ALL {
+        mesher.leaf_culling = mode;
+        let mesh = mesher.mesh(&around(&chunk), 0);
+        let oak_faces = mesh
+            .solid
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|face| face[0].layer == oak_layer)
+            .count();
+        assert_eq!(oak_faces, 6, "partial leaves opened the opaque cube in {mode:?}");
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn fast_leaf_neighbours_keep_protruding_solid_model_faces() {
+    let mut f = fixture();
+    transform_faces(&mut f, "minecraft:block/stone", |quad| {
+        for p in &mut quad.positions {
+            p[0] += 2.0;
+        }
+        quad.cull = None;
+    });
+    let stone = state(&f, "minecraft:stone");
+    let leaf = state(&f, "minecraft:oak_leaves");
+    let (x, y, z) = (8, BASE + 2, 8);
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(x, y, z, stone);
+    let mut mesher = mesher(&f, LeafCullingMode::Off);
+    mesher.cutout_leaves = false;
+    let alone = mesher.mesh(&around(&chunk), 0);
+    assert_eq!(alone.solid.len(), 24);
+    let stone_layer = alone.solid[0].layer;
+    for (_, [dx, dy, dz], _) in DIRECTIONS {
+        chunk.set(x + dx, y + dy, z + dz, leaf);
+    }
+    for mode in LeafCullingMode::ALL {
+        mesher.leaf_culling = mode;
+        let surrounded = mesher.mesh(&around(&chunk), 0);
+        let stone: Vec<_> = surrounded
+            .solid
+            .iter()
+            .copied()
+            .filter(|vertex| vertex.layer == stone_layer)
+            .collect();
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&alone.solid),
+            bytemuck::cast_slice::<_, u8>(&stone),
+            "opaque leaves skipped a protruding stone model in {mode:?}"
+        );
+    }
 }
