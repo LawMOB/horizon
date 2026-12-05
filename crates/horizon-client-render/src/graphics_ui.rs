@@ -75,7 +75,6 @@ pub enum H {
     PhoneDynamicResolution,
     PhoneHeatProtection,
     PhoneLowPower,
-    PhoneMemoryGuard,
     PhoneMetalHud,
     PhoneDiagnostics,
     PhoneIndicator,
@@ -695,11 +694,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         "Caps menus and paused worlds at 60 FPS to reduce heat and power use.",
                     ),
                     h(
-                        H::PhoneMemoryGuard,
-                        None,
-                        "Lowers Render Distance by two chunks when memory is running low, with a notification.",
-                    ),
-                    h(
                         H::PhoneIndicator,
                         None,
                         "A dot while playing: orange hot, red very hot, yellow Low Power Mode.",
@@ -1033,7 +1027,6 @@ impl H {
             ),
             H::PhoneHeatProtection => labelled("Heat Protection", on_off(s.phone.heat_protection)),
             H::PhoneLowPower => labelled("Follow Low Power Mode", on_off(s.phone.low_power)),
-            H::PhoneMemoryGuard => labelled("Memory Guard", on_off(s.phone.memory_guard)),
             H::PhoneMetalHud => labelled("Metal Performance HUD", on_off(s.phone.metal_hud)),
             H::PhoneDiagnostics => labelled("MetricKit Reports", on_off(s.phone.diagnostics)),
             H::PhoneIndicator => labelled("Throttle Indicator", on_off(s.phone.indicator)),
@@ -1171,7 +1164,6 @@ impl H {
             H::PhoneCalmMenus => Some(&mut p.calm_menus),
             H::PhoneHeatProtection => Some(&mut p.heat_protection),
             H::PhoneLowPower => Some(&mut p.low_power),
-            H::PhoneMemoryGuard => Some(&mut p.memory_guard),
             H::PhoneMetalHud => Some(&mut p.metal_hud),
             H::PhoneDiagnostics => Some(&mut p.diagnostics),
             H::PhoneIndicator => Some(&mut p.indicator),
@@ -1413,7 +1405,6 @@ impl Item {
             Item::Horizon(H::PhoneDynamicResolution) => s.phone.dynamic_resolution,
             Item::Horizon(H::PhoneHeatProtection) => s.phone.heat_protection,
             Item::Horizon(H::PhoneLowPower) => s.phone.low_power,
-            Item::Horizon(H::PhoneMemoryGuard) => s.phone.memory_guard,
             Item::Horizon(H::PhoneMetalHud) => s.phone.metal_hud,
             Item::Horizon(H::PhoneDiagnostics) => s.phone.diagnostics,
             Item::Horizon(H::PhoneIndicator) => s.phone.indicator,
@@ -1510,7 +1501,6 @@ impl Item {
                         | H::PhoneDynamicResolution
                         | H::PhoneHeatProtection
                         | H::PhoneLowPower
-                        | H::PhoneMemoryGuard
                         | H::PhoneMetalHud
                         | H::PhoneDiagnostics
                         | H::PhoneIndicator
