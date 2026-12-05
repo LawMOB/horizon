@@ -1844,6 +1844,10 @@ struct Game<'a> {
     gpu_culling_auto: horizon_client::autotune::GpuCullingAuto,
     /// Dynamic Resolution: the scale it has the world at (`frame_autotune`).
     dynamic_resolution: horizon_client::dynamic_resolution::DynamicResolution,
+    /// iOS reference governor: heat, Low Power Mode and adaptive world resolution.
+    phone: horizon_client::phone::Governor,
+    phone_toast: Option<horizon_client::toasts::SystemToast>,
+    phone_status_age: f32,
     /// The mobs `mob_geometry` drew last frame (`lastEntityRenderStateCount`).
     rendered_mobs: std::cell::Cell<usize>,
     /// Whether a native mod requested background blur for this frame (`apply_screen_blur`).
@@ -1887,6 +1891,8 @@ struct Game<'a> {
     /// iOS's application lifecycle gates frames driven before the run loop waits.
     #[cfg(target_os = "ios")]
     ios_active: bool,
+    #[cfg(target_os = "ios")]
+    ios_occluded: bool,
     /// The world list's icon in progress (`GameRenderer.tryTakeScreenshotIfNeeded`):
     /// `None` without a local world, or once the save has its icon.png.
     world_icon: Option<WorldIcon>,
@@ -5187,11 +5193,14 @@ impl Game<'_> {
         self.draw_screen_with_post_hook(&mut batch);
         self.draw_saving_indicator(&mut batch);
         self.draw_every_toast(&mut batch, !show_hud);
+        self.draw_phone_toast(&mut batch);
+        self.draw_phone_indicator(&mut batch);
         if self.server_packs.prompt.is_none() {
             self.remote_hud(&mut batch);
             self.draw_sign_editor(&mut batch);
             self.draw_book(&mut batch);
         }
+        self.draw_idle_dim(&mut batch);
         self.draw_studio_bars(&mut batch);
         if show_hud {
             self.draw_pad_guide(&mut batch, guide_from);
@@ -10208,6 +10217,11 @@ impl Game<'_> {
                     } else {
                         Vec::new()
                     };
+                    let gpu = self.renderer.as_ref().and_then(|r| r.gpu_times.last().copied());
+                    self.phone_frame(elapsed, now.elapsed(), gpu.filter(|_| rendered));
+                    let phone_scale = if phone::ON {
+                        self.phone.resolution(&self.settings.phone)
+                    } else { 1.0 };
                     let mut perf_times = None;
                     if let Some(r) = self.renderer.as_mut() {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
@@ -10229,6 +10243,7 @@ impl Game<'_> {
                             frame_autotune::observe(
                                 &self.settings.horizon,
                                 settled,
+                                phone_scale,
                                 (&mut self.gpu_culling_auto, &mut self.dynamic_resolution),
                                 &mut self.frame_graph,
                                 r,
@@ -10990,6 +11005,9 @@ impl<'a> Game<'a> {
             gpu_utilization: 0.0,
             gpu_culling_auto: horizon_client::autotune::GpuCullingAuto::new(),
             dynamic_resolution: Default::default(),
+            phone: Default::default(),
+            phone_toast: None,
+            phone_status_age: 0.0,
             rendered_mobs: Default::default(),
             screen_blur_requested: Default::default(),
             spawn_counts: HashMap::new(),
@@ -11011,6 +11029,8 @@ impl<'a> Game<'a> {
             frame_drawn: true,
             #[cfg(target_os = "ios")]
             ios_active: true,
+            #[cfg(target_os = "ios")]
+            ios_occluded: false,
             world_icon: None,
             forced_hit: None,
             tick_hit: Default::default(),
