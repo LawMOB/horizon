@@ -362,21 +362,25 @@ impl Game<'_> {
         if let Some(w) = &self.window {
             #[cfg(target_os = "ios")]
             {
-                // winit 0.30 routes this UIView's request_redraw through UIKit's
-                // drawRect. Metal already paces get_current_texture; drawing here
-                // keeps acquisition out of that separate UIKit drawing callback.
+                // Follow the reference loop: draw directly, wait for the next deadline.
+                if !self.options.offscreen {
+                    if !self.ios_active || self.ios_occluded {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(
+                            Instant::now() + Duration::from_millis(100),
+                        ));
+                        return;
+                    }
+                    if let Some(due) = event_loop::next_frame_due() {
+                        event_loop.set_control_flow(ControlFlow::WaitUntil(due));
+                        return;
+                    }
+                }
                 let id = w.id();
-                let flow = event_loop::draw_before_wait(self.ios_active, || {
-                    self.frame_drawn = false;
-                    self.handle_window_event(
-                        event_loop,
-                        id,
-                        WindowEvent::RedrawRequested,
-                        input_trace::InputOrigin::Game,
-                    );
-                    self.frame_drawn
-                });
-                event_loop.set_control_flow(flow);
+                self.handle_window_event(
+                    event_loop, id, WindowEvent::RedrawRequested,
+                    input_trace::InputOrigin::Game,
+                );
+                event_loop.set_control_flow(ControlFlow::Poll);
                 return;
             }
             #[cfg(not(target_os = "ios"))]
@@ -476,6 +480,8 @@ impl ApplicationHandler for Game<'_> {
             }
         }
         self.resize_state = Some(self.resize_state_of(window.inner_size()));
+        #[cfg(target_os = "ios")]
+        horizon_client::phone::ios::window_ready();
         self.window = Some(window);
         follow_window_size(self.window.as_deref(), self.renderer.as_mut());
         self.ime_allowed = false;
@@ -492,6 +498,13 @@ impl ApplicationHandler for Game<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(target_os = "ios")]
+        if let WindowEvent::Occluded(hidden) = &event {
+            if self.window.as_ref().is_some_and(|w| w.id() == id) {
+                let was = std::mem::replace(&mut self.ios_occluded, *hidden);
+                if *hidden && !was { self.went_to_background(); }
+            }
+        }
         #[cfg(target_os = "ios")]
         if matches!(&event, WindowEvent::RedrawRequested) {
             // UIKit may still invalidate the view after a resize or the loading
@@ -579,7 +592,7 @@ impl ApplicationHandler for Game<'_> {
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "ios")]
-        if !self.ios_active {
+        if !self.ios_active || self.ios_occluded {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
