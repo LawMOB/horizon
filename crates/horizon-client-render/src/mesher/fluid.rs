@@ -593,6 +593,7 @@ mod tests {
                 },
             ],
             solid: vec![],
+            solid_with_fast_leaves: vec![],
             full_faces: vec![],
             visibility: horizon_world::block_render::FaceVisibility::empty(),
             water_still: 11,
