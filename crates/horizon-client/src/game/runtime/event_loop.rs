@@ -45,12 +45,30 @@ pub(super) fn next_frame_due() -> Option<Instant> {
 
 pub(super) trait EventLoopCtl {
     fn exit(&self);
+    /// UIKit ignores exit(), so its owner must finish shutdown before ending the process.
+    fn needs_manual_shutdown(&self) -> bool {
+        false
+    }
+    /// Call only after the owner has saved its data and finished any required shutdown.
+    fn exit_after_shutdown(&self) {
+        self.exit();
+    }
     fn set_control_flow(&self, flow: ControlFlow);
 }
 
 impl EventLoopCtl for ActiveEventLoop {
     fn exit(&self) {
         ActiveEventLoop::exit(self);
+    }
+    #[cfg(target_os = "ios")]
+    fn needs_manual_shutdown(&self) -> bool {
+        true
+    }
+    #[cfg(target_os = "ios")]
+    fn exit_after_shutdown(&self) {
+        // Match horizon-ios-source: UIKit does not support winit loop termination.
+        horizon_client::logging::flush();
+        std::process::exit(0);
     }
     fn set_control_flow(&self, flow: ControlFlow) {
         ActiveEventLoop::set_control_flow(self, flow);
