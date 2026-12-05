@@ -13,6 +13,7 @@ use horizon_client::perf_overlay::FrameGraph;
 pub(super) fn observe(
     g: &Graphics,
     settled: bool,
+    phone_scale: f32,
     (culling, dynamic): (&mut GpuCullingAuto, &mut DynamicResolution),
     graph: &mut FrameGraph,
     r: &mut Renderer,
@@ -55,7 +56,7 @@ pub(super) fn observe(
         {
             // Debug only: it changes as often as the scene does, which would flood the log.
             log::debug!("Horizon: Dynamic Resolution sets the world to {scale}%");
-            apply_world_post(r, g, scale);
+            apply_world_post(r, g, scale, phone_scale);
         }
     }
 }
@@ -71,9 +72,9 @@ pub(super) fn world_scale(g: &Graphics, dynamic: &DynamicResolution) -> u32 {
 }
 
 /// The world's post-processing settings, at the resolution scale `scale` (percent).
-pub(super) fn apply_world_post(r: &mut Renderer, g: &Graphics, scale: u32) {
+pub(super) fn apply_world_post(r: &mut Renderer, g: &Graphics, scale: u32, phone_scale: f32) {
     r.set_world_post(
-        scale as f32 / 100.0,
+        scale as f32 / 100.0 * phone_scale,
         g.fxaa,
         g.taa,
         g.upscaling.ratio(),
