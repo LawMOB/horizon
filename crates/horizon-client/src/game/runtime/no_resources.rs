@@ -97,7 +97,7 @@ impl Missing {
         let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
         match self.with_ui(&mut batch, |ui| self.screen.click(ui)) {
             Some(Action::Open(address)) => packs::open_uri(address),
-            Some(Action::Quit) => event_loop.exit(),
+            Some(Action::Quit) => event_loop.exit_after_shutdown(),
             None => {}
         }
     }
