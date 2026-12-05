@@ -216,6 +216,8 @@ impl Loading {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         }
 
+        #[cfg(target_os = "ios")]
+        horizon_client::phone::ios::window_ready();
         self.window = Some(window);
         follow_window_size(self.window.as_deref(), self.renderer.as_mut());
     }
