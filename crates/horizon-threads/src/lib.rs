@@ -409,9 +409,9 @@ pub fn put_helpers_behind() {
 
 /// Called by a helper thread as it starts (world generation, lighting and
 /// meshing, a connection's packet writer): work no tick or frame waits for.
-/// Once `put_helpers_behind` was called, on Linux and Android, where the server and
-/// render threads can't be raised (`favour_current`), the helper lowers
-/// itself instead, which an unprivileged thread may: 10 nice levels below
+/// Once `put_helpers_behind` was called, iOS helpers use utility QoS. On Linux
+/// and Android, where the server and render threads cannot be raised
+/// (`favour_current`), an unprivileged helper lowers itself 10 nice levels below
 /// the process, or, where nice runs out (a game started under nice 10 or
 /// more), the idle class, which runs the thread only when no ordinary thread
 /// wants its core. A tick or a frame then gets a core when it starts instead
@@ -444,7 +444,15 @@ fn behind() -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// iPhone and iPad follow the reference port: chunk helpers use utility QoS
+/// so the render thread and input keep priority while terrain work continues.
+#[cfg(target_os = "ios")]
+fn behind() -> bool {
+    // SAFETY: sets the calling thread's own QoS class; no pointers.
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) == 0 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
 fn behind() -> bool {
     false
 }
@@ -1055,7 +1063,21 @@ mod tests {
         })
         .join()
         .unwrap();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(target_os = "ios")]
+        std::thread::spawn(|| {
+            assert!(super::behind_server());
+            let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut relative = 0;
+            // SAFETY: reads this thread's QoS into live local variables.
+            let status = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative)
+            };
+            assert_eq!(status, 0);
+            assert_eq!(class, libc::qos_class_t::QOS_CLASS_UTILITY);
+        })
+        .join()
+        .unwrap();
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
         assert!(!std::thread::spawn(super::behind_server).join().unwrap());
     }
 
