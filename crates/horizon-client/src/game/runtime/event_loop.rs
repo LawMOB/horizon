@@ -1,16 +1,8 @@
-//! What the game asks of the loop that runs it.
-//!
-//! A window's game runs inside winit's event loop, and its methods used to take winit's
-//! `ActiveEventLoop` only to stop the loop or to say when to wake next. A headless client
-//! (#4951) has no display, so it cannot have that loop: it runs its own, and hands the same
-//! methods this trait instead. winit's loop implements it, so a window's game is unchanged.
-
+//! What the game asks of the window or headless loop that runs it.
 use std::time::{Duration, Instant};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 
-/// A successful frame only permits polling until the next idle iteration. If
-/// the compositor stops delivering redraws, the old result must not keep the
-/// loop spinning indefinitely. Offscreen frames are driven by the loop itself.
+/// A successful redraw permits polling until the next idle iteration.
 pub(super) fn redraw_flow(frame_drawn: &mut bool, offscreen: bool, now: Instant) -> ControlFlow {
     let drew_frame = std::mem::take(frame_drawn);
     if offscreen || drew_frame {
@@ -20,33 +12,39 @@ pub(super) fn redraw_flow(frame_drawn: &mut bool, offscreen: bool, now: Instant)
     }
 }
 
-/// iOS's UIKit drawRect callback is a separate drawing schedule from Metal's drawable
-/// availability. Drive one frame before the run loop waits, and use that frame's result
-/// to choose the next wakeup. A refused surface backs off from the attempt's start,
-/// including time already spent acquiring or limiting it; an inactive app draws nothing.
+// iOS deadline pacing adapted from horizon-ios-source (MIT).
+// Copyright (c) 2026 Ludovic Marie and the Horizon contributors.
+// See crates/horizon-ios/LICENSE and THIRD_PARTY_NOTICES.md.
+#[cfg(target_os = "ios")]
+static NEXT_FRAME: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Reference deadline arithmetic, with the clock passed in for deterministic tests.
 #[cfg(any(target_os = "ios", test))]
-pub(super) fn draw_before_wait(active: bool, draw: impl FnOnce() -> bool) -> ControlFlow {
-    draw_before_wait_with_clock(active, Instant::now, draw)
+fn next_deadline(previous: Option<Instant>, limit: i32, now: Instant) -> Option<Instant> {
+    (limit > 0 && limit < 260).then(|| {
+        let period = Duration::from_nanos(1_000_000_000 / limit as u64);
+        let base = previous.filter(|due| now.saturating_duration_since(*due) < period);
+        base.unwrap_or(now) + period
+    })
 }
 
-#[cfg(any(target_os = "ios", test))]
-fn draw_before_wait_with_clock(
-    active: bool,
-    now: impl FnOnce() -> Instant,
-    draw: impl FnOnce() -> bool,
-) -> ControlFlow {
-    if !active {
-        return ControlFlow::Wait;
-    }
-    let attempted_at = now();
-    let mut drawn = draw();
-    redraw_flow(&mut drawn, false, attempted_at)
+/// A frame just ended. UIKit handles input until the next frame's deadline.
+#[cfg(target_os = "ios")]
+pub(super) fn schedule_next_frame(limit: i32) {
+    let mut next = NEXT_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    *next = next_deadline(*next, limit, Instant::now());
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn next_frame_due() -> Option<Instant> {
+    NEXT_FRAME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .filter(|due| *due > Instant::now())
 }
 
 pub(super) trait EventLoopCtl {
-    /// Ends the loop after the current iteration (`ActiveEventLoop::exit`).
     fn exit(&self);
-    /// When the loop wakes next (`ActiveEventLoop::set_control_flow`).
     fn set_control_flow(&self, flow: ControlFlow);
 }
 
@@ -77,78 +75,26 @@ mod tests {
     }
 
     #[test]
-    fn direct_redraw_draws_once_backs_off_and_stops_while_inactive() {
-        use std::cell::Cell;
-
-        let frames = Cell::new(0);
-        let draw = |available| {
-            frames.set(frames.get() + 1);
-            available
-        };
-        // No UIKit redraw is needed to produce successive frames.
-        for _ in 0..3 {
-            assert_eq!(draw_before_wait(true, || draw(true)), ControlFlow::Poll);
-        }
-        assert_eq!(frames.get(), 3);
-        // A timeout/lost surface must not become an unpaced polling loop.
-        let before = Instant::now();
-        let ControlFlow::WaitUntil(due) = draw_before_wait(true, || draw(false)) else {
-            panic!("a refused frame must back off");
-        };
-        assert!(due >= before + Duration::from_millis(16));
-        // Suspend prevents acquisition, including when an idle callback is already queued.
-        for _ in 0..2 {
-            assert_eq!(draw_before_wait(false, || draw(true)), ControlFlow::Wait);
-        }
-        assert_eq!(frames.get(), 4);
-        // Resume immediately retries the frame without waiting for a UIKit invalidation.
-        assert_eq!(draw_before_wait(true, || draw(true)), ControlFlow::Poll);
-        assert_eq!(frames.get(), 5);
-    }
-
-    #[test]
-    fn refused_draw_retry_counts_time_already_spent_in_the_attempt() {
-        use std::cell::Cell;
-
-        let started = Instant::now();
-        for spent in [3, 16, 32].map(Duration::from_millis) {
-            let now = Cell::new(started);
-            let flow = draw_before_wait_with_clock(
-                true,
-                || now.get(),
-                || {
-                    now.set(started + spent);
-                    false
-                },
-            );
-            assert_eq!(
-                flow,
-                ControlFlow::WaitUntil(started + Duration::from_millis(16)),
-            );
-            let ControlFlow::WaitUntil(due) = flow else {
-                panic!("a refused frame must keep its retry deadline");
-            };
-            assert_eq!(
-                due.saturating_duration_since(now.get()),
-                Duration::from_millis(16).saturating_sub(spent),
-            );
-        }
+    fn ios_deadlines_follow_the_reference_grid_and_restart_when_late() {
+        let now = Instant::now();
+        let period = Duration::from_nanos(1_000_000_000 / 60);
+        let first = next_deadline(None, 60, now).unwrap();
+        assert_eq!(first, now + period);
+        // Finishing work five milliseconds into a slot keeps the reference cadence.
         assert_eq!(
-            draw_before_wait_with_clock(
-                false,
-                || panic!("an inactive app must not start an attempt"),
-                || panic!("an inactive app must not draw"),
-            ),
-            ControlFlow::Wait,
+            next_deadline(Some(first), 60, first + Duration::from_millis(5)),
+            Some(first + period),
         );
+        // A missed slot starts again from now, without a burst of catch-up frames.
+        let late = first + period * 2;
+        assert_eq!(next_deadline(Some(first), 60, late), Some(late + period));
+        for unlimited in [0, -1, 260, 1000] {
+            assert_eq!(next_deadline(Some(first), unlimited, now), None);
+        }
     }
 
     #[test]
     fn offscreen_keeps_polling_without_a_presented_frame() {
-        let mut frame_drawn = false;
-        assert_eq!(
-            redraw_flow(&mut frame_drawn, true, Instant::now()),
-            ControlFlow::Poll
-        );
+        assert_eq!(redraw_flow(&mut false, true, Instant::now()), ControlFlow::Poll);
     }
 }
