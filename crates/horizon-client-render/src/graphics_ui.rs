@@ -69,6 +69,17 @@ impl Page {
 /// Horizon's own settings (`graphics::Graphics`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum H {
+    PhonePreset,
+    PhoneCalmMenus,
+    PhoneMetalFx,
+    PhoneDynamicResolution,
+    PhoneHeatProtection,
+    PhoneLowPower,
+    PhoneMemoryGuard,
+    PhoneMetalHud,
+    PhoneDiagnostics,
+    PhoneIndicator,
+    PhoneIdleSaver,
     Preset,
     LodDistance,
     FarDetail,
@@ -648,6 +659,70 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
             ],
         ),
     ];
+    if cfg!(target_os = "ios") {
+        if let Some((_, groups)) = pages.iter_mut().find(|(page, _)| *page == Page::Performance) {
+            groups.push((
+                "iPhone and iPad",
+                vec![
+                    h(
+                        H::PhonePreset,
+                        None,
+                        "Sets the frame cap, distance and resolution together. Custom keeps your settings.",
+                    ),
+                    h(
+                        H::PhoneMetalFx,
+                        Saves,
+                        "Apple's spatial upscaler sharpens the world below full resolution. HUD stays at full size.",
+                    ),
+                    h(
+                        H::PhoneDynamicResolution,
+                        Saves,
+                        "Adjusts world resolution between 60% and 100% of Resolution Scale to keep frames within the cap.",
+                    ),
+                    h(
+                        H::PhoneHeatProtection,
+                        Saves,
+                        "When hot: 60 FPS and 85% resolution. When very hot: 30 FPS and 70%. Recovers after cooling.",
+                    ),
+                    h(
+                        H::PhoneLowPower,
+                        Saves,
+                        "While Low Power Mode is on: 30 FPS and 85% resolution.",
+                    ),
+                    h(
+                        H::PhoneCalmMenus,
+                        Saves,
+                        "Caps menus and paused worlds at 60 FPS to reduce heat and power use.",
+                    ),
+                    h(
+                        H::PhoneMemoryGuard,
+                        None,
+                        "Lowers Render Distance by two chunks when memory is running low, with a notification.",
+                    ),
+                    h(
+                        H::PhoneIndicator,
+                        None,
+                        "A dot while playing: orange hot, red very hot, yellow Low Power Mode.",
+                    ),
+                    h(
+                        H::PhoneIdleSaver,
+                        Saves,
+                        "After a minute without input: 10 FPS and a dimmed view until the next touch.",
+                    ),
+                    h(
+                        H::PhoneMetalHud,
+                        Low,
+                        "Apple's overlay with frame rate, GPU time and memory use.",
+                    ),
+                    h(
+                        H::PhoneDiagnostics,
+                        None,
+                        "Saves MetricKit reports in diagnostics when iOS delivers them.",
+                    ),
+                ],
+            ));
+        }
+    }
     // The fork forces ticking serial, so Parallel Tick would be a no-op setting.
     for (_, groups) in &mut pages {
         for (_, rows) in groups {
@@ -949,6 +1024,20 @@ impl H {
                 n => labelled("Worker Threads", n),
             },
             H::ResolutionScale => labelled_percent("Resolution Scale", g.resolution_scale),
+            H::PhonePreset => labelled("Performance Preset", s.phone.preset.label()),
+            H::PhoneCalmMenus => labelled("Calm Menus", on_off(s.phone.calm_menus)),
+            H::PhoneMetalFx => labelled("MetalFX Upscaling", on_off(s.phone.metalfx)),
+            H::PhoneDynamicResolution => labelled(
+                "Phone Dynamic Resolution",
+                on_off(s.phone.dynamic_resolution),
+            ),
+            H::PhoneHeatProtection => labelled("Heat Protection", on_off(s.phone.heat_protection)),
+            H::PhoneLowPower => labelled("Follow Low Power Mode", on_off(s.phone.low_power)),
+            H::PhoneMemoryGuard => labelled("Memory Guard", on_off(s.phone.memory_guard)),
+            H::PhoneMetalHud => labelled("Metal Performance HUD", on_off(s.phone.metal_hud)),
+            H::PhoneDiagnostics => labelled("MetricKit Reports", on_off(s.phone.diagnostics)),
+            H::PhoneIndicator => labelled("Throttle Indicator", on_off(s.phone.indicator)),
+            H::PhoneIdleSaver => labelled("Idle Battery Saver", on_off(s.phone.idle_saver)),
             H::DynamicResolution => labelled("Dynamic Resolution", on_off(g.dynamic_resolution)),
             H::TargetFps => labelled("Target FPS", g.target_fps),
             H::Antialiasing => labelled(
@@ -1056,6 +1145,43 @@ impl H {
             s.horizon.preset = preset;
             return;
         }
+        if self == H::PhonePreset {
+            let preset = step(&crate::phone::PhonePreset::ALL, s.phone.preset, back);
+            crate::phone::apply_preset(preset, s);
+            return;
+        }
+        if self == H::PhoneMetalFx {
+            s.phone.metalfx = !s.phone.metalfx;
+            if s.phone.metalfx {
+                s.horizon.taa = false;
+                s.horizon.msaa4x = false;
+                s.horizon.upscaling = Upscaling::Native;
+            }
+            return;
+        }
+        if self == H::PhoneDynamicResolution {
+            s.phone.dynamic_resolution = !s.phone.dynamic_resolution;
+            if s.phone.dynamic_resolution {
+                s.horizon.dynamic_resolution = false;
+            }
+            return;
+        }
+        let p = &mut s.phone;
+        let toggle = match self {
+            H::PhoneCalmMenus => Some(&mut p.calm_menus),
+            H::PhoneHeatProtection => Some(&mut p.heat_protection),
+            H::PhoneLowPower => Some(&mut p.low_power),
+            H::PhoneMemoryGuard => Some(&mut p.memory_guard),
+            H::PhoneMetalHud => Some(&mut p.metal_hud),
+            H::PhoneDiagnostics => Some(&mut p.diagnostics),
+            H::PhoneIndicator => Some(&mut p.indicator),
+            H::PhoneIdleSaver => Some(&mut p.idle_saver),
+            _ => None,
+        };
+        if let Some(toggle) = toggle {
+            *toggle = !*toggle;
+            return;
+        }
         let g = &mut s.horizon;
         match self {
             H::FarDetail => {
@@ -1093,7 +1219,12 @@ impl H {
             H::Fog => g.fog = !g.fog,
             H::Weather => g.weather = !g.weather,
             H::AnimatedTextures => g.animated_textures = !g.animated_textures,
-            H::DynamicResolution => g.dynamic_resolution = !g.dynamic_resolution,
+            H::DynamicResolution => {
+                g.dynamic_resolution = !g.dynamic_resolution;
+                if g.dynamic_resolution {
+                    s.phone.dynamic_resolution = false;
+                }
+            }
             H::DitherCutoutMips => g.dither_cutout_mips = !g.dither_cutout_mips,
             H::PresentMode => g.present_mode = step(&PresentMode::ALL, g.present_mode, back),
             // Off, FXAA, TAA, and 4x MSAA where the renderer can draw it.
@@ -1239,6 +1370,9 @@ impl Item {
             {
                 Some("Only applies to asynchronous entity culling.")
             }
+            Item::Horizon(H::PhoneMetalFx) if !crate::phone::metalfx_supported() => {
+                Some("MetalFX is not available on this GPU.")
+            }
             Item::Horizon(H::GpuCulling) => crate::graphics::gpu_culling_offer().reason(),
             // VideoSettingsScreen.tick: Max Anisotropy only works with Anisotropic filtering.
             Item::Vanilla(Opt::MaxAnisotropy) if s.file.int("textureFiltering") != 2 => {
@@ -1274,6 +1408,16 @@ impl Item {
             Item::Horizon(H::Fog) => g.fog,
             Item::Horizon(H::Weather) => g.weather,
             Item::Horizon(H::AnimatedTextures) => g.animated_textures,
+            Item::Horizon(H::PhoneCalmMenus) => s.phone.calm_menus,
+            Item::Horizon(H::PhoneMetalFx) => s.phone.metalfx,
+            Item::Horizon(H::PhoneDynamicResolution) => s.phone.dynamic_resolution,
+            Item::Horizon(H::PhoneHeatProtection) => s.phone.heat_protection,
+            Item::Horizon(H::PhoneLowPower) => s.phone.low_power,
+            Item::Horizon(H::PhoneMemoryGuard) => s.phone.memory_guard,
+            Item::Horizon(H::PhoneMetalHud) => s.phone.metal_hud,
+            Item::Horizon(H::PhoneDiagnostics) => s.phone.diagnostics,
+            Item::Horizon(H::PhoneIndicator) => s.phone.indicator,
+            Item::Horizon(H::PhoneIdleSaver) => s.phone.idle_saver,
             Item::Horizon(H::DynamicResolution) => g.dynamic_resolution,
             Item::Horizon(H::DitherCutoutMips) => g.dither_cutout_mips,
             Item::Horizon(H::BatteryMode) => g.battery,
@@ -1343,11 +1487,34 @@ impl Item {
     }
     /// A preset no longer describes the settings once one of them changes.
     fn touched(self, s: &mut Settings) {
+        if matches!(
+            self,
+            Item::Vanilla(Opt::MaxFps | Opt::RenderDistance | Opt::SimulationDistance)
+                | Item::Horizon(
+                    H::ResolutionScale | H::Antialiasing | H::Upscaling | H::PhoneMetalFx
+                )
+        ) {
+            s.phone.preset = crate::phone::PhonePreset::Custom;
+        }
+        if matches!(self, Item::Horizon(H::Antialiasing | H::Upscaling)) && s.horizon.taa {
+            s.phone.metalfx = false;
+        }
         let presetless = matches!(
             self,
             Item::Extra(_)
                 | Item::Horizon(
                     H::Preset
+                        | H::PhonePreset
+                        | H::PhoneCalmMenus
+                        | H::PhoneMetalFx
+                        | H::PhoneDynamicResolution
+                        | H::PhoneHeatProtection
+                        | H::PhoneLowPower
+                        | H::PhoneMemoryGuard
+                        | H::PhoneMetalHud
+                        | H::PhoneDiagnostics
+                        | H::PhoneIndicator
+                        | H::PhoneIdleSaver
                         | H::BlueMapAutoDetect
                         | H::BlueMapRadius
                         | H::Overlay
@@ -1492,7 +1659,7 @@ fn read(s: &Settings) -> impl std::fmt::Debug + '_ {
         &s.language,
         s.force_unicode,
     );
-    (&s.horizon, &s.extras, distances, frames, picture, window)
+    (&s.horizon, &s.extras, &s.phone, distances, frames, picture, window)
 }
 
 /// Horizon's graphics screen on the settings shell (`settings_shell`): its pages and rows from
@@ -1522,13 +1689,23 @@ impl Screen for GraphicsScreen {
             g::gpu_culling_offer(),
             g::reduced_far_detail_suggested(),
         );
-        shell::stamp_of(&(read(s), s.fullbright_held, &s.running_pack, offers))
+        let phone_status = cfg!(target_os = "ios").then(crate::phone::status);
+        shell::stamp_of(&(read(s), s.fullbright_held, &s.running_pack, offers, phone_status))
     }
     fn sheets(&self, s: &Settings) -> Vec<Sheet<Page, Item>> {
         let sheet = |(page, groups): (Page, Vec<(&'static str, Vec<Setting>)>)| Sheet {
             id: page,
             name: lang::get(page.name()),
-            about: lang::get(page.about()),
+            about: if page == Page::Performance && cfg!(target_os = "ios") {
+                let status = crate::phone::status();
+                if status.is_empty() {
+                    lang::get(page.about())
+                } else {
+                    status
+                }
+            } else {
+                lang::get(page.about())
+            },
             warning: None,
             groups: groups
                 .into_iter()
@@ -1592,6 +1769,7 @@ impl Screen for GraphicsScreen {
     /// window manager change.
     fn undo(&mut self, s: &mut Settings, b: &Settings) -> Vec<Output> {
         s.horizon = s.horizon.undone_to(&b.horizon);
+        s.phone = b.phone.clone();
         s.render_distance = b.render_distance;
         s.simulation_distance = b.simulation_distance;
         s.gamma = b.gamma;
@@ -3136,3 +3314,21 @@ mod tests {
 #[cfg(test)]
 #[path = "graphics_ui_hdr_tests.rs"]
 mod hdr_tests;
+
+#[cfg(test)]
+mod phone_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_resolution_controller_runs_after_either_toggle() {
+        let mut settings = Settings::default();
+        settings.horizon.dynamic_resolution = true;
+        H::PhoneDynamicResolution.cycle(&mut settings, false, &EffectiveOutput::NONE);
+        assert!(settings.phone.dynamic_resolution);
+        assert!(!settings.horizon.dynamic_resolution);
+
+        H::DynamicResolution.cycle(&mut settings, false, &EffectiveOutput::NONE);
+        assert!(settings.horizon.dynamic_resolution);
+        assert!(!settings.phone.dynamic_resolution);
+    }
+}
