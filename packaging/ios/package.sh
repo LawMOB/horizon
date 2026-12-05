@@ -14,8 +14,8 @@
 # horizon-i<digits>://, so it installs beside Horizon and other instances; IOS_NAME names it on the
 # home screen.
 #
-# Needs macOS (sips, plutil, ditto). Horizon ships none of Mojang's files: the player copies the
-# prepared resources into the app's Documents folder with the Files app (packaging/ios/README.md).
+# Needs macOS with Xcode (actool, ibtool, plutil, ditto). Horizon ships none of Mojang's
+# files: the player copies the prepared resources into Documents (packaging/ios/README.md).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 profile=${IOS_PROFILE:-standard}
@@ -57,14 +57,28 @@ name=$(printf '%s' "$name" | tr -d '<>&"\\/' | cut -c1-30)
 sed -e "s/@VERSION@/$version/g" -e "s/@BUNDLE@/$bundle/g" -e "s/@SCHEME@/$scheme/g" -e "s/@NAME@/$name/g" \
   "$here/Info.plist" > "$app/Info.plist"
 plutil -lint "$app/Info.plist"
-icon="$here/../../crates/horizon-theme/icons/horizon-64.png"
-cp "$icon" "$app/BootLogo.png"
+# Same 1024 px AppIcon and asset-catalog build as horizon-ios-source/ios. actool
+# generates Assets.car, the icon PNGs, and both iPhone/iPad icon plist dictionaries.
+xcrun actool "$here/Assets.xcassets" \
+  --compile "$app" --platform iphoneos --minimum-deployment-target 16.0 \
+  --target-device iphone --target-device ipad --app-icon AppIcon \
+  --output-partial-info-plist "$stage/app-icon-info.plist"
+plutil -lint "$stage/app-icon-info.plist"
+/usr/libexec/PlistBuddy -c "Merge \"$stage/app-icon-info.plist\"" "$app/Info.plist"
+plutil -lint "$app/Info.plist"
+for icons_key in CFBundleIcons 'CFBundleIcons~ipad'; do
+  [[ "$(/usr/libexec/PlistBuddy -c "Print :$icons_key:CFBundlePrimaryIcon:CFBundleIconName" "$app/Info.plist")" == AppIcon ]] || {
+    echo "Missing AppIcon metadata for $icons_key" >&2
+    exit 1
+  }
+done
+[[ -s "$app/Assets.car" ]] || { echo "Missing compiled icon assets" >&2; exit 1; }
+
+cp "$here/../../crates/horizon-theme/icons/horizon-64.png" "$app/BootLogo.png"
 xcrun ibtool --compile "$app/LaunchScreen.storyboardc" "$here/LaunchScreen.storyboard" \
   --target-device iphone --target-device ipad --minimum-deployment-target 16.0 \
   --module Horizon
 printf 'APPL????' > "$app/PkgInfo"
-sips -z 120 120 "$icon" --out "$app/AppIcon60x60@2x.png" >/dev/null
-sips -z 180 180 "$icon" --out "$app/AppIcon60x60@3x.png" >/dev/null
 
 if [[ "$profile" == jailbreak-ram ]]; then
   entitlements="$here/entitlements-jailbreak-ram.plist"
