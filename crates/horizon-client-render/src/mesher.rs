@@ -848,6 +848,9 @@ pub struct MeshTables {
     /// reads 8,000 states, and a few bytes each stay in cache where `Info`
     /// does not.
     solid: Vec<bool>,
+    /// Render-only occluders for fast leaves: verified closed cubes in addition
+    /// to solid-render blocks. Never changes AO, light or gameplay block facts.
+    solid_with_fast_leaves: Vec<bool>,
     /// By state, bit `d` set where its occlusion face toward direction `d` is the
     /// full block (`Info::face` 1): a face looking at it never shows.
     full_faces: Vec<u8>,
@@ -1149,6 +1152,18 @@ impl MeshTables {
         }
         let mut tables = Self {
             solid: info.iter().map(|i| i.solid).collect(),
+            solid_with_fast_leaves: info
+                .iter()
+                .enumerate()
+                .map(|(id, i)| {
+                    i.solid
+                        || i.leaves
+                            && i.model
+                            && i.offset.is_none()
+                            && render.connected.is_empty()
+                            && render.model_catalog.is_opaque_leaf_cube(BlockStateId(id as u32))
+                })
+                .collect(),
             full_faces: info
                 .iter()
                 .map(|i| (0..6).fold(0, |bits, d| bits | u8::from(i.face[d] == 1) << d))
@@ -1630,10 +1645,11 @@ pub struct MeshScratch {
     own: Option<Box<[u32; 4096]>>,
     leaf: leaf_culling::LeafMask,
     /// Per padded row (`pi(-B, y, z) / P`), bit `x + B` set where the block
-    /// is `isSolidRender` (`MeshTables::solid`).
+    /// is a render occluder: solid-render blocks and, when enabled, verified
+    /// opaque leaf cubes (`MeshTables::solid_with_fast_leaves`).
     solid_rows: Vec<u32>,
 }
-/// Fills `rows` with the padded section's `isSolidRender` blocks, one bit each (`MeshScratch::solid_rows`).
+/// Fills `rows` with one bit per render occluder, using the active state table.
 fn solid_rows(pad: &Padded, solid: &[bool], rows: &mut Vec<u32>) {
     rows.clear();
     for row in pad.blocks.as_chunks::<P>().0 {
@@ -2271,7 +2287,14 @@ impl Mesher<'_> {
             }
         }
         let pad = &scratch.padded;
-        solid_rows(pad, &self.tables.solid, &mut scratch.solid_rows);
+        // Only the built-in fast-leaf shader guarantees full depth coverage.
+        let fast_leaves = !self.cutout_leaves && !self.shader_pack;
+        let solid = if fast_leaves {
+            &self.tables.solid_with_fast_leaves
+        } else {
+            &self.tables.solid
+        };
+        solid_rows(pad, solid, &mut scratch.solid_rows);
         let opaque = &scratch.solid_rows;
         let (open, hidden) = row_masks(opaque);
         out.visibility = visibility_rows(&open);
@@ -2314,7 +2337,18 @@ impl Mesher<'_> {
                         out.lights
                             .push(([center.x * 16 + x, base_y + y, center.z * 16 + z], id));
                     }
-                    if hidden[(y * 16 + z) as usize] >> x & 1 != 0 {
+                    // Existing solid models may extend outside their cell. Only a
+                    // verified leaf cube may use the new leaf-surrounded early-out;
+                    // existing solids retain the original six-solid-neighbour test.
+                    let fast_leaf_cube = fast_leaves && solid[id as usize] && !state.solid;
+                    if hidden[(y * 16 + z) as usize] >> x & 1 != 0
+                        && (!fast_leaves
+                            || fast_leaf_cube
+                            || OFFSETS.iter().all(|&step| {
+                                let other = pad.blocks[(cell as isize + step) as usize];
+                                self.tables.solid[other as usize]
+                            }))
+                    {
                         continue;
                     }
                     if state.fluid.kind() != FluidKind::Empty {
@@ -2382,36 +2416,46 @@ impl Mesher<'_> {
                                     let (direction, [dx, dy, dz], opposite) = DIRECTIONS[d as usize];
                                     let neighbor =
                                         pad.blocks[(cell as isize + OFFSETS[d as usize]) as usize];
-                                    if full_faces[neighbor as usize] >> opposite & 1 != 0 {
+                                    if full_faces[neighbor as usize] >> opposite & 1 != 0
+                                        || fast_leaves
+                                            && solid[neighbor as usize]
+                                            && !self.tables.solid[neighbor as usize]
+                                    {
                                         return false;
                                     }
                                     let other = &info[neighbor as usize];
-                                    // Opaque leaves and ice already hide their shared faces.
-                                    if !self.cutout_leaves && state.leaves && other.leaves
+                                    // A verified cube must keep its boundary toward a
+                                    // partial leaf, or its visibility proof would be open.
+                                    // Verified neighbours returned above already.
+                                    if !self.cutout_leaves
+                                        && state.leaves
+                                        && other.leaves
+                                        && !fast_leaf_cube
                                         || self.opaque_ice && state.opaque_ice && other.opaque_ice
                                     {
                                         return false;
                                     }
-                                    let culled_leaf = match self.leaf_culling {
-                                        LeafCullingMode::Hollow | LeafCullingMode::Hidden => {
-                                            state.leaves
-                                                && other.leaves
-                                                && leaf_culling::in_section(
-                                                    x + dx,
-                                                    y + dy,
-                                                    z + dz,
-                                                )
-                                                && (self.leaf_culling == LeafCullingMode::Hollow
-                                                    || leaf_culling::backed(
-                                                        pad,
-                                                        info,
-                                                        region,
-                                                        base_y,
-                                                        [x + 2 * dx, y + 2 * dy, z + 2 * dz],
-                                                    ))
-                                        }
-                                        _ => false,
-                                    };
+                                    let culled_leaf = !fast_leaf_cube
+                                        && match self.leaf_culling {
+                                            LeafCullingMode::Hollow | LeafCullingMode::Hidden => {
+                                                state.leaves
+                                                    && other.leaves
+                                                    && leaf_culling::in_section(
+                                                        x + dx,
+                                                        y + dy,
+                                                        z + dz,
+                                                    )
+                                                    && (self.leaf_culling == LeafCullingMode::Hollow
+                                                        || leaf_culling::backed(
+                                                            pad,
+                                                            info,
+                                                            region,
+                                                            base_y,
+                                                            [x + 2 * dx, y + 2 * dy, z + 2 * dz],
+                                                        ))
+                                            }
+                                            _ => false,
+                                        };
                                     !culled_leaf
                                         && self
                                             .visibility
