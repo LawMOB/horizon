@@ -152,7 +152,7 @@ jobs:
           name: ios-native-mod-diagnostics
           path: native-mods-build.log
           if-no-files-found: ignore
-      - name: Package for TrollStore Lite (jailbreak RAM)
+      - name: Package
         env:
           IOS_PROFILE: jailbreak-ram
         run: |
