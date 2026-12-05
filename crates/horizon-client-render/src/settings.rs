@@ -199,6 +199,8 @@ pub struct Settings {
     pub ctrl_click_emulates_right_click: bool,
     /// Horizon's own graphics settings (`horizon-graphics.txt`, not options.txt).
     pub horizon: crate::graphics::Graphics,
+    /// iOS performance settings, stored in horizon-phone.txt.
+    pub phone: crate::phone::Phone,
     /// The graphics API the game started with: `Options.preferredGraphicsBackendFromStartup`.
     pub startup_api: crate::graphics::GraphicsApi,
     /// `Monitor.videoModes` of the window's monitor, for the Video page (set by the game).
@@ -297,6 +299,7 @@ impl Default for Settings {
             quit_shortcuts: true,
             ctrl_click_emulates_right_click: false,
             horizon: Default::default(),
+            phone: Default::default(),
             startup_api: Default::default(),
             video_modes: Vec::new(),
             fullbright_held: false,
@@ -384,6 +387,7 @@ impl Settings {
         });
         // `horizon-controller.txt`, through its store, as the seat whose turn it is.
         let controller = crate::gamepad::store::loaded();
+        let phone = path.parent().map(crate::phone::Phone::load).unwrap_or_default();
         // The enabled mods are the game folder's, shared by its players (`--player-dir`).
         let mods = path
             .parent()
@@ -399,6 +403,7 @@ impl Settings {
                 }
                 Self {
                     horizon,
+                    phone,
                     controller,
                     extras,
                     mods,
@@ -407,6 +412,7 @@ impl Settings {
             }
             Err(_) => Self {
                 horizon,
+                phone,
                 controller,
                 extras,
                 mods,
@@ -422,6 +428,12 @@ impl Settings {
         crate::social::set_share_presence(crate::social::SharePresence::of(
             settings.file.int("sharePresence").clamp(0, 2) as u8,
         ));
+        if cfg!(target_os = "ios") && settings.phone.dynamic_resolution {
+            settings.horizon.dynamic_resolution = false;
+        }
+        if crate::phone::take_launcher_preset(&mut settings) {
+            settings.save(path);
+        }
         settings.describe_for_crashes();
         // Options.load: the backend asked for at startup, what a restart is measured from.
         Self {
@@ -533,6 +545,7 @@ impl Settings {
                 },
                 ..Default::default()
             },
+            phone: Default::default(),
             startup_api: match f.name("preferredGraphicsBackend").as_str() {
                 "opengl" => crate::graphics::GraphicsApi::OpenGl,
                 "vulkan" => crate::graphics::GraphicsApi::Vulkan,
@@ -720,6 +733,7 @@ impl Settings {
         }
         let mut next = Self {
             horizon,
+            phone: self.phone.clone(),
             controller: self.controller.clone(),
             extras: self.extras.clone(),
             mods: self.mods.clone(),
@@ -741,6 +755,7 @@ impl Settings {
         }
         if let Some(dir) = path.parent() {
             self.horizon.save(dir);
+            self.phone.save(dir);
             // Written by its store below, with the other stores' own files.
             crate::gamepad::store::keep(&self.controller);
             let mut extras = self.extras.clone();
