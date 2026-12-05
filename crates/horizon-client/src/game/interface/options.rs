@@ -1,15 +1,13 @@
 //! The options screens bound to the game: drawing, input, applying settings
 //! (video, sound, chat, font, language) and the F11 fullscreen toggle.
 use super::{Game, ResizeState, Screen};
-#[cfg(target_os = "ios")]
-use horizon_client::graphics::FrameGeneration;
 use horizon_client::{
     Result,
     hdr_calibration::WindowState,
     hud::HudBatch,
     lang,
     options_ui::{Event, Page},
-    window::{FrameContext, InactivityFpsLimit, framerate_limit},
+    window::{FrameContext, InactivityFpsLimit, ThrottleReason, framerate_limit, throttle_reason},
 };
 use serde_json::{Value, json};
 use winit::{event::MouseButton, keyboard::KeyCode, window::Fullscreen};
@@ -607,6 +605,7 @@ impl Game<'_> {
             self.settings.horizon.save(dir);
         }
         self.hold_fullbright();
+        self.apply_phone_settings();
         let s = &self.settings;
         if let Some(r) = self.renderer.as_mut() {
             r.set_msaa4x(s.horizon.msaa4x);
@@ -625,7 +624,8 @@ impl Game<'_> {
                 self.dynamic_resolution.reset();
             }
             let scale = super::frame_autotune::world_scale(&s.horizon, &self.dynamic_resolution);
-            super::frame_autotune::apply_world_post(r, &s.horizon, scale);
+            let phone_scale = if super::phone::ON { self.phone.resolution(&s.phone) } else { 1.0 };
+            super::frame_autotune::apply_world_post(r, &s.horizon, scale, phone_scale);
             r.set_frame_generation(
                 s.horizon.frame_generation != horizon_client::graphics::FrameGeneration::Off,
             );
@@ -783,11 +783,20 @@ impl Game<'_> {
             has_screen: self.title.is_some() || self.screen != super::Screen::Playing,
             has_overlay: false,
         };
-        let limit = framerate_limit(self.settings.max_fps as i32, context);
+        let option = self.settings.max_fps as i32;
+        let limit = if cfg!(target_os = "ios")
+            && throttle_reason(context) == ThrottleReason::OutOfLevelMenu
+        {
+            if self.settings.vsync { option } else {
+                option.min(self.window.as_ref().and_then(|w| w.current_monitor()?.refresh_rate_millihertz())
+                    .map_or(60, |mhz| mhz.div_ceil(1000) as i32))
+            }
+        } else { framerate_limit(option, context) };
         let limit = self
             .settings
             .horizon
             .battery_limit(limit, self.title.is_none(), self.focused);
+        let limit = self.phone_frame_cap(limit);
         // A native mod may only lower it (`native_framerate_limit`).
         let mut hooked = limit;
         self.native_framerate_limit(
@@ -811,21 +820,9 @@ impl Game<'_> {
         }
         let limit = self.framerate_limit();
         #[cfg(target_os = "ios")]
-        if !self.options.offscreen
-            && self.settings.horizon.frame_generation == FrameGeneration::Off
-            && self.renderer.as_ref().is_some_and(|renderer| {
-                ios_display_paces(
-                    renderer.config.present_mode,
-                    self.window
-                        .as_ref()
-                        .and_then(|window| window.current_monitor()?.refresh_rate_millihertz()),
-                    limit,
-                )
-            })
-        {
-            // As in splitscreen, FIFO already paces a cap at or above refresh.
-            // A second completion-based wait can move the next acquire past a
-            // refresh. Lower caps, unknown displays and offscreen keep the limiter.
+        if !self.options.offscreen {
+            // Reference iOS pacing: leave the main loop free to deliver touch input.
+            super::event_loop::schedule_next_frame(limit);
             return;
         }
         match self.settings.horizon.pacing {
@@ -854,20 +851,6 @@ impl Game<'_> {
             r.fullbright = self.settings.extras.fullbright && !held;
         }
     }
-}
-
-/// Whether the native iOS surface already enforces this frame cap. Use the
-/// configured mode, not the vsync preference: Metal can fall back to FIFO.
-#[cfg(any(target_os = "ios", test))]
-fn ios_display_paces(
-    mode: wgpu::PresentMode,
-    refresh_millihertz: Option<u32>,
-    limit: i32,
-) -> bool {
-    mode == wgpu::PresentMode::Fifo
-        && refresh_millihertz.is_some_and(|refresh| {
-            refresh > 0 && i64::from(limit) * 1000 >= i64::from(refresh)
-        })
 }
 
 /// Fullbright is held off on another's server, where it would light what the server shows
@@ -910,37 +893,6 @@ fn windowed_again(w: &winit::window::Window) {
             at.x + (screen.width.saturating_sub(small.width) / 2) as i32,
             at.y + (screen.height.saturating_sub(small.height) / 2) as i32,
         ));
-    }
-}
-
-#[cfg(test)]
-mod ios_pacing_tests {
-    use super::ios_display_paces;
-    use wgpu::PresentMode::{Fifo, FifoRelaxed, Immediate, Mailbox};
-
-    #[test]
-    fn ios_fifo_uses_one_pacer_and_keeps_lower_caps() {
-        for (mode, refresh, cap, expected) in [
-            (Fifo, Some(60_000), 60, true),
-            (Fifo, Some(59_940), 60, true),
-            (Fifo, Some(60_000), 120, true),
-            (Fifo, Some(120_000), 120, true),
-            (Fifo, Some(120_000), 60, false),
-            (Fifo, Some(60_000), 30, false),
-            (Fifo, Some(60_000), 59, false),
-            (Fifo, None, 60, false),
-            (Fifo, Some(0), 60, false),
-            (Fifo, Some(60_000), -1, false),
-            (Immediate, Some(60_000), 60, false),
-            (Mailbox, Some(60_000), 60, false),
-            (FifoRelaxed, Some(60_000), 60, false),
-        ] {
-            assert_eq!(
-                ios_display_paces(mode, refresh, cap),
-                expected,
-                "mode {mode:?}, refresh {refresh:?}, cap {cap}",
-            );
-        }
     }
 }
 
