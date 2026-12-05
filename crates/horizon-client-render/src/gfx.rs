@@ -1756,6 +1756,9 @@ pub struct Renderer {
     layout: crate::chunk::ColumnLayout,
     /// Resolution scale, FXAA and TAA (Horizon settings).
     world_post: world_post::Post,
+    /// Earlier command buffers for the reference iOS MetalFX spatial resolve.
+    pending_commands: Vec<wgpu::CommandBuffer>,
+    metal_hud: Option<bool>,
     /// Frame generation (Horizon setting).
     frame_gen: frame_gen::FrameGen,
     /// The entities' texture atlas (`entity_group`'s), for frame generation's motion.
@@ -4625,6 +4628,8 @@ impl Renderer {
             occlusion: occlusion::Occlusion::new(crate::chunk::MIN_Y, crate::chunk::HEIGHT / 16),
             layout: crate::chunk::ColumnLayout::VANILLA,
             world_post,
+            pending_commands: Vec::new(),
+            metal_hud: None,
             frame_gen: frame_gen::FrameGen::new(),
             entity_atlas: atlas_view.clone(),
             hdr: None,
@@ -6315,6 +6320,24 @@ impl Renderer {
         self.world_post.taa = taa;
         self.world_post.upscale = if taa { upscale.clamp(1.0, 4.0) } else { 1.0 };
     }
+    // Adapted from horizon-ios-source (MIT); Copyright (c) 2026 Ludovic Marie
+    // and the Horizon contributors; see LICENSE.
+    /// The iPhone page's renderer settings: MetalFX upscaling (where the device runs it) and
+    /// Apple's Metal Performance HUD.
+    pub fn set_phone(&mut self, metalfx: bool, metal_hud: bool) {
+        let supported = self.world_post.metalfx_supported(&self.device);
+        crate::phone::set_metalfx_supported(supported);
+        self.world_post.metalfx = metalfx && supported;
+        if self.metal_hud != Some(metal_hud)
+            && let Some(surface) = &self.surface
+        {
+            // Off and never on: nothing to undo.
+            if metal_hud || self.metal_hud.is_some() {
+                horizon_ios::set_metal_hud(surface, metal_hud);
+            }
+            self.metal_hud = Some(metal_hud);
+        }
+    }
     /// Runs `post` over the world from now on (`None`: no pack), for the dimension `dimension`;
     /// `block_ids` gives each source state its model and fluid material ids (two values
     /// per state); emission and ownership come from the mesher's quad records.
@@ -7322,6 +7345,8 @@ impl Renderer {
         output: output::EffectiveOutput,
     ) -> Result<bool> {
         debug_assert_eq!(output.encoding, self.hdr.as_ref().map(|hdr| hdr.output));
+        // Discard an unfinished frame before recording a new MetalFX sequence.
+        self.pending_commands.clear();
         // Its steps as spans (HORIZON_SPIKES): each lap names the step that just ended.
         let mut laps = crate::spans::laps();
         let started = Instant::now();
@@ -11088,12 +11113,21 @@ impl Renderer {
             let onto = (&view_target, &target_texture, generated);
             fg_made = self.draw_generated(&mut encoder, frame, &camera, &overlay, onto);
         } else if scaled.is_some() {
-            self.world_post.finish(
-                &self.queue,
+            if !self.world_post.finish_metalfx(
+                &self.device,
                 &mut encoder,
+                &mut self.pending_commands,
                 &view_target,
+                [self.config.width, self.config.height],
                 self.own_timing.as_mut(),
-            );
+            ) {
+                self.world_post.finish(
+                    &self.queue,
+                    &mut encoder,
+                    &view_target,
+                    self.own_timing.as_mut(),
+                );
+            }
         }
         if !frame.title {
             self.draw_world_views(&mut encoder, frame, globals, flat_frame, entity_quads);
@@ -11246,6 +11280,7 @@ impl Renderer {
         // A `screenshot-sequence` frame is submitted here, so it can wait for it to
         // finish.
         let (encoder, surface_frame, after) = if readback.is_none()
+            && self.pending_commands.is_empty()
             && frame.pack.frame_timing.is_none()
             && fg_frames.is_none()
             && hdr_readback.is_none()
@@ -11300,7 +11335,10 @@ impl Renderer {
             startup_step(format_args!("submitting the first frame"));
             self.first_frame = FirstFrame::Drawn;
         }
-        let submission = crate::spans::time("submit", || self.queue.submit([commands]));
+        let earlier = std::mem::take(&mut self.pending_commands);
+        let submission = crate::spans::time("submit", || {
+            self.queue.submit(earlier.into_iter().chain([commands]))
+        });
         if let Some(read) = after.or_else(|| self.after_submit()) {
             read();
         }
