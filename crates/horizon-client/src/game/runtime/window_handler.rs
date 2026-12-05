@@ -276,6 +276,21 @@ impl Game<'_> {
         }
     }
 
+    /// The closing save has completed. UIKit cannot deliver an exiting callback,
+    /// so finish the same shutdown here before its loop ends the process.
+    fn finish_quit(&mut self, event_loop: &dyn EventLoopCtl) {
+        if event_loop.needs_manual_shutdown() {
+            self.shut_down();
+            narrator::stop();
+            self.settings.save(&Self::options_path());
+            if self.options.is_client_start() {
+                self.native_client_stopped();
+                self.native_game_shutting_down();
+            }
+        }
+        event_loop.exit_after_shutdown();
+    }
+
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
@@ -294,7 +309,7 @@ impl Game<'_> {
         }
         if self.pending_save.is_some() {
             match self.poll_closing_save() {
-                Ok(true) => event_loop.exit(),
+                Ok(true) => self.finish_quit(event_loop),
                 Ok(false) => {
                     if let Some(window) = &self.window {
                         #[cfg(target_os = "ios")]
@@ -628,6 +643,88 @@ mod tests {
             self.exit_requested.set(true);
         }
         fn set_control_flow(&self, _: ControlFlow) {}
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn title_quit_completes_shutdown_before_ios_process_exit() {
+        use mod_api::{ClientHost, Hooks, ModEntry};
+        use std::sync::Mutex;
+
+        if crate::game::native_entity_refs::tests::run_fresh_cases(
+            "game::window_handler::tests::title_quit_completes_shutdown_before_ios_process_exit",
+            "HORIZON_IOS_QUIT_CHILD",
+            &["quit"],
+        ) {
+            return;
+        }
+        struct Lifecycle(Arc<Mutex<Vec<&'static str>>>);
+        #[mod_api::__subscriptions]
+        impl Hooks for Lifecycle {
+            fn client_stopping(
+                &self,
+                _: &mut dyn ClientHost,
+                _: &mut mod_api::ClientStoppingEvent,
+            ) {
+                self.0.lock().unwrap().push("stopping");
+            }
+            fn client_stopped(
+                &self,
+                _: &mut dyn ClientHost,
+                _: &mut mod_api::ClientStoppedEvent,
+            ) {
+                self.0.lock().unwrap().push("stopped");
+            }
+            fn game_shutting_down(
+                &self,
+                _: mod_api::HostSide<'_>,
+                _: &mut mod_api::GameShuttingDownEvent,
+            ) {
+                self.0.lock().unwrap().push("shutting_down");
+            }
+        }
+        struct IosLoop {
+            log: Arc<Mutex<Vec<&'static str>>>,
+            exited: Cell<bool>,
+        }
+        impl EventLoopCtl for IosLoop {
+            fn exit(&self) {
+                panic!("UIKit does not implement normal event-loop exit");
+            }
+            fn needs_manual_shutdown(&self) -> bool {
+                true
+            }
+            fn exit_after_shutdown(&self) {
+                assert_eq!(
+                    *self.log.lock().unwrap(),
+                    ["stopping", "stopped", "shutting_down"],
+                );
+                assert_eq!(Settings::load(&Game::options_path()).max_fps, 45);
+                self.exited.set(true);
+            }
+            fn set_control_flow(&self, _: ControlFlow) {}
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mods = vec![ModEntry::new("lifecycle", Box::new(Lifecycle(log.clone())))].into();
+        mod_platform::testing::with_mods(mods, || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                game.title = Some(game.new_title(game.save.root.join("saves")));
+                game.settings.max_fps = 45;
+                let event_loop = IosLoop {
+                    log: log.clone(),
+                    exited: Cell::new(false),
+                };
+                game.title_action(&event_loop, Action::Quit).unwrap();
+                assert!(!event_loop.exited.get());
+                assert!(log.lock().unwrap().is_empty());
+                assert!(game.pending_save.is_some());
+
+                game.idle(&event_loop);
+                assert!(game.pending_save.is_none());
+                assert!(game.error.is_none());
+                assert!(event_loop.exited.get());
+            });
+        });
     }
 
     #[test]
