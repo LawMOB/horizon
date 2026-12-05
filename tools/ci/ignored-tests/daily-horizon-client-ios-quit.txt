@@ -1,0 +1,2 @@
+# UIKit-style shutdown test reexecutes in an isolated process with prepared game resources.
+horizon-client game::window_handler::tests::title_quit_completes_shutdown_before_ios_process_exit lib daily resources
