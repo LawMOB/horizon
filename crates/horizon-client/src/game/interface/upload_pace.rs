@@ -7,20 +7,32 @@
 //! at render distance 32 most of all: its water sections are many and all
 //! meshed). The budget follows the frame instead: a quarter of the recent
 //! frame time, at least `AUTO_UPLOAD_MIN`, growing with the backlog so a
-//! teleport's or a world's terrain still arrives at the full 2 ms a frame.
+//! teleport or world join can use a larger allowance. iOS has a smaller time
+//! allowance and a byte ceiling to keep queued GPU copies within a frame.
 use std::time::Duration;
 
 /// The most a frame spends uploading meshes, and what it spends while a
 /// level loads.
+#[cfg(not(target_os = "ios"))]
 pub const AUTO_UPLOAD_TIME: Duration = Duration::from_millis(2);
+#[cfg(target_os = "ios")]
+pub const AUTO_UPLOAD_TIME: Duration = Duration::from_millis(1);
 /// `AUTO_UPLOAD_TIME` while the view's terrain is still arriving (a world's
 /// open, a teleport).
+#[cfg(not(target_os = "ios"))]
 pub const AUTO_UPLOAD_TIME_ARRIVING: Duration = Duration::from_millis(6);
+#[cfg(target_os = "ios")]
+pub const AUTO_UPLOAD_TIME_ARRIVING: Duration = Duration::from_millis(2);
 /// The least: at least one mesh goes every frame in any case.
 pub const AUTO_UPLOAD_MIN: Duration = Duration::from_micros(250);
 /// Waiting meshes that double the budget: past a few of these, the frame
 /// takes the whole `AUTO_UPLOAD_TIME`.
 const BACKLOG_STEP: usize = 256;
+
+/// CPU upload time cannot bound the GPU copies it queues. On iOS, also bound
+/// automatic uploads to 1 MiB per frame; one oversized section still makes progress.
+/// Explicit player budgets replace this allowance; desktop keeps its time-only policy.
+pub const AUTO_UPLOAD_BYTES: u64 = if cfg!(target_os = "ios") { 1 << 20 } else { 0 };
 
 /// The recent frame time, smoothed so one slow frame doesn't change the
 /// budget of the next ones much.
@@ -56,6 +68,12 @@ impl UploadPace {
     }
 }
 
+/// Whether the next mesh fits a byte allowance. A first mesh always makes
+/// progress, including a section larger than the entire allowance.
+pub(super) fn fits_bytes(uploaded: u64, next: u64, allowance: u64) -> bool {
+    allowance == 0 || uploaded == 0 || uploaded.saturating_add(next) <= allowance
+}
+
 /// Upload the ready prefix that fits the existing automatic time allowance.
 /// One ready mesh always goes, even when that single upload exceeds the budget.
 /// The caller keeps the suffix queued and frees only the uploaded prefix.
@@ -86,6 +104,35 @@ mod tests {
             pace.frame(Duration::from_micros(frame_us));
         }
         pace
+    }
+
+    #[test]
+    fn byte_allowance_splits_bursts_and_keeps_oversized_sections_progressing() {
+        let sizes = [700_000, 500_000, 2_000_000, 100_000];
+        let mut frames = Vec::new();
+        let mut bytes = 0;
+        let mut frame = Vec::new();
+        for (index, size) in sizes.into_iter().enumerate() {
+            if !fits_bytes(bytes, size, 1 << 20) {
+                frames.push(std::mem::take(&mut frame));
+                bytes = 0;
+            }
+            assert!(fits_bytes(bytes, size, 1 << 20));
+            bytes += size;
+            frame.push(index);
+        }
+        frames.push(frame);
+        assert_eq!(frames, [vec![0], vec![1], vec![2], vec![3]]);
+        assert!(fits_bytes(700_000, 348_576, 1 << 20));
+        assert!(!fits_bytes(700_000, 348_577, 1 << 20));
+        assert!(
+            fits_bytes(u64::MAX, 1, 0),
+            "zero keeps the unlimited policy",
+        );
+        assert!(
+            !fits_bytes(u64::MAX, 1, 1024),
+            "adding bytes must not wrap",
+        );
     }
 
     #[test]
@@ -166,7 +213,7 @@ mod tests {
         assert_eq!(pace.budget(BACKLOG_STEP, false), Duration::from_millis(1));
         assert_eq!(
             pace.budget(2 * BACKLOG_STEP, false),
-            Duration::from_micros(1500)
+            Duration::from_micros(1500).min(AUTO_UPLOAD_TIME)
         );
         assert_eq!(pace.budget(100 * BACKLOG_STEP, false), AUTO_UPLOAD_TIME);
     }
