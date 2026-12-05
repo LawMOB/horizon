@@ -21,6 +21,7 @@ members = [
     "crates/horizon-dualsense",
     "crates/horizon-narrator",
     "crates/horizon-threads",
+    "crates/horizon-ios",
     "crates/horizon-hdr",
     "crates/horizon-world",
     "crates/horizon-client",
