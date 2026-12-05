@@ -2029,6 +2029,7 @@ dependencies = [
  "horizon-guest-stack",
  "horizon-hdr",
  "horizon-hooks",
+ "horizon-ios",
  "horizon-items",
  "horizon-mod-api",
  "horizon-mod-api-macros",
@@ -2240,6 +2241,16 @@ dependencies = [
 [[package]]
 name = "horizon-internals"
 version = "0.1.0"
+
+[[package]]
+name = "horizon-ios"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "wgpu",
+]
 
 [[package]]
 name = "horizon-items"
