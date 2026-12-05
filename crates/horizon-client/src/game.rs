@@ -1846,7 +1846,6 @@ struct Game<'a> {
     dynamic_resolution: horizon_client::dynamic_resolution::DynamicResolution,
     /// iOS reference governor: heat, Low Power Mode and adaptive world resolution.
     phone: horizon_client::phone::Governor,
-    phone_toast: Option<horizon_client::toasts::SystemToast>,
     phone_status_age: f32,
     /// The mobs `mob_geometry` drew last frame (`lastEntityRenderStateCount`).
     rendered_mobs: std::cell::Cell<usize>,
@@ -5193,7 +5192,6 @@ impl Game<'_> {
         self.draw_screen_with_post_hook(&mut batch);
         self.draw_saving_indicator(&mut batch);
         self.draw_every_toast(&mut batch, !show_hud);
-        self.draw_phone_toast(&mut batch);
         self.draw_phone_indicator(&mut batch);
         if self.server_packs.prompt.is_none() {
             self.remote_hud(&mut batch);
@@ -11006,7 +11004,6 @@ impl<'a> Game<'a> {
             gpu_culling_auto: horizon_client::autotune::GpuCullingAuto::new(),
             dynamic_resolution: Default::default(),
             phone: Default::default(),
-            phone_toast: None,
             phone_status_age: 0.0,
             rendered_mobs: Default::default(),
             screen_blur_requested: Default::default(),
