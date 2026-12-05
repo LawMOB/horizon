@@ -131,6 +131,60 @@ pub struct BakedModel {
     pub faces: Vec<BakedFace>,
     pub cube: Option<[super::cube::CubeStyle; 6]>,
 }
+/// A closed cube after baking, even when its sprite is normally see-through.
+/// Unlike greedy cube styles this accepts tint and arbitrary UVs, but never a
+/// Fusion face (which can disappear), missing face or reversed triangle.
+fn opaque_leaf_cube(model: &BakedModel) -> bool {
+    if model.faces.len() != 6 {
+        return false;
+    }
+    let mut sides = 0u8;
+    for face in &model.faces {
+        let q = &face.quad;
+        let Some(direction) = q.cull else {
+            return false;
+        };
+        let bit = 1 << direction as usize;
+        if face.fusion.is_some() || q.facing != direction || sides & bit != 0 {
+            return false;
+        }
+        let (axis, u, v) = match direction {
+            Direction::Down | Direction::Up => (1, 0, 2),
+            Direction::North | Direction::South => (2, 0, 1),
+            Direction::West | Direction::East => (0, 2, 1),
+        };
+        let plane = if (direction as usize).is_multiple_of(2) {
+            0.0
+        } else {
+            1.0
+        };
+        let mut corners = 0u8;
+        for p in q.positions {
+            if p[axis] != plane || ![p[u], p[v]].iter().all(|&x| x == 0.0 || x == 1.0) {
+                return false;
+            }
+            corners |= 1 << (p[u] as u8 + 2 * p[v] as u8);
+        }
+        if corners != 0b1111 {
+            return false;
+        }
+        let positions = q.positions.map(glam::Vec3::from_array);
+        let mut normal = glam::Vec3::ZERO;
+        normal[axis] = 2.0 * plane - 1.0;
+        for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+            if (positions[b] - positions[a])
+                .cross(positions[c] - positions[a])
+                .dot(normal)
+                != 1.0
+            {
+                return false;
+            }
+        }
+        sides |= bit;
+    }
+    sides == 0b11_1111
+}
+
 type VariantKey = (String, [u8; 3], bool);
 /// Empty by default: no state has a model (a dedicated server, which draws
 /// nothing).
@@ -140,6 +194,8 @@ pub struct StateModels {
     choices: Vec<CompiledChoices<u32>>,
     /// All baked alternatives per definition, invalidated before mutable model access.
     bounds: OnceLock<Vec<Option<[[f32; 3]; 2]>>>,
+    /// Closed cube geometry of every alternative, invalidated before mutable model access.
+    opaque_leaf_cubes: OnceLock<Vec<bool>>,
     /// By state id: its definition in `choices` and the models it selects.
     states: Vec<Option<(usize, SelectedModels)>>,
     single_models: Vec<Option<u32>>,
@@ -497,6 +553,7 @@ impl StateModels {
         Ok(Self {
             choices,
             bounds: OnceLock::new(),
+            opaque_leaf_cubes: OnceLock::new(),
             states,
             single_models,
             baked,
@@ -584,6 +641,7 @@ impl StateModels {
     /// Every baked model with the variant it was baked from, to change its faces.
     pub fn models_mut(&mut self) -> impl Iterator<Item = (&Variant, &mut BakedModel)> {
         self.bounds.take();
+        self.opaque_leaf_cubes.take();
         self.baked
             .iter_mut()
             .map(|(variant, model)| (&*variant, model))
@@ -618,6 +676,31 @@ impl StateModels {
         let (choice, selected) = self.state(state)?;
         let model = self.choices[*choice].particle_variant(selected)?;
         self.baked[*model as usize].1.particle
+    }
+    /// Whether fast leaves may seal visibility through this state. Texture/tint
+    /// alpha does not matter: `force_solid` bypasses alpha testing in terrain's
+    /// opaque pipeline. Callers must still reject shaders, CTM and block offsets.
+    pub(crate) fn is_opaque_leaf_cube(&self, state: BlockStateId) -> bool {
+        let Some((definition, SelectedModels::Variant(_))) = self.state(state) else {
+            return false;
+        };
+        let cubes = self.opaque_leaf_cubes.get_or_init(|| {
+            self.choices
+                .iter()
+                .map(|choices| {
+                    let mut any = false;
+                    let mut all = true;
+                    // Check every weighted alternative without consuming random
+                    // draws. Other roots in the definition may only disqualify it.
+                    choices.map(|&index| {
+                        any = true;
+                        all &= opaque_leaf_cube(&self.baked[index as usize].1);
+                    });
+                    any && all
+                })
+                .collect()
+        });
+        cubes.get(*definition).copied().unwrap_or(false)
     }
     /// Envelope of every weighted/multipart alternative in the state's definition.
     /// Includes transformed resource-pack faces outside the unit cube. Empty or
@@ -745,6 +828,95 @@ mod tests {
         // A file that isn't stacked is one definition.
         let plain = r#"{"variants":{"":{"model":"minecraft:block/stone"}}}"#;
         assert_eq!(definition_layers(plain).unwrap(), vec![plain.to_owned()]);
+    }
+
+    #[test]
+    fn fast_leaf_occlusion_requires_closed_geometry_in_every_alternative() {
+        use horizon_assets::{
+            bake::bake_model_transformed, model::CuboidModel, resolve::ModelLibrary,
+        };
+        let cube = || {
+            let faces: serde_json::Map<String, Value> = Direction::ALL
+                .into_iter()
+                .map(|d| {
+                    (
+                        d.name().to_owned(),
+                        serde_json::json!({"texture":"#all","cullface":d.name(),"tintindex":0}),
+                    )
+                })
+                .collect();
+            let model = CuboidModel::from_json(
+                &serde_json::json!({"textures":{"all":"demo:leaf"},"elements":[{
+                    "from":[0,0,0],"to":[16,16,16],"faces":faces
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+            let library = ModelLibrary::new([("demo:cube".to_owned(), model)].into()).unwrap();
+            BakedModel {
+                ambient_occlusion: true,
+                particle: None,
+                faces: bake_model_transformed(
+                    &library.resolve("demo:cube").unwrap(),
+                    BlockModelTransform::new([0; 3], false),
+                )
+                .unwrap()
+                .into_iter()
+                // Fast leaves force even tinted, translucent sprites opaque.
+                .map(|q| BakedFace::new(q, 0, false, true, None))
+                .collect(),
+                cube: None,
+            }
+        };
+        let catalog = |json: &str, selected| {
+            let definition = BlockStateDefinition::from_json(json).unwrap();
+            StateModels {
+                choices: vec![CompiledChoices::new(&definition)
+                    .unwrap()
+                    .map(|v| u32::from(v.model == "demo:other"))],
+                states: vec![Some((0, selected))],
+                baked: ["demo:cube", "demo:other"]
+                    .into_iter()
+                    .map(|name| {
+                        (
+                            Variant {
+                                model: name.to_owned(),
+                                rotations: [0; 3],
+                                uv_lock: false,
+                            },
+                            cube(),
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        };
+        let weighted = r#"{"variants":{"": [{"model":"demo:cube"},{"model":"demo:other"}]}}"#;
+        let mut models = catalog(weighted, SelectedModels::Variant(0));
+        let state = BlockStateId(0);
+        assert!(models.is_opaque_leaf_cube(state));
+        assert!(!models.is_opaque_leaf_cube(BlockStateId(1)));
+        // Invalidate the cached proof when a reload/custom texture loader edits
+        // even the less common weighted alternative, not only the first one.
+        models.models_mut().nth(1).unwrap().1.faces.pop();
+        assert!(!models.is_opaque_leaf_cube(state));
+        let mut models = catalog(weighted, SelectedModels::Variant(0));
+        models.models_mut().nth(1).unwrap().1.faces[0].quad.positions[0][0] = 0.5;
+        assert!(!models.is_opaque_leaf_cube(state));
+        let mut models = catalog(weighted, SelectedModels::Variant(0));
+        models.models_mut().nth(1).unwrap().1.faces[0]
+            .quad
+            .positions
+            .swap(1, 3);
+        assert!(!models.is_opaque_leaf_cube(state));
+        let mut models = catalog(weighted, SelectedModels::Variant(0));
+        models.models_mut().nth(1).unwrap().1.faces[0].fusion = std::num::NonZeroU16::new(1);
+        assert!(!models.is_opaque_leaf_cube(state));
+        let multipart = catalog(
+            r#"{"multipart":[{"apply":{"model":"demo:cube"}}]}"#,
+            SelectedModels::Multipart(vec![0]),
+        );
+        assert!(!multipart.is_opaque_leaf_cube(state));
     }
 
     struct Fixture(std::path::PathBuf);
