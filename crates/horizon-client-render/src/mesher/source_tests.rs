@@ -156,6 +156,7 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     let tables = MeshTables {
         info,
         solid: vec![false; 3],
+        solid_with_fast_leaves: vec![false; 3],
         full_faces: vec![0; 3],
         visibility: FaceVisibility::empty(),
         water_still: 0,
