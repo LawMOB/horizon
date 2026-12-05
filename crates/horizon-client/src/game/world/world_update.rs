@@ -1,480 +1,228 @@
-//! The frame's world update (`update_world`): what arrived from the server, the chunks that
-//! streamed in and the meshes handed to the renderer, the columns that unload (their entities
-//! and block entities saved out first); and far terrain (`prepare_lod`, `clear_lod`).
-use super::*;
+//! How long a frame spends uploading finished chunk meshes when the player set
+//! no Chunk Updates or Upload Budget.
+//!
+//! A fixed `AUTO_UPLOAD_TIME` (2 ms) is a small part of a 60 FPS frame but
+//! three times a frame at 1,000+ FPS: while flying, every frame that took a
+//! burst of meshes stood out as a 3 ms hitch, which set the 1% lows (the ocean
+//! at render distance 32 most of all: its water sections are many and all
+//! meshed). The budget follows the frame instead: a quarter of the recent
+//! frame time, at least `AUTO_UPLOAD_MIN`, growing with the backlog so a
+//! teleport or world join can use a larger allowance. iOS has a smaller time
+//! allowance and a byte ceiling to keep queued GPU copies within a frame.
+use std::time::Duration;
 
-impl Game<'_> {
-    pub(super) fn clear_lod(&mut self) {
-        // The samplers waiting on the server stop first: dropping the far
-        // terrain joins them.
-        if let Some(remote) = &self.remote {
-            remote.session.cancel_far_terrain();
-        }
-        self.lod = None;
-        self.lod_source_attempted = false;
-        self.lod_observe.clear();
-        self.lod_blue_map = None;
-        self.far_beacons.clear();
-        self.lod_covered_at = None;
-        if let Some(renderer) = &mut self.renderer {
-            renderer.clear_lods();
-        }
+/// The most a frame spends uploading meshes, and what it spends while a
+/// level loads.
+#[cfg(not(target_os = "ios"))]
+pub const AUTO_UPLOAD_TIME: Duration = Duration::from_millis(2);
+#[cfg(target_os = "ios")]
+pub const AUTO_UPLOAD_TIME: Duration = Duration::from_millis(1);
+/// `AUTO_UPLOAD_TIME` while the view's terrain is still arriving (a world's
+/// open, a teleport).
+#[cfg(not(target_os = "ios"))]
+pub const AUTO_UPLOAD_TIME_ARRIVING: Duration = Duration::from_millis(6);
+#[cfg(target_os = "ios")]
+pub const AUTO_UPLOAD_TIME_ARRIVING: Duration = Duration::from_millis(2);
+/// The least: at least one mesh goes every frame in any case.
+pub const AUTO_UPLOAD_MIN: Duration = Duration::from_micros(250);
+/// Waiting meshes that double the budget: past a few of these, the frame
+/// takes the whole `AUTO_UPLOAD_TIME`.
+const BACKLOG_STEP: usize = 256;
+
+/// CPU upload time cannot bound the GPU copies it queues. On iOS, also bound
+/// automatic uploads to 1 MiB per frame; one oversized section still makes progress.
+/// Explicit player budgets replace this allowance; desktop keeps its time-only policy.
+pub const AUTO_UPLOAD_BYTES: u64 = if cfg!(target_os = "ios") { 1 << 20 } else { 0 };
+
+/// The recent frame time, smoothed so one slow frame doesn't change the
+/// budget of the next ones much.
+#[derive(Default)]
+pub struct UploadPace {
+    frame: Option<Duration>,
+}
+
+impl UploadPace {
+    /// One frame's interval (start to start).
+    pub fn frame(&mut self, elapsed: Duration) {
+        // A frame longer than a tick (a hitch, the window hidden) says nothing of the pace.
+        let elapsed = elapsed.min(Duration::from_millis(50));
+        self.frame = Some(match self.frame {
+            None => elapsed,
+            Some(average) => (average * 15 + elapsed) / 16,
+        });
     }
-    pub(super) fn prepare_lod(&mut self) {
-        let enabled = self.far_terrain_choice().0 > 0
-            && self.renderer.is_some()
-            && self.player.is_some()
-            && self.title.is_none();
-        if !enabled {
-            if self.lod.is_some() || self.lod_source_attempted {
-                self.clear_lod();
-            }
-            return;
+
+    /// This frame's upload time, with `backlog` meshes waiting; `arriving`: terrain arriving
+    /// (world join, teleport) where uploads are prioritised.
+    pub fn budget(&self, backlog: usize, arriving: bool) -> Duration {
+        if arriving {
+            return AUTO_UPLOAD_TIME_ARRIVING;
         }
-        // Another level: its own kept chunks. (Another world at the same
-        // address, a proxy's next server, comes through a new login; a seed
-        // changed at a respawn of the same level is a plugin hiding it.)
-        if self
-            .lod_level
-            .as_ref()
-            .is_some_and(|level| self.remote.as_ref().is_some_and(|r| r.level != *level))
-        {
-            self.clear_lod();
-        }
-        if self.lod_source_attempted {
-            return;
-        }
-        self.lod_source_attempted = true;
-        self.lod_level = None;
-        let dim = self.dim;
-        let source = match (&self.integrated, self.server_far_terrain(), &self.remote) {
-            (Some(server), ..) => server.call(move |game| game.lod_source_in(dim)).flatten(),
-            (None, Some(offer), Some(remote)) => {
-                let states = self.res.facts().states.len() as u32;
-                let biomes = self.res.biomes().index.clone();
-                let source: Arc<dyn horizon_client::streaming::LodSource> =
-                    remote.session.far_terrain(offer, biomes, states);
-                Some(source)
-            }
-            // A friend's world (a new code at every share) or a splitscreen
-            // guest's (the player's own world, its other guests writing the
-            // same folder): nothing to keep.
-            (None, None, Some(remote))
-                if self.options.split_guest
-                    || remote
-                        .session
-                        .address
-                        .starts_with(horizon_client::net::FRIEND) =>
-            {
-                None
-            }
-            // No offer from a server: draw what it sent, on this visit and before.
-            (None, None, Some(remote)) => std::env::current_dir().ok().map(|home| {
-                use horizon_client::server_terrain as terrain;
-                let address = &remote.session.address;
-                let root = home.join("server-terrain");
-                let dir = terrain::level_dir(&root, address, remote.hashed_seed, &remote.level);
-                self.lod_level = Some(remote.level.clone());
-                // Past them, the server's BlueMap, if the player named it or
-                // lets Horizon look for it (on the BlueMap worker).
-                let maps = root.join(terrain::server_folder(address)).join("BlueMap");
-                let settings = &self.settings.horizon.blue_map;
-                let blue_map = horizon_client::bluemap_detect::source(
-                    settings,
-                    address,
-                    &maps,
-                    std::time::SystemTime::now(),
-                )
-                .map(|source| {
-                    use horizon_client::{bluemap, bluemap_detect::Source};
-                    // The map's address only at debug: logs land in crash reports.
-                    log::info!("Horizon: far terrain also draws {}'s BlueMap", remote.level);
-                    if let Source::Url { url, .. } = &source {
-                        log::debug!("Horizon: BlueMap at {url}");
-                    }
-                    let map = Arc::new(bluemap::BlueMap::from_source(
-                        source,
-                        &remote.level,
-                        maps,
-                        settings.radius_blocks(),
-                        bluemap::Palette::from_game(self.pack.assets.registry, self.res.biomes()),
-                    ));
-                    map.start();
-                    map
-                });
-                self.lod_blue_map = blue_map.clone();
-                // And the player's Bobby cache of the level, only read.
-                let bobby = terrain::bobby_level_dir(
-                    &terrain::minecraft_dir().join(".bobby"),
-                    address,
-                    remote.hashed_seed,
-                    &remote.level,
-                )
-                .map(|bobby| {
-                    log::info!(
-                        "Horizon: far terrain also reads Bobby's chunks of {}",
-                        remote.level
-                    );
-                    let registry = self.pack.assets.registry;
-                    let biomes = self.res.biomes().clone();
-                    let dimension = &remote.dimension;
-                    let layout = horizon_client::chunk::ColumnLayout::of_level(
-                        dimension.min_y,
-                        dimension.height,
-                    );
-                    let sky_light = dimension.has_skylight;
-                    let decode: terrain::DecodeChunk =
-                        Box::new(move |root: &horizon_core::nbt::NamedTag| {
-                            horizon_client::save::decode_lit(
-                                root, registry, &biomes, layout, sky_light,
-                            )
-                        });
-                    terrain::Bobby::new(bobby, decode, self.res.facts())
-                });
-                terrain::ServerTerrain::with_bobby(dir, blue_map, bobby) as _
-            }),
-            _ => Some(self.streaming.lod_source()),
+        let Some(frame) = self.frame else {
+            return AUTO_UPLOAD_TIME;
         };
-        if let Some(source) = source {
-            let lod = horizon_client::lod::Lod::new(source, self.worker_context());
-            // Far tiles are never in the ray scene: the arenas' looks alone.
-            lod.set_looks(self.streaming.looks, self.streaming.nether_shading);
-            lod.set_shader_pack(self.streaming.shader_pack);
-            self.lod = Some(lod);
-            self.lod_observe.extend(self.world.chunks.keys().copied());
-        }
+        let scale = 1 + (backlog / BACKLOG_STEP) as u32;
+        (frame / 4)
+            .saturating_mul(scale)
+            .clamp(AUTO_UPLOAD_MIN, AUTO_UPLOAD_TIME)
     }
-    pub(in crate::game) fn update_world(&mut self) {
-        if let Err(e) = horizon_client::spans::time("poll_remote", || self.poll_remote()) {
-            log::warn!("Horizon: {e}");
+}
+
+/// Whether the next mesh fits a byte allowance. A first mesh always makes
+/// progress, including a section larger than the entire allowance.
+pub(super) fn fits_bytes(uploaded: u64, next: u64, allowance: u64) -> bool {
+    allowance == 0 || uploaded == 0 || uploaded.saturating_add(next) <= allowance
+}
+
+/// Upload the ready prefix that fits the existing automatic time allowance.
+/// One ready mesh always goes, even when that single upload exceeds the budget.
+/// The caller keeps the suffix queued and frees only the uploaded prefix.
+pub(super) fn upload_prefix<T>(
+    ready: &[T],
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut upload: impl FnMut(&T),
+) -> usize {
+    let mut count = 0;
+    for mesh in ready {
+        if count > 0 && elapsed() >= budget {
+            break;
         }
-        if let Err(e) = self.advance_studio_replay() {
-            log::warn!("Horizon Studio replay: {e}");
+        upload(mesh);
+        count += 1;
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paced(frame_us: u64) -> UploadPace {
+        let mut pace = UploadPace::default();
+        for _ in 0..64 {
+            pace.frame(Duration::from_micros(frame_us));
         }
-        // The renderer laid translucent quads out again (a shader pack's flat terrain came
-        // or went), or its pages couldn't take the quads' looks it turned on, and dropped every
-        // section and far tile: meshed again, as for a new one, with the looks it takes now
-        // (`shader_pack_inputs` would otherwise mesh them all again for the looks).
-        if self
-            .renderer
-            .as_mut()
-            .is_some_and(Renderer::take_dropped_sections)
-        {
-            let r = self.renderer.as_ref();
-            self.streaming.looks = r.is_some_and(|r| r.terrain_looks());
-            self.streaming.ray_looks = r.is_some_and(|r| r.ray_looks());
-            self.clear_lod();
-            self.all_sections_changed();
-        }
-        horizon_client::spans::time("prepare_lod", || self.prepare_lod());
-        // The columns the single-player server changed in bulk without sending them, which far terrain still drew
-        // as this window last saw them: summarized again (taken every tick, far terrain on or off, so none waits).
-        if self.remote.is_some() {
-            let changed = horizon_client::lan::handoff::take_changed();
-            if let Some(lod) = &mut self.lod {
-                for chunk in changed {
-                    let column = (chunk.x, chunk.z);
-                    if self.world.chunks.contains_key(&column) {
-                        continue;
-                    }
-                    lod.observe(chunk, self.res.facts());
-                }
+        pace
+    }
+
+    #[test]
+    fn byte_allowance_splits_bursts_and_keeps_oversized_sections_progressing() {
+        let sizes = [700_000, 500_000, 2_000_000, 100_000];
+        let mut frames = Vec::new();
+        let mut bytes = 0;
+        let mut frame = Vec::new();
+        for (index, size) in sizes.into_iter().enumerate() {
+            if !fits_bytes(bytes, size, 1 << 20) {
+                frames.push(std::mem::take(&mut frame));
+                bytes = 0;
             }
+            assert!(fits_bytes(bytes, size, 1 << 20));
+            bytes += size;
+            frame.push(index);
         }
-        self.observe_light_edits();
-        self.ask_edited_light_emission();
-        if let (Some(map), Some(p), Some(lod)) = (&self.lod_blue_map, &self.player, &mut self.lod) {
-            map.set_center(p.position.x.floor() as i32, p.position.z.floor() as i32);
-            for change in map.take_changed() {
-                lod.refresh(change.area, change.widths);
-            }
-        }
-        if let Some(p) = &self.player {
-            self.streaming.center = (
-                (p.position.x.floor() as i32) >> 4,
-                (p.position.z.floor() as i32) >> 4,
-            );
-        }
-        horizon_client::spans::time("tick_pregen", || self.tick_pregen());
-        // A headless game has nothing to draw sections with: like a server's, they aren't
-        // meshed while it has no renderer.
-        if self.options.headless {
-            self.streaming.mesh = self.renderer.is_some();
-        }
-        let areas = self.streaming.extra.len();
-        let waiting = std::mem::take(&mut self.spawn_wait);
-        self.streaming
-            .extra
-            .extend(waiting.into_iter().map(|chunk| (chunk, 0)));
-        self.streaming.upload_backlog = self.pending_uploads.len();
-        let plan = horizon_client::spans::time("streaming_plan", || {
-            let mut step = self.streaming.begin_plan_update(&mut self.world);
-            loop {
-                match step {
-                    horizon_client::streaming::PlanStep::Ready(plan) => break plan,
-                    horizon_client::streaming::PlanStep::Save { chunk, resume } => {
-                        self.native_late_full_chunk_snapshot(&chunk);
-                        self.streaming.save_finished(chunk);
-                        step = self.streaming.resume_plan_update(&mut self.world, resume);
-                    }
-                }
-            }
-        });
-        let (commit, protos) = self.streaming.prepare_commit(&mut self.world, plan);
-        self.native_proto_snapshots(&protos);
-        self.streaming.submit_protos(protos);
-        let (uploads, unloaded) = horizon_client::spans::time("streaming", || {
-            self.streaming.complete_commit(&mut self.world, commit)
-        });
-        self.streaming.extra.truncate(areas);
-        // The viewed levels' meshing, queued after the player's level's (nothing while no view
-        // names one).
-        if self.streaming.mesh
-            && let Some(remote) = &mut self.remote
-        {
-            let streaming = &self.streaming;
-            remote
-                .viewed
-                .mesh_frame(|| streaming.viewed_mesh_source(), std::time::Instant::now());
-        }
-        let dirty: Vec<_> = unloaded
-            .iter()
-            .filter(|c| self.world.modified.remove(&(c.x, c.z)))
-            .cloned()
-            .collect();
-        let modified = horizon_client::spans::time("with_entities", || self.with_entities(&dirty));
-        self.native_full_chunk_snapshots(&modified);
-        if !modified.is_empty()
-            && let Err(e) = horizon_client::spans::time("save_chunks", || {
-                self.save
-                    .save_later(&modified, self.pack.assets.registry, world_biomes!(self))
-            })
-        {
-            log::warn!("Horizon: failed to save unloaded chunks: {e}");
-        }
-        horizon_client::spans::time("spawn_fresh_chunks", || self.spawn_fresh_chunks());
-        self.ask_loaded_light_emission();
-        // Vanilla saves the chunk before its unload hook and drops its block entities afterwards.
-        horizon_client::spans::time("mods_chunks_changed", || {
-            self.native_chunks_loaded();
-            self.native_chunks_unloaded(&unloaded);
-        });
-        for chunk in &unloaded {
-            self.world.modified.unloaded(&(chunk.x, chunk.z));
-        }
-        if let Some(lod) = &mut self.lod {
-            self.lod_observe
-                .extend(uploads.iter().map(|(key, _)| (key.0, key.2)));
-            for chunk in &unloaded {
-                self.lod_observe.remove(&(chunk.x, chunk.z));
-            }
-            // Unloaded columns first (their summaries are all that remains),
-            // then a few resident ones (an edit copies a chunk the worker
-            // still holds). The worker summarizes them.
-            horizon_client::spans::time("lod_observe", || {
-                for chunk in &unloaded {
-                    lod.observe(chunk.clone(), self.res.facts());
-                }
-                while lod.observing() < horizon_client::lod::OBSERVE_AHEAD
-                    && let Some(&key) = self.lod_observe.iter().next()
-                {
-                    self.lod_observe.remove(&key);
-                    if let Some(chunk) = self.world.chunks.get(&key) {
-                        lod.observe(chunk.clone(), self.res.facts());
-                    }
-                }
-            });
-        }
-        for chunk in &unloaded {
-            self.world.modified.unloaded(&(chunk.x, chunk.z));
-        }
-        horizon_client::spans::time("unload_entities", || self.unload_entities(&unloaded));
-        if !unloaded.is_empty() {
-            let _span = horizon_client::spans::guard("unload_block_entities");
-            let gone: horizon_client::fast_hash::FxHashSet<(i32, i32)> =
-                unloaded.iter().map(|c| (c.x, c.z)).collect();
-            let gone_chunks: Vec<(i32, i32)> = gone.iter().copied().collect();
-            self.world.block_entities.unload_chunks(&gone_chunks);
-            self.world
-                .block_names
-                .retain(|p, _| !gone.contains(&(p.0 >> 4, p.2 >> 4)));
-        }
-        // LevelChunk.registerTickContainerInLevel: a chunk that became
-        // resident has its tick containers before a command can schedule into
-        // it, even in a frozen level that runs no world tick. The unloaded
-        // chunks above were saved with their ticks first.
-        if self.remote.is_none() {
-            horizon_client::spans::time("sync_tick_chunks", || self.sync_tick_chunks());
-        }
-        let (far_distance, far_reduced) =
-            horizon_client::spans::time("far_terrain_choice", || self.far_terrain_choice());
-        // Terrain still on its way from the server (single player's integrated one
-        // too): the view's outermost columns not all in, or its events not all handled.
-        let radius = match &self.remote {
-            // As far as the server fills it: its view distance and one.
-            Some(r) => self.streaming.radius.min(r.view_distance + 1),
-            None => self.streaming.radius,
-        };
-        let view = (self.streaming.center, radius);
-        let has = |column: (i32, i32)| self.world.chunks.contains_key(&column);
-        let now = Instant::now();
-        let arriving = {
-            let _span = horizon_client::spans::guard("view_arrival");
-            self.view_arrival.arriving(view, now, has) || self.remote_backlog() > 0
-        };
-        // Which far tiles a zoom magnifies (`lod::ZoomAim`), read before
-        // `self.renderer.as_mut()` below borrows self mutably for the rest of
-        // this function. Cheap: trigonometry on one angle, or None when the
-        // view is not zoomed.
-        let lod_aim = self
-            .player
-            .as_ref()
-            .map(|p| [p.position.x, p.position.y, p.position.z])
-            .and_then(|camera| self.lod_aim(camera));
-        if let Some(renderer) = self.renderer.as_mut() {
-            let g = &self.settings.horizon;
-            let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
-            // The meshes, once copied, are freed by a worker (`Streaming::free`).
-            if !budgeted && self.pending_uploads.is_empty() && uploads.len() <= AUTO_UPLOADS_AT_ONCE
-            {
-                // Even a small completion batch can contain expensive foliage
-                // meshes. Keep the small-batch fast path, but honor the same
-                // automatic time allowance used by the upload queue below.
-                let budget = self.upload_pace.budget(uploads.len(), arriving);
-                let uploaded = horizon_client::spans::time("upload", || {
-                    let started = Instant::now();
-                    upload_pace::upload_prefix(
-                        &uploads,
-                        budget,
-                        || started.elapsed(),
-                        |(key, mesh)| {
-                            renderer.upload(*key, mesh);
+        frames.push(frame);
+        assert_eq!(frames, [vec![0], vec![1], vec![2], vec![3]]);
+        assert!(fits_bytes(700_000, 348_576, 1 << 20));
+        assert!(!fits_bytes(700_000, 348_577, 1 << 20));
+        assert!(
+            fits_bytes(u64::MAX, 1, 0),
+            "zero keeps the unlimited policy",
+        );
+        assert!(
+            !fits_bytes(u64::MAX, 1, 1024),
+            "adding bytes must not wrap",
+        );
+    }
+
+    #[test]
+    fn small_batches_obey_time_and_keep_every_mesh_in_order() {
+        use std::cell::Cell;
+
+        for count in 2..=8 {
+            let original: Vec<usize> = (0..count).collect();
+            for cost in [Duration::from_millis(3), Duration::from_micros(50)] {
+                let mut ready = original.clone();
+                let (mut drawn, mut freed) = (Vec::new(), Vec::new());
+                let mut frames = 0;
+                while !ready.is_empty() {
+                    let elapsed = Cell::new(Duration::ZERO);
+                    let uploaded = upload_prefix(
+                        &ready,
+                        AUTO_UPLOAD_TIME,
+                        || elapsed.get(),
+                        |&mesh| {
+                            drawn.push(mesh);
+                            elapsed.set(elapsed.get() + cost);
                         },
-                    )
-                });
-                let mut uploads = uploads;
-                self.pending_uploads.extend(uploads.drain(uploaded..));
-                self.streaming.free(uploads);
-            } else {
-                // Horizon's chunk-update and upload budgets: the nearest
-                // sections go first, the rest wait for later frames; a newer
-                // mesh of a waiting section replaces it, and sections of
-                // chunks no longer loaded are dropped.
-                let pending = &mut self.pending_uploads;
-                let fresh: horizon_client::fast_hash::FxHashSet<(i32, i32, i32)> =
-                    uploads.iter().map(|(k, _)| *k).collect();
-                let chunks = &self.world.chunks;
-                let loaded = |k: &(i32, i32, i32)| chunks.contains_key(&(k.0, k.2));
-                let mut spent: Vec<_> = pending
-                    .extract_if(.., |(k, _)| fresh.contains(k) || !loaded(k))
-                    .collect();
-                for upload in uploads {
-                    if loaded(&upload.0) {
-                        pending.push(upload);
-                    } else {
-                        spent.push(upload);
+                    );
+                    if frames == 0 {
+                        assert_eq!(
+                            uploaded,
+                            if cost > AUTO_UPLOAD_TIME { 1 } else { count },
+                            "expensive small batches must split; quick ones finish together",
+                        );
                     }
+                    // Only uploaded meshes are freed; the exact suffix is retained
+                    // for subsequent frames, as in the world's small-batch path.
+                    let pending: Vec<_> = ready.drain(uploaded..).collect();
+                    freed.extend(ready);
+                    ready = pending;
+                    frames += 1;
                 }
-                let centre = self.streaming.center;
-                // Section keys count from the world's bottom (`origin`'s min_y + y * 16).
-                let bottom = f64::from(self.world.bottom_y());
-                let cam_y = self
-                    .player
-                    .as_ref()
-                    .map_or(4, |p| ((p.position.y - bottom) / 16.0).floor() as i32);
-                let far = |k: &(i32, i32, i32)| {
-                    (k.0 - centre.0).pow(2) + (k.1 - cam_y).pow(2) + (k.2 - centre.1).pow(2)
-                };
-                pending.sort_unstable_by_key(|(k, _)| std::cmp::Reverse(far(k)));
-                let (limit, budget) = if budgeted {
-                    (
-                        g.chunk_updates as usize,
-                        u64::from(g.upload_budget_kib) * 1024,
-                    )
-                } else {
-                    (0, 0)
-                };
-                let (mut count, mut bytes) = (0, 0u64);
-                // Without the player's budgets, uploads stop once they took this
-                // frame's share (`UploadPace::budget`: a quarter of the recent frame
-                // time, more with a backlog, at most 2 ms; at least one goes): a burst
-                // of finished meshes spreads over frames, nearest first.
-                let auto = (!budgeted).then(|| self.upload_pace.budget(pending.len(), arriving));
-                let started = Instant::now();
-                let upload_span = horizon_client::spans::guard("upload_queue");
-                while let Some((_, mesh)) = pending.last() {
-                    if auto.is_some_and(|time| count > 0 && started.elapsed() >= time) {
-                        break;
-                    }
-                    let size = ((mesh.solid.len() + mesh.translucent.len())
-                        * std::mem::size_of::<horizon_client::mesher::TerrainVertex>())
-                        as u64;
-                    if (limit > 0 && count >= limit)
-                        || (budget > 0 && bytes > 0 && bytes + size > budget)
-                    {
-                        break;
-                    }
-                    let (key, mesh) = pending.pop().expect("checked above");
-                    renderer.upload(key, &mesh);
-                    spent.push((key, mesh));
-                    count += 1;
-                    bytes += size;
-                }
-                drop(upload_span);
-                self.streaming.free(spent);
-            }
-            renderer.remove_columns(unloaded.iter().map(|c| (c.x, c.z)));
-            // Sections whose mesh the arena refused: meshed again, as an edit's section
-            // is, once their retry comes due. The mesh is dropped with the uploads above,
-            // so this is the only way back for them.
-            renderer.queue_upload_retries(&mut self.world.dirty_sections, now);
-            // Meshes in the works are the view's terrain while it is new, then edits'.
-            let meshing = self.streaming.busy() || !self.pending_uploads.is_empty();
-            let sampling = self.lod.as_ref().is_some_and(|lod| lod.sampling());
-            renderer.set_terrain_loading(
-                arriving || (meshing && self.view_arrival.recent(now)) || sampling,
-            );
-            if let (Some(lod), Some(player)) = (&mut self.lod, &self.player) {
-                let lod_distance =
-                    horizon_client::graphics::lod_distance_capped(far_distance, &renderer.info);
-                lod.set_near_loading(self.streaming.terrain_loading());
-                lod.set_reduced_detail(far_reduced);
-                // The covered columns change only with the complete ones and
-                // the render area: rebuilt then, not every frame.
-                let at = (
-                    renderer.lod_detail_revision(),
-                    self.streaming.center,
-                    self.streaming.radius,
-                );
-                let covered = (self.lod_covered_at != Some(at)).then(|| {
-                    self.lod_covered_at = Some(at);
-                    horizon_client::spans::time("lod_covered_set", || {
-                        renderer
-                            .lod_detail_columns()
-                            .filter(|&(x, z)| {
-                                horizon_client::streaming::in_view_distance(at.1, at.2, x, z)
-                            })
-                            .collect()
-                    })
-                });
-                // Far terrain's finest tiles stand where full-detail terrain
-                // ends: on a server, where it stops sending chunks, often well
-                // inside the render distance. Thousands of chunk-sized tiles
-                // between the two filled in long after the coarser ones.
-                let detail = self.remote.as_ref().map_or(self.streaming.radius, |r| {
-                    self.streaming.radius.min(r.sent_radius())
-                });
-                let camera = [player.position.x, player.position.y, player.position.z];
-                let meshes = horizon_client::spans::time("lod_update", || {
-                    lod.update(camera, detail, lod_distance, covered, lod_aim)
-                });
-                renderer.queue_lods(meshes, lod.removed(), lod.take_cutout());
-                // A finished job can hold hundreds of tiles: spread them
-                // over frames rather than stall one.
-                horizon_client::spans::time("lod_upload", || {
-                    renderer.upload_lods(std::time::Duration::from_millis(2))
-                });
+                assert_eq!(drawn, original);
+                assert_eq!(freed, original);
+                assert_eq!(frames, if cost > AUTO_UPLOAD_TIME { count } else { 1 });
             }
         }
+        let mut drawn = Vec::new();
+        let uploaded = upload_prefix(
+            &[42, 43],
+            Duration::ZERO,
+            || Duration::from_secs(1),
+            |&mesh| drawn.push(mesh),
+        );
+        assert_eq!(
+            uploaded, 1,
+            "a ready mesh must make progress even with no time left",
+        );
+        assert_eq!(drawn, vec![42]);
+    }
+
+    #[test]
+    fn slow_frame_rates_keep_the_fixed_budget() {
+        // 60 FPS: a quarter of the frame is past the 2 ms cap.
+        assert_eq!(paced(16_667).budget(0, false), AUTO_UPLOAD_TIME);
+        // Before any frame was timed, and on an arriving screen at any rate.
+        assert_eq!(UploadPace::default().budget(0, false), AUTO_UPLOAD_TIME);
+        assert_eq!(paced(800).budget(0, true), AUTO_UPLOAD_TIME_ARRIVING);
+    }
+
+    #[test]
+    fn fast_frames_upload_a_quarter_of_a_frame_at_least_the_floor() {
+        // 250 FPS: 1 ms of a 4 ms frame.
+        assert_eq!(paced(4_000).budget(0, false), Duration::from_millis(1));
+        // 1,250 FPS: a quarter would be 0.2 ms, under the floor.
+        assert_eq!(paced(800).budget(10, false), AUTO_UPLOAD_MIN);
+    }
+
+    #[test]
+    fn a_backlog_raises_the_budget_up_to_the_cap() {
+        let pace = paced(2_000);
+        assert_eq!(pace.budget(0, false), Duration::from_micros(500));
+        assert_eq!(pace.budget(BACKLOG_STEP, false), Duration::from_millis(1));
+        assert_eq!(
+            pace.budget(2 * BACKLOG_STEP, false),
+            Duration::from_micros(1500).min(AUTO_UPLOAD_TIME)
+        );
+        assert_eq!(pace.budget(100 * BACKLOG_STEP, false), AUTO_UPLOAD_TIME);
+    }
+
+    #[test]
+    fn one_hitch_moves_the_pace_a_little() {
+        let mut pace = paced(1_000);
+        pace.frame(Duration::from_millis(40));
+        // (15 x 1 ms + 40 ms) / 16 = 3.4375 ms: a quarter is 0.86 ms, not 10.
+        assert_eq!(pace.budget(0, false), Duration::from_nanos(859_375));
     }
 }
