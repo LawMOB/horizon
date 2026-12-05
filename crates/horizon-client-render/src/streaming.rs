@@ -2251,6 +2251,23 @@ impl Streaming {
             });
         }
         hz_laps.lap("st_waiting");
+        // When uploads or queued jobs already fill the allowance, checking every
+        // dirty column and its nine light neighbours cannot admit more work. Leave
+        // them dirty until capacity frees; generation and lighting already ran above.
+        let mut room = mesh_room(
+            self.workers * 32,
+            self.meshing.len(),
+            self.upload_backlog,
+            uploads.len(),
+        );
+        if room == 0 {
+            self.cover_current = false;
+            self.light_scratch = light;
+            self.gone_scratch = gone;
+            self.mesh_candidates_scratch = candidates;
+            self.mesh_columns_scratch = columns;
+            return (uploads, removed);
+        }
         // Column by column: the checks below hold for all of a column's
         // sections, and columns waiting for light cost one look per frame.
         columns.extend(world.dirty_sections.columns());
@@ -2294,12 +2311,6 @@ impl Streaming {
         // Meshes waiting for upload count too, including those completed by
         // this update: when uploads fall behind (a low frame rate at a wide
         // distance), meshing on held gigabytes of them until the system swapped.
-        let mut room = mesh_room(
-            self.workers * 32,
-            self.meshing.len(),
-            self.upload_backlog,
-            uploads.len(),
-        );
         nearest_first(&mut candidates, room);
         for (_, x, z, _) in candidates.drain(..) {
             if room == 0 {
