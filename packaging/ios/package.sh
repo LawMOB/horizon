@@ -60,7 +60,7 @@ plutil -lint "$app/Info.plist"
 icon="$here/../../crates/horizon-theme/icons/horizon-64.png"
 cp "$icon" "$app/BootLogo.png"
 xcrun ibtool --compile "$app/LaunchScreen.storyboardc" "$here/LaunchScreen.storyboard" \
-  --target-device iphone --target-device ipad --minimum-deployment-target 15.0 \
+  --target-device iphone --target-device ipad --minimum-deployment-target 16.0 \
   --module Horizon
 printf 'APPL????' > "$app/PkgInfo"
 sips -z 120 120 "$icon" --out "$app/AppIcon60x60@2x.png" >/dev/null
