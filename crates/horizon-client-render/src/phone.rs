@@ -1,9 +1,8 @@
 //! The iPhone page of Video Settings (`horizon-phone.txt`): presets for the settings that cost
 //! a phone the most, and what the game does on its own while it runs: a lower frame rate and
 //! resolution when the phone gets hot or Low Power Mode is on, a resolution that follows the
-//! frame time, calm menus, and a shorter render distance when memory runs out. The values the
-//! presets write are ordinary settings (Max Framerate, Render Distance, Resolution Scale...);
-//! what the governor changes is never saved.
+//! frame time and calm menus. Presets write ordinary settings (Max Framerate, Render Distance,
+//! Resolution Scale...); what the governor changes is never saved.
 use std::fs;
 use std::path::Path;
 
@@ -111,8 +110,6 @@ pub struct Phone {
     pub heat_protection: bool,
     /// While Low Power Mode is on: 30 FPS and 85% resolution.
     pub low_power: bool,
-    /// Render Distance goes down by 2 when the app comes close to iOS's memory limit.
-    pub memory_guard: bool,
     /// Apple's Metal Performance HUD over the game.
     pub metal_hud: bool,
     /// MetricKit's reports into `Documents/diagnostics`.
@@ -141,7 +138,6 @@ impl Default for Phone {
             dynamic_resolution: false,
             heat_protection: true,
             low_power: true,
-            memory_guard: true,
             metal_hud: false,
             diagnostics: false,
             indicator: true,
@@ -181,7 +177,6 @@ impl Phone {
                 "dynamicResolution" => p.dynamic_resolution = flag(p.dynamic_resolution),
                 "heatProtection" => p.heat_protection = flag(p.heat_protection),
                 "lowPowerMode" => p.low_power = flag(p.low_power),
-                "memoryGuard" => p.memory_guard = flag(p.memory_guard),
                 "metalHud" => p.metal_hud = flag(p.metal_hud),
                 "diagnostics" => p.diagnostics = flag(p.diagnostics),
                 "indicator" => p.indicator = flag(p.indicator),
@@ -206,14 +201,13 @@ impl Phone {
     }
     pub fn serialize(&self) -> String {
         format!(
-            "preset:{}\ncalmMenus:{}\nmetalfx:{}\ndynamicResolution:{}\nheatProtection:{}\nlowPowerMode:{}\nmemoryGuard:{}\nmetalHud:{}\ndiagnostics:{}\nindicator:{}\nidleSaver:{}\nscreenMarginX:{}\nscreenMarginY:{}\napplyAtStart:{}\n",
+            "preset:{}\ncalmMenus:{}\nmetalfx:{}\ndynamicResolution:{}\nheatProtection:{}\nlowPowerMode:{}\nmetalHud:{}\ndiagnostics:{}\nindicator:{}\nidleSaver:{}\nscreenMarginX:{}\nscreenMarginY:{}\napplyAtStart:{}\n",
             self.preset.name(),
             bool_text(self.calm_menus),
             bool_text(self.metalfx),
             bool_text(self.dynamic_resolution),
             bool_text(self.heat_protection),
             bool_text(self.low_power),
-            bool_text(self.memory_guard),
             bool_text(self.metal_hud),
             bool_text(self.diagnostics),
             bool_text(self.indicator),
@@ -265,12 +259,6 @@ pub fn apply_preset(preset: PhonePreset, s: &mut crate::settings::Settings) {
 
 /// Seconds the phone must stay cooler before the heat protection steps back up.
 const COOL_DOWN: f32 = 30.0;
-/// The memory guard steps in below this much free memory, in MiB...
-const LOW_MEMORY_MIB: u32 = 350;
-/// ...at most this often, in seconds.
-const MEMORY_COOL_DOWN: f32 = 20.0;
-/// The lowest render distance the memory guard goes to.
-const MEMORY_MIN_DISTANCE: i32 = 4;
 /// How far dynamic resolution goes down, as a fraction of Resolution Scale.
 const DYNAMIC_FLOOR: f32 = 0.6;
 const DYNAMIC_STEP: f32 = 0.05;
@@ -292,7 +280,6 @@ pub struct Governor {
     busy: Option<f32>,
     since_step: f32,
     since_poll: f32,
-    memory_cool_down: f32,
 }
 
 impl Default for Governor {
@@ -305,7 +292,6 @@ impl Default for Governor {
             busy: None,
             since_step: 0.0,
             since_poll: POLL,
-            memory_cool_down: 0.0,
         }
     }
 }
@@ -321,7 +307,6 @@ impl Governor {
     /// down at once and back up one level after `COOL_DOWN` seconds cooler.
     pub fn observe(&mut self, device: DeviceState, phone: &Phone, dt: f32) {
         self.device = device;
-        self.memory_cool_down = (self.memory_cool_down - dt).max(0.0);
         let target = if phone.heat_protection {
             match device.thermal {
                 Thermal::Nominal | Thermal::Fair => 0,
@@ -427,23 +412,6 @@ impl Governor {
         self.dynamic = (self.dynamic / DYNAMIC_STEP).round() * DYNAMIC_STEP;
         self.dynamic != before
     }
-    /// The render distance the memory guard wants instead of `distance`, once per cool-down,
-    /// when the app comes close to iOS's memory limit.
-    pub fn memory_distance(&mut self, phone: &Phone, distance: i32) -> Option<i32> {
-        let low = self
-            .device
-            .free_memory_mib
-            .is_some_and(|free| free < LOW_MEMORY_MIB);
-        if !phone.memory_guard || !low || self.memory_cool_down > 0.0 {
-            return None;
-        }
-        let lower = (distance - 2).max(MEMORY_MIN_DISTANCE);
-        if lower >= distance {
-            return None;
-        }
-        self.memory_cool_down = MEMORY_COOL_DOWN;
-        Some(lower)
-    }
     /// The corner dot's colour while heat or Low Power Mode holds the game back: red very hot,
     /// orange hot, yellow Low Power Mode.
     pub fn indicator(&self, phone: &Phone) -> Option<u32> {
@@ -531,7 +499,6 @@ mod tests {
             dynamic_resolution: true,
             heat_protection: false,
             low_power: false,
-            memory_guard: false,
             metal_hud: true,
             diagnostics: true,
             indicator: false,
@@ -649,30 +616,6 @@ mod tests {
         assert!(g.resolution(&phone) < 1.0);
         assert!(g.frame(&Phone::default(), 30.0, 16.7, 0.0167));
         assert_eq!(g.resolution(&Phone::default()), 1.0);
-    }
-
-    #[test]
-    fn memory_guard_lowers_the_distance_once_per_cool_down() {
-        let phone = Phone::default();
-        let mut g = Governor::default();
-        let low = DeviceState {
-            free_memory_mib: Some(200),
-            ..Default::default()
-        };
-        assert_eq!(g.memory_distance(&phone, 8), None, "no reading yet");
-        g.observe(low, &phone, 1.0);
-        assert_eq!(g.memory_distance(&phone, 8), Some(6));
-        assert_eq!(g.memory_distance(&phone, 6), None, "cooling down");
-        g.observe(low, &phone, MEMORY_COOL_DOWN);
-        assert_eq!(g.memory_distance(&phone, 6), Some(4));
-        g.observe(low, &phone, MEMORY_COOL_DOWN);
-        assert_eq!(g.memory_distance(&phone, 4), None, "already at the floor");
-        let plenty = DeviceState {
-            free_memory_mib: Some(2000),
-            ..Default::default()
-        };
-        g.observe(plenty, &phone, MEMORY_COOL_DOWN);
-        assert_eq!(g.memory_distance(&phone, 8), None);
     }
 
     #[test]
