@@ -88,13 +88,15 @@ pub(super) fn model_overlay(layer: u32) -> bool {
     matches!(layer & 0xffff, 0 | 1 | 5 | 16..=31)
 }
 
-/// Consecutive ordinary vertices using one fragment shader. These are draw
-/// ranges only: vertex order, alpha blending and equal-depth ties stay put.
+/// Consecutive ordinary vertices using one fragment shader and cull state.
+/// These are draw ranges only: vertex order, blending and equal-depth ties stay put.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ModelRun {
     pub first: u32,
     pub count: u32,
     pub model: bool,
+    /// Every vertex already asks the model shader to discard back faces.
+    pub cull: bool,
 }
 
 /// A special layer must not move an otherwise ordinary crowd to the general
@@ -129,10 +131,11 @@ impl ModelRuns {
         self.fallback = true;
     }
 
-    pub(super) fn push(&mut self, count: u32, model: bool) {
+    pub(super) fn push(&mut self, count: u32, model: bool, cull: bool) {
         if count == 0 {
             return;
         }
+        let cull = model && cull;
         let first = self.vertices;
         self.vertices += count;
         if self.fallback {
@@ -140,6 +143,7 @@ impl ModelRuns {
         }
         if let Some(last) = self.runs.last_mut()
             && last.model == model
+            && last.cull == cull
         {
             last.count += count;
         } else if self.runs.len() < Self::LIMIT {
@@ -147,6 +151,7 @@ impl ModelRuns {
                 first,
                 count,
                 model,
+                cull,
             });
         } else {
             self.fallback(self.vertices);
@@ -154,28 +159,35 @@ impl ModelRuns {
     }
 
     /// Join a posed prefix and the CPU ordinary stream, merging their boundary
-    /// when the shaders match. Storage is retained and bounded across frames.
+    /// when their shaders and cull states match. Storage stays bounded across frames.
     pub(super) fn append(&mut self, other: &Self) {
         if other.fallback {
             self.fallback(self.vertices + other.vertices);
         } else {
             for run in &other.runs {
-                self.push(run.count, run.model);
+                self.push(run.count, run.model, run.cull);
             }
         }
     }
 }
 
 /// Draw the validated ranges without changing triangle order. The pipelines
-/// share layouts and differ only in their vertex/fragment entry points.
+/// share layouts and differ only in shader entry points and back-face culling.
+/// Both cull paths use the same CCW front-face convention after transforms and
+/// clipping: mirrored geometry keeps the shader discard's existing winding.
 pub(super) fn draw_models<'a>(
     pass: &mut wgpu::RenderPass<'a>,
     runs: &[ModelRun],
     model: &'a wgpu::RenderPipeline,
+    culled_model: &'a wgpu::RenderPipeline,
     general: &'a wgpu::RenderPipeline,
 ) {
     for run in runs {
-        pass.set_pipeline(if run.model { model } else { general });
+        pass.set_pipeline(match (run.model, run.cull) {
+            (true, true) => culled_model,
+            (true, false) => model,
+            (false, _) => general,
+        });
         let first = run.first / 4 * 6;
         pass.draw_indexed(first..first + run.count / 4 * 6, 0, 0..1);
     }
@@ -334,12 +346,23 @@ impl EntityBatch {
                 let mut ordinary = quads[start..end].iter();
                 while let Some(quad) = ordinary.next() {
                     if self.model_runs.get().is_none() {
-                        self.model_runs.push((ordinary.len() as u32 + 1) * 4, false);
+                        // Cull-state changes may exhaust the run limit before
+                        // a later quad that needs the general shader.
+                        let count = (ordinary.len() as u32 + 1) * 4;
+                        if self.model_only {
+                            self.model_only = quad.iter().all(|v| model_overlay(v.layer))
+                                && ordinary.all(|q| q.iter().all(|v| model_overlay(v.layer)));
+                        }
+                        self.model_runs.push(count, false, false);
                         break;
                     }
                     let model = quad.iter().all(|vertex| model_overlay(vertex.layer));
+                    let cull = model
+                        && quad
+                            .iter()
+                            .all(|vertex| crate::mesher::culls_back(vertex.normal));
                     self.model_only &= model;
-                    self.model_runs.push(4, model);
+                    self.model_runs.push(4, model, cull);
                 }
             }
             self.runs[kind].push((start, end - start));
@@ -510,7 +533,12 @@ mod tests {
             .collect();
         let mut batch = EntityBatch::default();
         batch.update(&entities, &quad(2), &quad(36), &[], false);
-        let run = |first, count, model| ModelRun { first, count, model };
+        let run = |first, count, model| ModelRun {
+            first,
+            count,
+            model,
+            cull: model,
+        };
         assert_eq!(
             batch.model_runs.get().unwrap(),
             &[
@@ -533,7 +561,7 @@ mod tests {
             bytemuck::cast_slice::<Vertex, u8>(&expected),
         );
         let mut combined = ModelRuns::default();
-        combined.push(8, true);
+        combined.push(8, true, true);
         combined.append(&batch.model_runs);
         assert_eq!(combined.vertices(), 32);
         assert_eq!(combined.get().unwrap()[0], run(0, 16, true));
@@ -543,6 +571,44 @@ mod tests {
         mixed[3].layer = 36;
         batch.update(&mixed, &[], &[], &[], false);
         assert_eq!(batch.model_runs.get().unwrap(), &[run(0, 4, false)]);
+        // A single unflagged vertex keeps the entire quad on shader culling.
+        let mut mixed_cull = quad(0);
+        mixed_cull[3].normal = [0, 127, 0, -127];
+        let mut stream = quad(0).to_vec();
+        stream.extend(mixed_cull);
+        stream.extend(quad(0));
+        batch.update(&stream, &[], &[], &[], false);
+        assert_eq!(
+            batch.model_runs.get().unwrap(),
+            &[
+                run(0, 4, true),
+                ModelRun {
+                    cull: false,
+                    ..run(4, 4, true)
+                },
+                run(8, 4, true),
+            ],
+        );
+        combined.clear();
+        combined.push(4, true, true);
+        combined.append(&batch.model_runs);
+        assert_eq!(combined.get().unwrap()[0], run(0, 8, true));
+        assert!(!combined.get().unwrap()[1].cull);
+
+        // Cull changes alone can exhaust the bounded storage before a general
+        // overlay appears. The fallback must still select the general shader.
+        let mut cull_fragmented: Vec<_> = (0..ModelRuns::LIMIT + 2)
+            .flat_map(|i| if i.is_multiple_of(2) { quad(0) } else { mixed_cull })
+            .collect();
+        batch.update(&cull_fragmented, &[], &[], &[], false);
+        assert!(batch.model_runs.get().is_none());
+        assert!(batch.model_only, "cull-only fallback retains the model shader");
+        cull_fragmented.extend(quad(36));
+        batch.update(&cull_fragmented, &[], &[], &[], false);
+        assert!(batch.model_runs.get().is_none());
+        assert!(!batch.model_only);
+        assert_eq!(batch.model_runs.vertices(), cull_fragmented.len() as u32);
+
         let fragmented: Vec<_> = (0..ModelRuns::LIMIT + 1)
             .flat_map(|i| quad(if i.is_multiple_of(2) { 0 } else { 36 }))
             .collect();
@@ -550,7 +616,7 @@ mod tests {
         assert!(batch.model_runs.get().is_none());
         assert_eq!(batch.model_runs.vertices(), fragmented.len() as u32);
         combined.clear();
-        combined.push(8, true);
+        combined.push(8, true, true);
         combined.append(&batch.model_runs);
         assert!(combined.get().is_none());
         assert_eq!(combined.vertices(), 8 + fragmented.len() as u32);
