@@ -163,7 +163,13 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
         out.fog_distance.x = length(position);
     } else if overlay < 2u || overlay > 4u {
         let eye = position - globals.view_origin.xyz;
-        out.fog_distance = vec2(length(eye), max(length(eye.xz), abs(eye.y)));
+        // With no environment fog, fog_uniform supplies f32::MAX for the
+        // environmental start; linear_fog then returns zero for every finite
+        // entity distance. Avoid the second square root on every model vertex.
+        if globals.fog.x < 3.0e38 {
+            out.fog_distance.x = length(eye);
+        }
+        out.fog_distance.y = max(length(eye.xz), abs(eye.y));
     }
     out.overlay = overlay;
     out.glint_uv = vec2(0.0);
@@ -222,8 +228,7 @@ struct ModelOut {
         let tier = (in.flags >> 8u) & 0xffu;
         var mark = 1.0;
         if texel.a >= 0.1 && tier != 0u {
-            let fogged = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
-                linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
+            let fogged = fog * globals.fog_color.a;
             let y = brightness(texel.rgb * in.color.rgb) * in.color.a * (1.0 - fogged);
             mark = hdr_mark(tier, y);
         }
