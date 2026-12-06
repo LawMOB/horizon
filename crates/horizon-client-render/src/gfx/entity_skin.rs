@@ -194,7 +194,11 @@ impl SkinFrame {
                 runs.fallback(self.vertices);
                 return;
             }
-            runs.push(job.count, model_overlay(job.overlay));
+            // ITEM always writes CULL_BACK; FLAT overwrites its normal
+            // with zero even when the source model job had cull set.
+            let cull =
+                job.mode == SkinJob::ITEM || (job.mode == SkinJob::MODEL && job.cull != 0);
+            runs.push(job.count, model_overlay(job.overlay), cull);
         }
         if runs.vertices() != self.vertices {
             runs.fallback(self.vertices);
@@ -671,11 +675,37 @@ mod tests {
         frame.vertices = 24;
         let mut runs = ModelRuns::default();
         frame.model_runs(&mut runs);
-        let run = |first, count, model| ModelRun { first, count, model };
+        let run = |first, count, model| ModelRun {
+            first,
+            count,
+            model,
+            cull: false,
+        };
         assert_eq!(
             runs.get().unwrap(),
             &[run(0, 8, true), run(8, 4, false), run(12, 12, true)],
         );
+        for (mode, cull, expected) in [
+            (SkinJob::MODEL, 0, false),
+            (SkinJob::MODEL, 1, true),
+            (SkinJob::ITEM, 0, true),
+            (SkinJob::FLAT, 1, false),
+            (99, 1, false),
+        ] {
+            frame.jobs[0].mode = mode;
+            frame.jobs[0].cull = cull;
+            frame.jobs[1].mode = mode;
+            frame.jobs[1].cull = cull;
+            frame.model_runs(&mut runs);
+            assert_eq!(
+                runs.get().unwrap()[0].cull, expected,
+                "mode {mode}, cull {cull}",
+            );
+            assert!(
+                !runs.get().unwrap()[1].cull,
+                "general overlays keep shader culling",
+            );
+        }
         frame.jobs[1].dst = 12;
         frame.model_runs(&mut runs);
         assert!(runs.get().is_none(), "a gap retains the unsplit draw");
