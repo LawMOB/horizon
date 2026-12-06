@@ -12,7 +12,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    mpsc::{Receiver, TryRecvError},
+};
 
 const MB: f64 = 1048576.0;
 /// Entity types and players listed apart; the rest only count in the totals.
@@ -313,6 +316,11 @@ pub(super) struct MemoryReport {
     unattributed_mb: Option<f64>,
 }
 
+/// One in-flight census for a periodic capture sample. The server payload stays opaque.
+pub(super) struct PendingMemoryReport {
+    server: Option<Receiver<ServerSide>>,
+}
+
 /// `resident - named` in megabytes, None without a resident size.
 fn unattributed(resident: Option<u64>, named: usize) -> Option<f64> {
     resident.map(|r| mb_signed(r as i64 - named as i64))
@@ -545,19 +553,52 @@ impl Game<'_> {
     }
 
     pub(super) fn memory_report(&self) -> MemoryReport {
-        let (commit, peak_commit) = horizon_threads::allocator_commit();
-        let live = horizon_threads::allocator_stats::live_bytes();
-        let resident = horizon_threads::process_memory::resident_bytes();
-        let dedicated = self.options.dedicated.is_some();
-        // The single-player server thread's own levels: a second copy of the
-        // columns both hold, unless they share sections.
-        let server = if dedicated {
+        let server = if self.options.dedicated.is_some() {
             Some(self.server_side())
         } else {
             self.integrated
                 .as_ref()
                 .and_then(|i| i.call(|g| g.server_side()))
         };
+        self.memory_report_with_server(server)
+    }
+
+    /// Periodic profiling must not wait for the server's next tick on the render loop.
+    pub(super) fn request_memory_report(&self) -> PendingMemoryReport {
+        let server = self.integrated.as_ref().and_then(|integrated| {
+            let (send, receive) = std::sync::mpsc::channel();
+            integrated
+                .post(move |game| {
+                    let _ = send.send(game.server_side());
+                })
+                .then_some(receive)
+        });
+        PendingMemoryReport { server }
+    }
+
+    /// Complete only when the server census is ready, or omit it if the server stopped.
+    /// Client-owned data stays on the window thread; no Game is moved to a worker.
+    pub(super) fn poll_memory_report(&self, pending: &PendingMemoryReport) -> Option<Value> {
+        let server = match pending.server.as_ref() {
+            Some(receive) => match receive.try_recv() {
+                Ok(server) => Some(server),
+                Err(TryRecvError::Empty)
+                    if self.integrated.as_ref().is_some_and(|i| !i.stopped()) =>
+                {
+                    return None;
+                }
+                Err(_) => None,
+            },
+            None => self.options.dedicated.is_some().then(|| self.server_side()),
+        };
+        Some(serde_json::to_value(self.memory_report_with_server(server)).unwrap_or(Value::Null))
+    }
+
+    fn memory_report_with_server(&self, server: Option<ServerSide>) -> MemoryReport {
+        let (commit, peak_commit) = horizon_threads::allocator_commit();
+        let live = horizon_threads::allocator_stats::live_bytes();
+        let resident = horizon_threads::process_memory::resident_bytes();
+        let dedicated = self.options.dedicated.is_some();
         let window = (!dedicated).then(|| self.level_census());
         // The window's sections the server thread holds too (lan/handoff.rs).
         let shared = server.as_ref().filter(|_| !dedicated).map(|s| {
