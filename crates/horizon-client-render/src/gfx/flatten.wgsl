@@ -74,3 +74,48 @@ fn flatten_seen(@builtin(workgroup_id) group: vec3<u32>,
         out[s + k] = d.base + quad(k);
     }
 }
+
+// A linear prefix per page call assigns destinations in the CPU's front-to-back
+// order. The parallel copy below no longer relies on atomic reservation order.
+@group(0) @binding(5) var<storage, read_write> seen_offsets: array<u32>;
+@group(0) @binding(6) var<storage, read> seen_spans: array<vec2<u32>>;
+
+@compute @workgroup_size(64)
+fn prefix_seen(@builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32) {
+    let call = (group.y * 65535u + group.x) * GROUP + lane;
+    if call >= arrayLength(&seen_spans) {
+        return;
+    }
+    let span = seen_spans[call];
+    let first = atomicLoad(&calls[call * 5u + 2u]);
+    var count = 0u;
+    // Spans are disjoint and cover all input ranges: total prefix work is O(ranges).
+    for (var r = span.x; r < span.x + span.y; r++) {
+        let d = ranges[r];
+        var dst = UNSEEN;
+        if draws[d.first * 5u + 1u] != 0u {
+            dst = first + count;
+            count += d.count;
+        }
+        seen_offsets[r] = dst;
+    }
+    atomicStore(&calls[call * 5u], count);
+}
+
+@compute @workgroup_size(64)
+fn flatten_seen_ordered(@builtin(workgroup_id) group: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32) {
+    let r = group.y * 65535u + group.x;
+    if r >= arrayLength(&ranges) {
+        return;
+    }
+    let s = seen_offsets[r];
+    if s == UNSEEN {
+        return;
+    }
+    let d = ranges[r];
+    for (var k = lane; k < d.count; k += GROUP) {
+        out[s + k] = d.base + quad(k);
+    }
+}
