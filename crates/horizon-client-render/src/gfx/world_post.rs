@@ -881,12 +881,12 @@ impl Post {
             return;
         };
         let shown = res.resolve(queue, encoder, &frame, taa, timing.as_deref_mut());
-        let pipeline = if self.taa_upscale() > 1.0 {
-            &self.sharpen
+        let (pipeline, name) = if self.taa_upscale() > 1.0 {
+            (&self.sharpen, "Post sharpen")
         } else {
-            &self.copy
+            (&self.copy, "Post copy")
         };
-        self.draw_onto(encoder, screen, shown, pipeline, timing);
+        self.draw_onto(encoder, screen, shown, pipeline, name, timing);
     }
 
     /// TAA's resolve of this frame, when `jitter` had it on: the world anti-aliased, for a
@@ -910,7 +910,14 @@ impl Post {
         let Some(sharpened) = sharpened else {
             return Some(taa.history[(frame.index % 2) as usize].clone());
         };
-        self.draw_onto(encoder, &sharpened, shown, &self.sharpen, timing);
+        self.draw_onto(
+            encoder,
+            &sharpened,
+            shown,
+            &self.sharpen,
+            "Post sharpen",
+            timing,
+        );
         Some(sharpened)
     }
 
@@ -944,12 +951,12 @@ impl Post {
         group: &wgpu::BindGroup,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
-        let pipeline = if self.antialias {
-            &self.fxaa
+        let (pipeline, name) = if self.antialias {
+            (&self.fxaa, "Post FXAA")
         } else {
-            &self.copy
+            (&self.copy, "Post copy")
         };
-        self.draw_onto(encoder, screen, group, pipeline, timing);
+        self.draw_onto(encoder, screen, group, pipeline, name, timing);
     }
 
     /// Draw what `group` binds onto `screen` through `pipeline`.
@@ -959,6 +966,7 @@ impl Post {
         screen: &wgpu::TextureView,
         group: &wgpu::BindGroup,
         pipeline: &wgpu::RenderPipeline,
+        name: &'static str,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
         let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -972,7 +980,7 @@ impl Post {
         })];
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Horizon post"),
-            timestamp_writes: timing.and_then(|t| t.writes("Post")),
+            timestamp_writes: timing.and_then(|t| t.writes(name)),
             color_attachments: &attachments,
             ..Default::default()
         });
