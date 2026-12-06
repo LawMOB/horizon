@@ -1111,21 +1111,42 @@ impl<'w> Region<'w> {
         let i = index(x, y, z);
         light[i] = f(light[i]);
     }
-    /// Store back the light of every section whose values changed.
-    fn finish(self) {
+    /// Store and report only final changes. A decrease/increase pass can touch
+    /// many cells whose light returns to its original value; their meshes stay valid.
+    fn finish(self, changed: &mut LightChanges) -> RelightTouches {
+        let mut touched = RelightTouches::default();
         for slot in self.slots {
             let Some(light) = slot.light else {
                 continue;
             };
-            if (0..4096).all(|i| slot.section.light(i) == light[i]) {
+            touched.columns.push((slot.key.0, slot.key.2));
+            let classes = match &slot.section.light {
+                Light::Full(old) => LightChanges::classes_differing(old, &light),
+                old => {
+                    let mut classes = 0;
+                    for (i, value) in light.iter().enumerate() {
+                        if old.get(i) != *value {
+                            classes |= 1 << LightChanges::class(
+                                (i & 15) as i32,
+                                (i >> 8) as i32,
+                                ((i >> 4) & 15) as i32,
+                            );
+                        }
+                    }
+                    classes
+                }
+            };
+            if classes == 0 {
                 continue;
             }
+            changed.add(slot.key, classes);
             // Drop the clone first so the world's section isn't copied.
             drop(slot.section);
             let (cx, s, cz) = slot.key;
             self.world
                 .set_section_light(cx, s as usize, cz, Light::packed(light));
         }
+        touched
     }
 }
 type Pos = (i32, i32, i32);
@@ -1284,11 +1305,20 @@ fn lowest_sky_source(world: &mut Region, tables: &LightTables, x: i32, z: i32) -
     }
     min_y
 }
+/// Columns written during incremental propagation, including values restored
+/// to their initial light. Neighbours that are not lit yet still need repair
+/// from a full light job even when the restricted relight has no final delta.
+#[derive(Default)]
+pub struct RelightTouches {
+    columns: Vec<(i32, i32)>,
+}
 /// Vanilla's `checkBlock` + `runLightUpdates` for changed positions on
 /// resident, lit chunks: clear the light that may have come through or from
 /// the old states (decrease pass), then re-seed sources and propagate back in
 /// from the brighter boundary (increase pass). Adds every position whose
-/// stored light changed to `changed`, for remeshing. `force` clears around each position
+/// final stored light changed to `changed`, for remeshing. Returns written columns
+/// separately for `beside_unlit`, including temporary changes restored by the flood.
+/// `force` clears around each position
 /// as if it had been fully lit, for light computed from outdated blocks.
 pub fn relight(
     world: &mut impl LightWorld,
@@ -1297,28 +1327,21 @@ pub fn relight(
     positions: &[Pos],
     force: bool,
     changed: &mut LightChanges,
-) {
+) -> RelightTouches {
     changed.keyed(world.layout());
     if positions.is_empty() {
-        return;
+        return RelightTouches::default();
     }
     RELIGHT_SCRATCH.with_borrow_mut(|scratch| {
         scratch.clear();
         let mut region = Region::new(world);
-        relight_region(
-            &mut region,
-            tables,
-            sky_light,
-            positions,
-            force,
-            scratch,
-            changed,
-        );
-        region.finish();
+        relight_region(&mut region, tables, sky_light, positions, force, scratch);
+        let touched = region.finish(changed);
         scratch.clear();
-    });
+        touched
+    })
 }
-/// The columns `changed` touched that border a loaded column not lit yet
+/// The columns the relight touched that border a loaded column not lit yet
 /// (`unlit`). `relight` reads and writes only lit columns, so an edit's
 /// darkening can take away light such a neighbour sends in and never put it
 /// back, and nothing relights the column when that neighbour's own light
@@ -1326,8 +1349,8 @@ pub fn relight(
 /// keeps one light storage for every chunk, so its edits and its chunk
 /// lighting see each other. These columns need a full light job, which
 /// lights them from the blocks of their whole 3x3, that neighbour's included.
-pub fn beside_unlit(changed: &LightChanges, unlit: impl Fn(i32, i32) -> bool) -> Vec<(i32, i32)> {
-    let mut columns: Vec<(i32, i32)> = changed.sections().map(|(x, _, z)| (x, z)).collect();
+pub fn beside_unlit(touched: &RelightTouches, unlit: impl Fn(i32, i32) -> bool) -> Vec<(i32, i32)> {
+    let mut columns = touched.columns.clone();
     columns.sort_unstable();
     columns.dedup();
     columns.retain(|&(x, z)| {
@@ -1342,10 +1365,9 @@ fn relight_region(
     positions: &[Pos],
     force: bool,
     scratch: &mut RelightScratch,
-    changed: &mut LightChanges,
 ) {
     crate::spans::time("lt_block", || {
-        relight_layer(world, tables, false, positions, force, scratch, changed)
+        relight_layer(world, tables, false, positions, force, scratch)
     });
     if sky_light {
         let (min_y, max_y) = (world.layout.min_y(), world.layout.max_y());
@@ -1373,7 +1395,7 @@ fn relight_region(
             }
         });
         crate::spans::time("lt_sky", || {
-            relight_layer(world, tables, true, &seeds, force, scratch, changed)
+            relight_layer(world, tables, true, &seeds, force, scratch)
         });
     }
 }
@@ -1384,7 +1406,6 @@ fn relight_layer(
     seeds: &[Pos],
     force: bool,
     scratch: &mut RelightScratch,
-    changed: &mut LightChanges,
 ) {
     scratch.decrease.clear();
     scratch.cleared.clear();
@@ -1417,7 +1438,6 @@ fn relight_layer(
             if emission >= old {
                 if emission > old {
                     set_level(world, sky, p, emission);
-                    changed.push(p);
                 }
                 decrease.push_back((p, 0));
                 increase.push_back(p);
@@ -1426,7 +1446,6 @@ fn relight_layer(
         }
         if old > 0 {
             set_level(world, sky, p, 0);
-            changed.push(p);
         }
         cleared.push(p);
         decrease.push_back((p, if force { 15 } else { old }));
@@ -1444,7 +1463,6 @@ fn relight_layer(
             // cleared 15 may have come from it too.
             if l < from || (sky && oy == -1 && l == 15 && from == 15) {
                 set_level(world, sky, q, 0);
-                changed.push(q);
                 cleared.push(q);
                 decrease.push_back((q, l));
             } else {
@@ -1475,7 +1493,6 @@ fn relight_layer(
             };
             if seed > level(world, sky, p).unwrap_or(15) {
                 set_level(world, sky, p, seed);
-                changed.push(p);
                 increase.push_back(p);
             }
         }
@@ -1497,7 +1514,6 @@ fn relight_layer(
             let next = l.saturating_sub(tables.cells[to as usize].dampening.max(1));
             if next > ql && !tables.blocked(from as usize, to as usize, d) {
                 set_level(world, sky, q, next);
-                changed.push(q);
                 increase.push_back(q);
             }
         }
@@ -1802,8 +1818,8 @@ pub(crate) mod tests {
 
         Arc::make_mut(w.get_mut(&(0, 0)).unwrap()).set(14, 0, 8, AIR);
         let mut changed = LightChanges::default();
-        relight(&mut w, &tables, true, &[(14, 0, 8)], false, &mut changed);
-        let again = beside_unlit(&changed, |x, z| w.get(&(x, z)).is_some_and(|c| !c.lit));
+        let touched = relight(&mut w, &tables, true, &[(14, 0, 8)], false, &mut changed);
+        let again = beside_unlit(&touched, |x, z| w.get(&(x, z)).is_some_and(|c| !c.lit));
         for &key in &again {
             let lights = light(&w, key);
             let c = Arc::make_mut(w.get_mut(&key).unwrap());
@@ -1820,6 +1836,73 @@ pub(crate) mod tests {
         assert!(again.contains(&(0, 0)), "{again:?}");
     }
     #[test]
+    fn a_restored_column_still_repairs_light_from_an_unlit_neighbour() {
+        let mut tables = tables();
+        // A shaped block with a full east face, open toward the lit torch.
+        tables.cells[SLAB as usize].faces = [EMPTY, EMPTY, EMPTY, EMPTY, EMPTY, FULL];
+        tables.rebuild_cache();
+        for force in [false, true] {
+            let mut w: HashMap<(i32, i32), Arc<Chunk>> = HashMap::new();
+            for cx in [0, 1] {
+                let mut chunk = Chunk::empty(cx, 0);
+                // Enclose a narrow tunnel so light cannot go around the face.
+                for x in 12..=17 {
+                    if x >> 4 != cx {
+                        continue;
+                    }
+                    for y in -1..=1 {
+                        for z in 7..=9 {
+                            chunk.set(x & 15, y, z, STONE);
+                        }
+                    }
+                }
+                for x in 13..=16 {
+                    if x >> 4 == cx {
+                        let state = match x {
+                            13 | 16 => TORCH,
+                            15 => SLAB,
+                            _ => AIR,
+                        };
+                        chunk.set(x & 15, 0, 8, state);
+                    }
+                }
+                w.insert((cx, 0), Arc::new(chunk));
+            }
+            let lit = |w: &HashMap<(i32, i32), Arc<Chunk>>, cx| {
+                let region = std::array::from_fn(|dz| {
+                    std::array::from_fn(|dx| {
+                        w.get(&(cx + dx as i32 - 1, dz as i32 - 1)).map(|c| &**c)
+                    })
+                });
+                light_chunk(&region, &tables, true)
+            };
+            for cx in [0, 1] {
+                let light = lit(&w, cx);
+                let chunk = Arc::make_mut(w.get_mut(&(cx, 0)).unwrap());
+                apply_lighting(chunk, light);
+                chunk.lit = cx == 0;
+            }
+            assert_eq!(block(&w, 15, 0, 8), 12);
+            Arc::make_mut(w.get_mut(&(0, 0)).unwrap()).set(15, 0, 8, AIR);
+            let mut changed = LightChanges::default();
+            let touched = relight(&mut w, &tables, true, &[(15, 0, 8)], force, &mut changed);
+            assert!(
+                changed.is_empty(),
+                "restricted light is restored, force {force}"
+            );
+            let again = beside_unlit(&touched, |x, z| w.get(&(x, z)).is_some_and(|c| !c.lit));
+            assert!(again.contains(&(0, 0)));
+            let light = lit(&w, 0);
+            apply_relighting(
+                Arc::make_mut(w.get_mut(&(0, 0)).unwrap()),
+                light,
+                &mut changed,
+            );
+            assert_eq!(block(&w, 15, 0, 8), 13, "newly open to the far torch");
+            assert!(!changed.is_empty());
+        }
+    }
+    #[test]
     fn relight_keeps_unchanged_and_unlit_sections() {
         let mut w = world(|_| {});
         Arc::make_mut(w.get_mut(&(1, 0)).unwrap()).lit = false;
@@ -1831,16 +1914,18 @@ pub(crate) mod tests {
                 .zip(&before[&key].sections)
                 .all(|(a, b)| Arc::ptr_eq(a, b))
         };
-        // Cleared and lit back to the same values: nothing is stored.
-        relight(
-            &mut w,
-            &tables(),
-            true,
-            &[(8, 5, 8)],
-            false,
-            &mut LightChanges::default(),
-        );
-        assert!(w.keys().all(|&key| same(&w, key)));
+        // Cleared and lit back to the same values: no store, remesh or upload.
+        for force in [false, true] {
+            let mut changed = LightChanges::default();
+            relight(&mut w, &tables(), true, &[(8, 5, 8)], force, &mut changed);
+            assert!(changed.is_empty());
+            assert!(w.keys().all(|&key| same(&w, key)));
+            // Changes already accumulated by a previous edit are preserved.
+            changed.push((-16, MIN_Y, 0));
+            let previous = changed.clone();
+            relight(&mut w, &tables(), true, &[(8, 5, 8)], force, &mut changed);
+            assert_eq!(changed, previous);
+        }
         // Light reaching an unlit chunk isn't written into it.
         Arc::make_mut(w.get_mut(&(0, 0)).unwrap()).set(15, 0, 8, TORCH);
         relight(
@@ -2033,6 +2118,50 @@ pub(crate) mod tests {
         let mut dirty = Vec::new();
         changed.dirty_sections(|s| dirty.push(s.1));
         assert!(dirty.iter().all(|&sy| (0..131).contains(&sy)), "{dirty:?}");
+    }
+    #[test]
+    fn incremental_relight_reports_final_changes_at_section_boundaries() {
+        let tables = tables();
+        let mut w = world(|_| {});
+        for force in [false, true] {
+            for state in [TORCH, STONE, AIR] {
+                // All three high faces: a temporary clear can reach several
+                // neighbouring sections that do not need another mesh.
+                let p = (15, 15, 15);
+                Arc::make_mut(w.get_mut(&(0, 0)).unwrap()).set(p.0, p.1, p.2, state);
+                let before = w.clone();
+                let mut changed = LightChanges::default();
+                relight(&mut w, &tables, true, &[p], force, &mut changed);
+                let mut expected = LightChanges::default();
+                for (&(cx, cz), old) in &before {
+                    for (sy, (a, b)) in old.sections.iter().zip(&w[&(cx, cz)].sections).enumerate() {
+                        for i in 0..4096 {
+                            if a.light(i) != b.light(i) {
+                                expected.push((
+                                    cx * 16 + (i & 15) as i32,
+                                    MIN_Y + sy as i32 * 16 + (i >> 8) as i32,
+                                    cz * 16 + ((i >> 4) & 15) as i32,
+                                ));
+                            }
+                        }
+                    }
+                }
+                assert!(!expected.is_empty(), "state {state}, force {force}");
+                assert_eq!(changed, expected, "state {state}, force {force}");
+                // Reporting less work must not change the resulting light.
+                let region = std::array::from_fn(|dz| {
+                    std::array::from_fn(|dx| {
+                        w.get(&(dx as i32 - 1, dz as i32 - 1)).map(|c| &**c)
+                    })
+                });
+                let full = light_chunk(&region, &tables, true);
+                for (a, b) in w[&(0, 0)].sections.iter().zip(full) {
+                    for i in 0..4096 {
+                        assert_eq!(a.light(i), b.get(i), "state {state}, force {force}");
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn incremental_relight_matches_full_relight() {
