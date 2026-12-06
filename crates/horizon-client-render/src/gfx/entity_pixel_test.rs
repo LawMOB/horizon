@@ -279,7 +279,7 @@ fn render_entry_runs(
     })];
     let reuse = reuse::Reuse::default();
     let kept = reuse.on(&frame.device);
-    let make = |use_model| {
+    let make = |use_model, cull_mode| {
         entity_pipeline_factory(
             &kept,
             &layout,
@@ -290,7 +290,7 @@ fn render_entry_runs(
             false,
         )(EntityPipelineOptions {
             label: "Entities",
-            cull_mode: None,
+            cull_mode,
             depth_write: true,
             compare: wgpu::CompareFunction::GreaterEqual,
             bias: wgpu::DepthBiasState {
@@ -313,8 +313,9 @@ fn render_entry_runs(
             write_mask: wgpu::ColorWrites::ALL,
         })
     };
-    let pipeline = make(model);
-    let model_pipeline = runs.map(|_| make(true));
+    let pipeline = make(model, None);
+    let model_pipeline = runs.map(|_| make(true, None));
+    let culled_model_pipeline = runs.map(|_| make(true, Some(wgpu::Face::Back)));
     let vertex = frame
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -361,8 +362,16 @@ fn render_entry_runs(
         pass.set_bind_group(0, &frame.group, &[]);
         pass.set_vertex_buffer(0, vertex.slice(..));
         pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
-        if let (Some(runs), Some(model_pipeline)) = (runs, model_pipeline.as_ref()) {
-            entity_batch::draw_models(&mut pass, runs, model_pipeline, &pipeline);
+        if let (Some(runs), Some(model_pipeline), Some(culled_model_pipeline)) =
+            (runs, model_pipeline.as_ref(), culled_model_pipeline.as_ref())
+        {
+            entity_batch::draw_models(
+                &mut pass,
+                runs,
+                model_pipeline,
+                culled_model_pipeline,
+                &pipeline,
+            );
         } else {
             pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
         }
@@ -853,16 +862,26 @@ mod entity_model_pixels {
     #[test]
     #[ignore = "daily"]
     fn generic_entity_culling_keeps_two_sided_models() {
-        for (cull, front, visible) in [
-            (false, true, true),
-            (false, false, true),
-            (true, true, true),
-            (true, false, false),
+        for (normal_w, front, visible) in [
+            (-127, true, true),
+            (-127, false, true),
+            (0, true, true),
+            (0, false, true),
+            (127, true, true),
+            (127, false, true),
+            (-126, true, true),
+            (-126, false, false),
+            (1, true, true),
+            (1, false, false),
         ] {
-            let mut vertices = cube(0, 255, 255, cull);
+            let mut vertices = cube(0, 255, 255, false);
             vertices.truncate(4);
-            if !front {
-                vertices.reverse();
+            for vertex in &mut vertices {
+                vertex.normal[3] = normal_w;
+                if !front {
+                    // A negative transform reverses winding without changing indices.
+                    vertex.pos[0] = -vertex.pos[0];
+                }
             }
             let pixels = render_entry(
                 &vertices,
@@ -873,12 +892,25 @@ mod entity_model_pixels {
                 false,
             )
             .expect("generic entity culling pixels");
+            let mut batch = EntityBatch::default();
+            batch.update(&vertices, &[], &[], &[], false);
+            let split = render_entry_runs(
+                &vertices,
+                [4, 4],
+                &[255; 4 * 4 * 4],
+                Mat4::IDENTITY,
+                false,
+                false,
+                batch.model_runs.get(),
+            )
+            .expect("hardware entity culling pixels");
+            assert_eq!(split, pixels, "normal.w {normal_w}, front {front}");
             let drawn = pixels
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .any(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0);
-            assert_eq!(drawn, visible, "cull {cull}, front {front}");
+            assert_eq!(drawn, visible, "normal.w {normal_w}, front {front}");
         }
     }
 
@@ -886,7 +918,7 @@ mod entity_model_pixels {
     #[ignore = "daily"]
     fn ordered_model_runs_match_generic_pixels_with_blending_and_near_clipping() {
         for texture_alpha in [20_u8, 128, 255] {
-            let mut posed = cube(0, texture_alpha, 192, false);
+            let mut posed = cube(0, texture_alpha, 192, true);
             for vertex in &mut posed {
                 vertex.color = u32::from_le_bytes([96, 64, 255, 192]);
             }
@@ -897,18 +929,24 @@ mod entity_model_pixels {
                 vertex.color = u32::from_le_bytes([255, 64, 48, 160]);
             }
             cpu.extend(cube(1, texture_alpha, 128, false));
+            cpu.extend(cube(0, texture_alpha, 128, true));
             let mut batch = EntityBatch::default();
             batch.update(&cpu, &[], &[], &[], false);
             let mut runs = entity_batch::ModelRuns::default();
-            runs.push(posed.len() as u32, true);
+            runs.push(posed.len() as u32, true, true);
             runs.append(&batch.model_runs);
-            assert_eq!(runs.get().unwrap().len(), 3);
+            assert_eq!(runs.get().unwrap().len(), 4);
             posed.extend_from_slice(&batch.combined);
             assert_eq!(runs.vertices(), posed.len() as u32);
             let atlas = [96, 128, 192, texture_alpha].repeat(16);
             // The perspective camera is inside the cubes. Their side faces
             // cross its near plane, unlike the identity projection fixture.
-            for projection in [Mat4::IDENTITY, world_projection(90.0, 1.0, 1000.0)] {
+            let perspective = world_projection(90.0, 1.0, 1000.0);
+            for projection in [
+                Mat4::IDENTITY,
+                perspective,
+                perspective * Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0)),
+            ] {
                 let generic = render_entry(&posed, [4, 4], &atlas, projection, false, false)
                     .expect("generic mixed entity pixels");
                 let split = render_entry_runs(
