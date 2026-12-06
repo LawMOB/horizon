@@ -88,6 +88,10 @@ pub(super) fn gate(share: f32, stamp: u32) -> (bool, bool) {
 /// 2.2 to 2.5 per section; a section's draw count now depends on the sides
 /// it shows the eye (`mesher::Sides`), so the bar counts sections.
 pub const TILED_MIN_SECTIONS: usize = 1600;
+/// Experimental A13 Metal gate: the 2026-12-06 capture spent a median
+/// 3.81 ms in the separate occlusion pass. Require more visible sections
+/// before paying that cost; the break-even point still needs an A/B capture.
+pub const A13_TILED_MIN_SECTIONS: usize = 3200;
 /// Boxes over more than this share of the screen count as seen untested.
 const BIG: f32 = 0.25;
 /// Results read back at once, some frames late so the CPU never waits.
