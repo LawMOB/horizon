@@ -53,6 +53,7 @@ fn corner(origin: vec3<f32>, low: vec3<f32>, high: vec3<f32>, c: u32) -> vec3<f3
 // the near plane or covering a large screen area count as visible.
 @vertex
 fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box {
+    // One four-vertex triangle strip covers the rectangle without duplicate vertices.
     let test = tests[t];
     let origin = origins[test.data.x].xyz;
     let low = test.low.xyz;
@@ -65,7 +66,8 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
     var behind = false;
     for (var c = 0u; c < 8u; c++) {
         let p = globals.view_proj * vec4(corner(origin, low, high, c), 1.0);
-        behind = behind || p.w <= 0.0;
+        // Avoid dividing by an almost-zero clip w near the camera plane.
+        behind = behind || p.w <= 1e-6;
         let inv_w = 1.0 / max(p.w, 1e-6);
         let q = p.xy * inv_w;
         lo = min(lo, q);
@@ -86,8 +88,8 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
         out.position = vec4(p, 1.0, 1.0);
         return out;
     }
-    let x_high = v == 1u || v == 4u || v == 5u;
-    let y_high = v == 2u || v == 3u || v == 5u;
+    let x_high = v == 1u || v == 3u;
+    let y_high = v == 2u || v == 3u;
     let x = select(left.x, right.x, x_high);
     let y = select(left.y, right.y, y_high);
     out.position = vec4(x, y, clamp(closest, 0.0, 1.0), 1.0);
