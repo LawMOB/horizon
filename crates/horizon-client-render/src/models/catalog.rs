@@ -194,7 +194,7 @@ pub struct StateModels {
     choices: Vec<CompiledChoices<u32>>,
     /// All baked alternatives per definition, invalidated before mutable model access.
     bounds: OnceLock<Vec<Option<[[f32; 3]; 2]>>>,
-    /// Closed cube geometry of every alternative, invalidated before mutable model access.
+    /// Closed cube geometry per baked model, invalidated before mutable model access.
     opaque_leaf_cubes: OnceLock<Vec<bool>>,
     /// By state id: its definition in `choices` and the models it selects.
     states: Vec<Option<(usize, SelectedModels)>>,
@@ -681,26 +681,23 @@ impl StateModels {
     /// alpha does not matter: `force_solid` bypasses alpha testing in terrain's
     /// opaque pipeline. Callers must still reject shaders, CTM and block offsets.
     pub(crate) fn is_opaque_leaf_cube(&self, state: BlockStateId) -> bool {
-        let Some((definition, SelectedModels::Variant(_))) = self.state(state) else {
+        let Some((definition, selected)) = self.state(state) else {
             return false;
         };
         let cubes = self.opaque_leaf_cubes.get_or_init(|| {
-            self.choices
+            self.baked
                 .iter()
-                .map(|choices| {
-                    let mut any = false;
-                    let mut all = true;
-                    // Check every weighted alternative without consuming random
-                    // draws. Other roots in the definition may only disqualify it.
-                    choices.map(|&index| {
-                        any = true;
-                        all &= opaque_leaf_cube(&self.baked[index as usize].1);
-                    });
-                    any && all
-                })
+                .map(|(_, model)| opaque_leaf_cube(model))
                 .collect()
         });
-        cubes.get(*definition).copied().unwrap_or(false)
+        // Inspect only this state's roots, including every weighted alternative.
+        // A multipart state qualifies only when each selected part is itself a
+        // closed cube, so no random combination can open or extend the volume.
+        self.choices.get(*definition).is_some_and(|choices| {
+            choices.all_selected(selected, |&index| {
+                cubes.get(index as usize).copied().unwrap_or(false)
+            })
+        })
     }
     /// Envelope of every weighted/multipart alternative in the state's definition.
     /// Includes transformed resource-pack faces outside the unit cube. Empty or
@@ -912,11 +909,37 @@ mod tests {
         let mut models = catalog(weighted, SelectedModels::Variant(0));
         models.models_mut().nth(1).unwrap().1.faces[0].fusion = std::num::NonZeroU16::new(1);
         assert!(!models.is_opaque_leaf_cube(state));
-        let multipart = catalog(
-            r#"{"multipart":[{"apply":{"model":"demo:cube"}}]}"#,
-            SelectedModels::Multipart(vec![0]),
+        // Only the selected root contributes geometry: a partial model in
+        // another state must not disqualify the closed cube.
+        let mut models = catalog(
+            r#"{"variants":{"kind=cube":{"model":"demo:cube"},"kind=other":{"model":"demo:other"}}}"#,
+            SelectedModels::Variant(0),
         );
-        assert!(!multipart.is_opaque_leaf_cube(state));
+        models.states.push(Some((0, SelectedModels::Variant(1))));
+        models.models_mut().nth(1).unwrap().1.faces.pop();
+        assert!(models.is_opaque_leaf_cube(state));
+        assert!(!models.is_opaque_leaf_cube(BlockStateId(1)));
+        // Multipart selections may contain several closed cubes, but every
+        // alternative of every selected part must preserve that proof.
+        let mut models = catalog(
+            r#"{"multipart":[{"apply":{"model":"demo:cube"}},{"apply":[{"model":"demo:cube"},{"model":"demo:other"}]}]}"#,
+            SelectedModels::Multipart(vec![0, 1]),
+        );
+        assert!(models.is_opaque_leaf_cube(state));
+        models.states.extend([
+            Some((0, SelectedModels::Multipart(vec![0]))),
+            Some((0, SelectedModels::Multipart(vec![1]))),
+            Some((0, SelectedModels::Multipart(vec![]))),
+            Some((0, SelectedModels::Multipart(vec![2]))),
+            Some((0, SelectedModels::Multipart(vec![0, 2]))),
+        ]);
+        models.models_mut().nth(1).unwrap().1.faces.pop();
+        assert!(!models.is_opaque_leaf_cube(state));
+        assert!(models.is_opaque_leaf_cube(BlockStateId(1)));
+        assert!(!models.is_opaque_leaf_cube(BlockStateId(2)));
+        assert!(!models.is_opaque_leaf_cube(BlockStateId(3)));
+        assert!(!models.is_opaque_leaf_cube(BlockStateId(4)));
+        assert!(!models.is_opaque_leaf_cube(BlockStateId(5)));
     }
 
     struct Fixture(std::path::PathBuf);
