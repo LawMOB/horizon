@@ -152,6 +152,10 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let last = vec2<i32>(size) - 1;
     let p = clamp(vec2<i32>(floor(drawn)), vec2(0), last);
     let centre = textureLoad(world, p, 0);
+    // A reset keeps only this frame, so no neighbourhood or history is needed.
+    if taa.jitter.z > 0.0 {
+        return vec4(centre.rgb, centre.a);
+    }
     var lo = to_ycocg(centre.rgb);
     var hi = lo;
     // Mean and spread of the 3x3 (YCoCg): the history is clipped to a box around
@@ -176,7 +180,7 @@ fn clip_box(c: vec3<f32>, lo: vec3<f32>, hi: vec3<f32>) -> vec3<f32> {
     let ndc = vec2(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0);
     let previous = taa.reproject * vec4(ndc, near, 1.0);
     let uv = vec2(0.5, -0.5) * previous.xy / previous.w + 0.5;
-    if taa.jitter.z > 0.0 || any(uv != clamp(uv, vec2(0.0), vec2(1.0))) {
+    if any(uv != clamp(uv, vec2(0.0), vec2(1.0))) {
         return vec4(centre.rgb, centre.a);
     }
     // How far this pixel moved since the last frame, in output pixels.
