@@ -10,15 +10,12 @@
 //! second pass, draws the sections whose box was seen; the others' draws have
 //! an instance count of 0.
 //!
-//! The picture stays the one without culling: the boxes around the mesh's
-//! geometry (padded by a block) are drawn front faces
-//! only, so a fragment is the box's nearest point on its pixel, and the
-//! fragment shader runs only where the depth test passes (forced early), so a
-//! section is left out only where all of its fragments would fail the depth
-//! test against the final depth, which is only nearer. What the CPU knows of
-//! the results only sorts sections between the phases: a stale result draws
-//! a hidden section in phase 1, or tests a section that is in sight.
-//!
+//! The test projects each padded mesh box to a screen rectangle and tests
+//! it at the closest depth of its eight corners. This is conservative: it
+//! can mark a hidden box visible, but cannot hide geometry that passes
+//! against phase 1's depth. Near-camera and large boxes count as visible
+//! without a full test. Stale results only add work: a newly hidden
+//! section may draw in phase 1, while a newly visible one is tested.
 //! Far terrain tiles are tested the same way, with their meshes' own
 //! bounds for a box (grown by a block too, which keeps their faces off the
 //! box's), and resident slots of their own (`TILE`).
@@ -46,11 +43,10 @@ use std::sync::{
     atomic::{AtomicU8, Ordering},
 };
 
-use wgpu::util::DeviceExt;
 
 const WORDS: u64 = 5 * 4;
-/// The box's 12 triangles, counter-clockwise seen from outside. Shared corner
-/// indices let the GPU reuse the vertex shader's projected box bounds.
+/// The box's 12 triangles, used by the GPU-driven culler and its parity check.
+#[cfg(test)]
 const BOX_INDICES: [u16; 36] = [
     0, 6, 2, 0, 4, 6, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 7, 3, 2, 6, 7, 0, 3, 1, 0, 2, 3, 4, 5,
     7, 4, 7, 6,
@@ -168,7 +164,6 @@ struct DepthGroup {
 
 pub struct Cull {
     pipeline: wgpu::RenderPipeline,
-    box_indices: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     group: Option<Group>,
     depth_test: DepthTest,
@@ -400,7 +395,8 @@ impl Cull {
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
                 ..Default::default()
             },
             // The world pass's reversed depth test, without writes.
@@ -428,11 +424,6 @@ impl Cull {
         }
         Some(Self {
             pipeline,
-            box_indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Section culling box indices"),
-                contents: bytemuck::cast_slice(&BOX_INDICES),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
             layout,
             group: None,
             depth_test,
@@ -652,8 +643,13 @@ impl Cull {
         }
     }
 
+    /// Whether this frame has boxes to test or phase 2 draws to enable.
+    pub fn has_tests(&self) -> bool {
+        !self.test_data.is_empty()
+    }
+
     /// In the world pass after phase 1 (`Early`): draw the tested boxes
-    /// against its depth. Leaves the pass's pipeline, group 0 and index buffer changed.
+    /// against its depth. Leaves the pass's pipeline and group 0 changed.
     pub fn test(&self, pass: &mut wgpu::RenderPass<'_>) {
         let Some(Group { group, .. }) = &self.group else {
             return;
@@ -663,8 +659,7 @@ impl Cull {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
-        pass.set_index_buffer(self.box_indices.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..BOX_INDICES.len() as u32, 0, 0..self.test_data.len() as u32);
+        pass.draw(0..6, 0..self.test_data.len() as u32);
     }
 
     /// Before the world pass (`InShader`): the binding of the depth the
@@ -717,8 +712,7 @@ impl Cull {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.set_bind_group(1, depth, &[]);
-        pass.set_index_buffer(self.box_indices.slice(..), wgpu::IndexFormat::Uint16);
-        pass.draw_indexed(0..BOX_INDICES.len() as u32, 0, 0..self.test_data.len() as u32);
+        pass.draw(0..6, 0..self.test_data.len() as u32);
     }
 
     /// After the world passes: copy the results for reading back, when a
