@@ -43,6 +43,12 @@ impl Choice<Variant> {
     }
 }
 impl<T> Choice<T> {
+    fn all(&self, f: &mut impl FnMut(&T) -> bool) -> bool {
+        match self {
+            Self::Single(value) => f(value),
+            Self::Weighted { variants, .. } => variants.iter().all(f),
+        }
+    }
     fn map<U>(&self, f: &mut impl FnMut(&T) -> U) -> Choice<U> {
         match self {
             Self::Single(value) => Choice::Single(f(value)),
@@ -116,6 +122,25 @@ impl<T> CompiledChoices<T> {
         match self.variants.get(*index)? {
             Choice::Single(value) => Some(value),
             Choice::Weighted { .. } => None,
+        }
+    }
+    /// Whether a nonempty selection can only produce values satisfying `f`.
+    /// Checks every weighted alternative in the selected roots without drawing
+    /// random numbers. Missing roots and empty multipart selections fail closed.
+    pub fn all_selected(&self, selected: &SelectedModels, mut f: impl FnMut(&T) -> bool) -> bool {
+        match selected {
+            SelectedModels::Variant(index) => self
+                .variants
+                .get(*index)
+                .is_some_and(|choice| choice.all(&mut f)),
+            SelectedModels::Multipart(indices) => {
+                !indices.is_empty()
+                    && indices.iter().all(|index| {
+                        self.multipart
+                            .get(*index)
+                            .is_some_and(|choice| choice.all(&mut f))
+                    })
+            }
         }
     }
     /// The variant `particleMaterial` comes from: the first entry of a weighted
