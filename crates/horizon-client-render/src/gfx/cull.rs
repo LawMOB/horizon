@@ -395,7 +395,7 @@ impl Cull {
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
                 cull_mode: None,
                 ..Default::default()
             },
@@ -659,7 +659,7 @@ impl Cull {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
-        pass.draw(0..6, 0..self.test_data.len() as u32);
+        pass.draw(0..4, 0..self.test_data.len() as u32);
     }
 
     /// Before the world pass (`InShader`): the binding of the depth the
@@ -712,7 +712,7 @@ impl Cull {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.set_bind_group(1, depth, &[]);
-        pass.draw(0..6, 0..self.test_data.len() as u32);
+        pass.draw(0..4, 0..self.test_data.len() as u32);
     }
 
     /// After the world passes: copy the results for reading back, when a
