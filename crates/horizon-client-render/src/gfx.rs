@@ -474,6 +474,7 @@ pub(crate) mod core_lines;
 pub(crate) mod core_sky;
 pub(crate) mod core_text;
 mod cull;
+mod cull_compute;
 mod dx12_compiler;
 mod end_sky;
 pub mod entity_skin;
@@ -4353,6 +4354,16 @@ impl Renderer {
             .and_then(|depth_test| {
                 let mut cull = cull::Cull::new(&device, frame_format, depth_test)?;
                 cull.always = cull_env.as_deref() == Ok("all");
+                // Keep shader/raster forcing available for A/B checks on the A13.
+                if adapter_info.backend == wgpu::Backend::Metal
+                    && adapter_info.name == "Apple A13 GPU"
+                    && cull_env.as_deref() != Ok("shader")
+                    && cull.enable_compute(&device)
+                {
+                    log::info!(
+                        "Horizon renderer: tiled compute occlusion enabled for Apple A13 GPU"
+                    );
+                }
                 if !cull.always && adapter_info.backend == wgpu::Backend::Metal {
                     cull.min_sections = cull::TILED_MIN_SECTIONS;
                 }
