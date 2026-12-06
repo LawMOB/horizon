@@ -4,7 +4,7 @@ use super::integrated::{
     NO_ANSWER,
     capture::{Live, ServerSide, Target},
 };
-use super::memory::{MEMORY_EVERY_S, flatten_report};
+use super::memory::{MEMORY_EVERY_S, PendingMemoryReport, flatten_report};
 use super::perf_remote::Served;
 use super::profile_lines::{self as lines, Notice};
 use crate::Result;
@@ -130,6 +130,8 @@ pub(super) struct Profile {
     started_by: Trigger,
     /// When the running capture takes its next memory snapshot, and how many it has taken.
     memory_due: Option<(f64, u32)>,
+    /// A periodic census requested without waiting for the server thread.
+    memory_pending: Option<(String, PendingMemoryReport)>,
     /// Where the answer to a `/profiler` request that finishes later arrives.
     chat_answer: Option<Receiver<String>>,
     jobs: VecDeque<(PathBuf, Job)>,
@@ -173,6 +175,7 @@ impl Profile {
             frames: FrameTiming::default(),
             started_by: Trigger::Unspecified,
             memory_due: None,
+            memory_pending: None,
             chat_answer: None,
             jobs: VecDeque::new(),
             job: None,
@@ -567,6 +570,8 @@ impl Game<'_> {
         };
         self.profile.server_only = None;
         self.profile.stopped_after = None;
+        self.profile.memory_due = None;
+        self.profile.memory_pending = None;
         let mut start = client_perf::start_message(
             self.integrated.is_some(),
             horizon_client::telemetry::gpu_name().as_deref(),
@@ -672,6 +677,8 @@ impl Game<'_> {
 
     fn stop_profile_with(&mut self, reason: StopReason, bench: Vec<BenchResult>) -> Result<()> {
         if self.profile.perf.capturing() {
+            // The final full snapshot supersedes any unfinished periodic request.
+            self.profile.memory_pending = None;
             self.take_memory_snapshot("stop");
         }
         let t = self.profile.perf.now();
@@ -923,10 +930,21 @@ impl Game<'_> {
     }
 
     /// A capture's memory snapshots: one as it starts, then every `MEMORY_EVERY_S`.
+    /// Only one periodic server request may be outstanding; never wait for it here.
     fn poll_memory_snapshot(&mut self) {
         if !self.profile.perf.capturing() {
             self.profile.memory_due = None;
+            self.profile.memory_pending = None;
             return;
+        }
+        if let Some((label, pending)) = self.profile.memory_pending.take() {
+            let Some(report) = self.poll_memory_report(&pending) else {
+                self.profile.memory_pending = Some((label, pending));
+                return;
+            };
+            let rows = flatten_report(&report);
+            let t = self.profile.perf.now();
+            self.profile.perf.memory_snapshot(t, &label, &rows);
         }
         let now = self.profile.perf.now();
         match self.profile.memory_due {
@@ -935,12 +953,15 @@ impl Game<'_> {
                 self.profile.memory_due = Some((now + MEMORY_EVERY_S, 0));
             }
             Some((due, taken)) if now >= due => {
-                let taken = taken + 1;
-                self.take_memory_snapshot(&format!(
-                    "{}s",
-                    u64::from(taken) * MEMORY_EVERY_S as u64
+                // Skip missed periods after a long pause instead of queueing a burst of censuses.
+                let periods = ((now - due) / MEMORY_EVERY_S) as u32 + 1;
+                let taken = taken.saturating_add(periods);
+                let pending = self.request_memory_report();
+                self.profile.memory_pending = Some((
+                    format!("{}s", u64::from(taken) * MEMORY_EVERY_S as u64),
+                    pending,
                 ));
-                self.profile.memory_due = Some((due + MEMORY_EVERY_S, taken));
+                self.profile.memory_due = Some((due + f64::from(periods) * MEMORY_EVERY_S, taken));
             }
             Some(_) => {}
         }
