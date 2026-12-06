@@ -8417,7 +8417,8 @@ impl Renderer {
         };
         self.draws.extend_from_slice(&self.phase2_draws);
         self.draw_pages.extend_from_slice(&self.phase2_pages);
-        let culling = cull.is_some();
+        // Do not split the world render pass when no occlusion query needs phase 2.
+        let culling = cull.as_ref().is_some_and(|c| c.has_tests());
         let solid_draws = self.draws.len() as u32;
         // Phase 2's draws `[phase1_draws..phase2_cutout]` hold opaque quads, the rest
         // cutout ones (without the split, all of them go through one pipeline).
