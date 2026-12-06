@@ -37,6 +37,9 @@
 //! same fragments pass, so the same sections are seen. Adreno's Vulkan driver
 //! takes that path too: with the early test it now and then leaves sections
 //! out for a frame.
+//! On A13 Metal, the optional compute path shares 8x8 depth minima across
+//! tests and checks exact boundary pixels instead of rasterizing rectangles.
+//! It preserves the conservative test and falls back to the raster pipeline.
 use std::num::NonZeroU64;
 use std::sync::{
     Arc,
@@ -112,7 +115,8 @@ const TEST_BYTES: u64 = std::mem::size_of::<Test>() as u64;
 struct Params {
     stamp: u32,
     big: f32,
-    pad: [u32; 2],
+    count: u32,
+    pad: u32,
 }
 
 /// One frame's results on their way back.
@@ -164,6 +168,7 @@ struct DepthGroup {
 
 pub struct Cull {
     pipeline: wgpu::RenderPipeline,
+    compute: Option<super::cull_compute::ComputeCull>,
     layout: wgpu::BindGroupLayout,
     group: Option<Group>,
     depth_test: DepthTest,
@@ -424,6 +429,7 @@ impl Cull {
         }
         Some(Self {
             pipeline,
+            compute: None,
             layout,
             group: None,
             depth_test,
@@ -465,6 +471,15 @@ impl Cull {
             always: false,
             min_sections: 0,
         })
+    }
+
+    /// The optional tiled compute test, with the raster pipeline kept as a fallback.
+    pub fn enable_compute(&mut self, device: &wgpu::Device) -> bool {
+        if self.depth_test != DepthTest::InShader {
+            return false;
+        }
+        self.compute = super::cull_compute::ComputeCull::new(device);
+        self.compute.is_some()
     }
 
     /// Start a frame: take in the results that came back, and tell whether
@@ -631,7 +646,8 @@ impl Cull {
         let params = Params {
             stamp: self.stamp,
             big: BIG,
-            pad: [0; 2],
+            count: self.test_data.len() as u32,
+            pad: 0,
         };
         uploads.buffer(encoder, &self.params, 0, bytemuck::bytes_of(&params));
         if !self
@@ -665,6 +681,21 @@ impl Cull {
     /// Before the world pass (`InShader`): the binding of the depth the
     /// world is drawn with this frame.
     pub fn bind_depth(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView) {
+        if let (Some(compute), Some(group)) = (&mut self.compute, &self.group) {
+            compute.prepare(
+                device,
+                super::cull_compute::Inputs {
+                    depth,
+                    tests: &self.tests,
+                    results: &self.results,
+                    phase2: &self.phase2,
+                    origins: &group.origins,
+                    globals: &group.globals,
+                    params: &self.params,
+                },
+            );
+            return;
+        }
         let Some(layout) = &self.depth_layout else {
             return;
         };
@@ -683,13 +714,17 @@ impl Cull {
         }
     }
 
-    /// Between the phases (`InShader`): draw the tested boxes in a pass of
-    /// their own that reads phase 1's depth, bound by `bind_depth`.
+    /// Between the phases (`InShader`): test boxes against phase 1 depth,
+    /// bound by `bind_depth`, using the optional compute path or raster pass.
     pub fn test_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) {
+        if let Some(compute) = &self.compute {
+            compute.run(encoder, timing, self.test_data.len() as u32);
+            return;
+        }
         let (Some(Group { group, .. }), Some(DepthGroup { view, group: depth })) =
             (&self.group, &self.depth_group)
         else {
@@ -1137,3 +1172,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "cull_compute_tests.rs"]
+mod compute_tests;
