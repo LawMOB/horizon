@@ -46,15 +46,11 @@ fn corner(origin: vec3<f32>, low: vec3<f32>, high: vec3<f32>, c: u32) -> vec3<f3
     );
 }
 
-// Each tested section's or far tile's geometry box, padded by a block,
-// drawn after phase 1 against its depth
-// with back faces culled: a front face fragment that passes the depth test
-// is the box's nearest point on that pixel in front of phase 1's depth, so
-// the section may show there. A box failing everywhere would have every
-// fragment of its section fail the depth test against the final depth,
-// which is only nearer.
-// An index buffer supplies the eight shared corner IDs (bits x 1, y 2, z 4),
-// so the screen rectangle need not be recalculated for every triangle corner.
+// Project the padded box to a screen rectangle and rasterize it at the
+// closest reversed depth among its eight corners. The uniform depth can
+// only add false-visible results: any visible box point is also inside
+// this rectangle and passes this conservative depth test. Boxes crossing
+// the near plane or covering a large screen area count as visible.
 @vertex
 fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box {
     let test = tests[t];
@@ -63,39 +59,40 @@ fn vs_box(@builtin(vertex_index) v: u32, @builtin(instance_index) t: u32) -> Box
     let high = test.high.xyz;
     var out: Box;
     out.test = t;
-    // The box's screen rectangle, from the corners in front of the camera.
     var lo = vec2(1e30);
     var hi = vec2(-1e30);
+    var closest = 0.0;
     var behind = false;
     for (var c = 0u; c < 8u; c++) {
         let p = globals.view_proj * vec4(corner(origin, low, high, c), 1.0);
         behind = behind || p.w <= 0.0;
-        let q = p.xy / max(p.w, 1e-6);
+        let inv_w = 1.0 / max(p.w, 1e-6);
+        let q = p.xy * inv_w;
         lo = min(lo, q);
         hi = max(hi, q);
+        closest = max(closest, p.z * inv_w);
     }
-    let size = max(min(hi, vec2(1.0)) - max(lo, vec2(-1.0)), vec2(0.0));
-    // A box within a block of the camera may cross the near plane, which
-    // clips its front faces away, and a box over a large part of the screen
-    // is nearly always in sight and costly to test: both count as seen,
-    // through a small triangle in the top left corner at the nearest depth.
+    let left = max(lo, vec2(-1.0));
+    let right = min(hi, vec2(1.0));
+    let size = max(right - left, vec2(0.0));
     let near = all(origin < vec3(1.0) - low) && all(origin > vec3(-1.0) - high);
-    if near || (!behind && size.x * size.y > params.big * 4.0) {
+    if near || behind || size.x * size.y > params.big * 4.0 {
         var p = vec2(-1.0, 1.0);
-        if v == 6u {
-            p.y -= 0.05;
-        } else if v == 2u {
+        if v == 1u {
             p.x += 0.05;
+        } else if v >= 2u {
+            p.y -= 0.05;
         }
-        // The first indexed triangle is 0, 6, 2: the original small triangle.
-        // The remaining ones are degenerate or back-facing.
         out.position = vec4(p, 1.0, 1.0);
         return out;
     }
-    out.position = globals.view_proj * vec4(corner(origin, low, high, v), 1.0);
+    let x_high = v == 1u || v == 4u || v == 5u;
+    let y_high = v == 2u || v == 3u || v == 5u;
+    let x = select(left.x, right.x, x_high);
+    let y = select(left.y, right.y, y_high);
+    out.position = vec4(x, y, clamp(closest, 0.0, 1.0), 1.0);
     return out;
 }
-
 // The box is seen at this fragment: store the stamp, and give its phase 2
 // draws their instance.
 fn see(t: u32) {
