@@ -87,6 +87,10 @@ pub struct Sides {
     /// Per bucket facing a positive direction, its lowest plane; facing a
     /// negative one, its highest (unused for the other bucket).
     planes: [f32; 7],
+    /// The same bounds for opaque and cutout quads separately. Old captures
+    /// have only the union above, which remains conservative for either part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part_planes: Option<[[f32; 7]; 2]>,
 }
 
 impl Sides {
@@ -100,6 +104,7 @@ impl Sides {
             grouped: false,
             split: false,
             planes: [0.0; 7],
+            part_planes: None,
         }
     }
 
@@ -116,6 +121,7 @@ impl Sides {
             grouped,
             split,
             planes,
+            part_planes: None,
         }
     }
 
@@ -150,10 +156,15 @@ impl Sides {
     /// its water mirror's eye below the plane, which differ only in y. Only the quads of
     /// `part`, but every quad of a mesh whose parts are not split.
     pub fn visible_from(&self, eye: [f32; 3], low: f32, part: Part, draw: impl FnMut(u32, u32)) {
+        let planes = match (self.split, part, &self.part_planes) {
+            (true, Part::Opaque, Some(parts)) => &parts[0],
+            (true, Part::Cutout, Some(parts)) => &parts[1],
+            _ => &self.planes,
+        };
         let seen = |i: usize| match BUCKETS[i] {
-            Bucket::Side(axis, true) => eye[axis] > self.planes[i] - MARGIN,
-            Bucket::Side(1, false) => low < self.planes[i] + MARGIN,
-            Bucket::Side(axis, false) => eye[axis] < self.planes[i] + MARGIN,
+            Bucket::Side(axis, true) => eye[axis] > planes[i] - MARGIN,
+            Bucket::Side(1, false) => low < planes[i] + MARGIN,
+            Bucket::Side(axis, false) => eye[axis] < planes[i] + MARGIN,
             Bucket::Other => true,
         };
         self.runs(seen, part, draw);
@@ -346,9 +357,10 @@ fn sort_with(
     let mut counts = [0u32; 7];
     let mut slot_counts = [0u32; 14];
     let mut planes = [0f32; 7];
+    let mut part_planes = [[0f32; 7]; 2];
     for (quad, &part) in quads.iter().zip(slots.iter()) {
-        slot_counts[usize::from(part)] += 1;
-        let b = slot(grouped, usize::from(part)).0;
+        let n = usize::from(part);
+        let (b, cutout) = slot(grouped, n);
         if let Bucket::Side(axis, positive) = BUCKETS[b] {
             let p = quad[0].pos[axis];
             planes[b] = match (counts[b], positive) {
@@ -356,7 +368,14 @@ fn sort_with(
                 (_, true) => planes[b].min(p),
                 (_, false) => planes[b].max(p),
             };
+            let plane = &mut part_planes[usize::from(cutout)][b];
+            *plane = match (slot_counts[n], positive) {
+                (0, _) => p,
+                (_, true) => (*plane).min(p),
+                (_, false) => (*plane).max(p),
+            };
         }
+        slot_counts[n] += 1;
         counts[b] += 1;
     }
     let mut slot_ends = [0u32; 14];
@@ -418,6 +437,7 @@ fn sort_with(
         grouped,
         split: true,
         planes,
+        part_planes: Some(part_planes),
     }
 }
 
@@ -657,8 +677,8 @@ mod tests {
     }
 
     /// Opaque and cutout quads of each bucket split: each pass's runs hold
-    /// exactly its own quads facing the eye, and all of them together the
-    /// same runs as one pass.
+    /// only its own quads and keep every one facing the eye. Together they
+    /// can draw fewer quads than the shared bounds of one pass.
     #[test]
     fn each_part_draws_its_own_quads_facing_the_eye() {
         // Two blocks: one opaque, one cutout, then an opaque one again, so
@@ -718,7 +738,8 @@ mod tests {
                 }
                 let mut both = [opaque, cutout].concat();
                 both.sort_unstable();
-                assert_eq!(both, quads(Part::All), "{eye:?}");
+                let all = quads(Part::All);
+                assert!(both.iter().all(|l| all.contains(l)), "{eye:?}");
             }
             // Every way: each part once, whole.
             let mut every = Vec::new();
@@ -732,6 +753,94 @@ mod tests {
                 let mut count = 0;
                 sides.visible_from([20.0, 30.0, -10.0], 30.0, Part::Opaque, |_, _| count += 1);
                 assert_eq!(count, 2);
+            }
+        }
+    }
+
+    /// Each part has its own facing bounds, with the union retained for one
+    /// pass, GPU culling and captures written before those bounds existed.
+    #[test]
+    fn part_bounds_skip_back_faces_and_keep_mirrors_margins_and_old_captures() {
+        let drawn = |sides: &Sides, solid: &[TerrainVertex], eye, low, part| {
+            let mut out = Vec::new();
+            sides.visible_from(eye, low, part, |first, count| {
+                out.extend(
+                    solid[first as usize * 4..(first + count) as usize * 4]
+                        .iter()
+                        .step_by(4)
+                        .map(|v| v.layer),
+                );
+            });
+            out.sort_unstable();
+            out
+        };
+        for grouped in [false, true] {
+            for face in 0..6 {
+                for swap in [false, true] {
+                    // Two parallel faces, with the eye between their planes.
+                    // Swap the materials to exercise both parts in all six directions.
+                    let mut solid = Vec::new();
+                    for (origin, opaque, id) in [([-4.0; 3], swap, 1), ([4.0; 3], !swap, 2)] {
+                        let layer = id | if opaque { OPAQUE_LAYER } else { 0 };
+                        let faces = cube(origin, layer);
+                        solid.extend_from_slice(&faces[face * 4..face * 4 + 4]);
+                    }
+                    let sides = sort_parts(&mut solid, grouped);
+                    let mut capture = serde_json::to_value(sides).unwrap();
+                    let restored: Sides = serde_json::from_value(capture.clone()).unwrap();
+                    assert_eq!(restored, sides);
+                    capture.as_object_mut().unwrap().remove("part_planes");
+                    let legacy: Sides = serde_json::from_value(capture).unwrap();
+                    assert!(legacy.part_planes.is_none());
+                    assert_eq!(sides.thresholds(), legacy.thresholds());
+
+                    for (eye, low) in [([0.0; 3], 0.0), ([0.0, 10.0, 0.0], -10.0)] {
+                        let all = drawn(&sides, &solid, eye, low, Part::All);
+                        assert_eq!(all.len(), 2, "the union keeps both materials");
+                        assert_eq!(all, drawn(&legacy, &solid, eye, low, Part::All));
+                        let mut facing = front_facing(&solid, eye);
+                        facing.extend(front_facing(&solid, [eye[0], low, eye[2]]));
+                        facing.sort_unstable();
+                        facing.dedup();
+                        let mut both = Vec::new();
+                        for part in [Part::Opaque, Part::Cutout] {
+                            let own = drawn(&sides, &solid, eye, low, part);
+                            let opaque = part == Part::Opaque;
+                            assert!(own.iter().all(|l| (l & OPAQUE_LAYER != 0) == opaque));
+                            both.extend(own);
+                            assert_eq!(drawn(&legacy, &solid, eye, low, part).len(), 1);
+                            let unsplit = Sides {
+                                split: false,
+                                ..sides
+                            };
+                            assert_eq!(all, drawn(&unsplit, &solid, eye, low, part));
+                        }
+                        both.sort_unstable();
+                        assert_eq!(both, facing, "{grouped}, {face}, {swap}, {eye:?}, {low}");
+                        if eye == [0.0; 3] {
+                            assert_eq!(both.len(), 1, "one back-facing quad is not submitted");
+                        }
+                    }
+
+                    // A part just behind its plane is still kept by the margin;
+                    // beyond it, that part is left out even if the other is visible.
+                    for q in solid.as_chunks::<4>().0 {
+                        let Bucket::Side(axis, positive) = BUCKETS[bucket(q)] else {
+                            unreachable!("cube faces are axis aligned");
+                        };
+                        let part = if q[0].layer & OPAQUE_LAYER != 0 {
+                            Part::Opaque
+                        } else {
+                            Part::Cutout
+                        };
+                        for (distance, count) in [(MARGIN / 2.0, 1), (MARGIN * 2.0, 0)] {
+                            let mut eye = [0.0; 3];
+                            let behind = if positive { -distance } else { distance };
+                            eye[axis] = q[0].pos[axis] + behind;
+                            assert_eq!(drawn(&sides, &solid, eye, eye[1], part).len(), count);
+                        }
+                    }
+                }
             }
         }
     }
