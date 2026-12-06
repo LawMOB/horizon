@@ -105,6 +105,12 @@ struct CachedGroup<const N: usize> {
     group: wgpu::BindGroup,
 }
 
+struct Phase2Group {
+    key: BindingKey<wgpu::Buffer, 6>,
+    calls: u32,
+    group: wgpu::BindGroup,
+}
+
 pub struct Flat {
     /// The solid draws in one pass (`fs_solid`), where the GPU doesn't hide pixels
     /// by tiles (`split_solid` in `Renderer::draw_frame`: elsewhere than Metal).
@@ -122,6 +128,7 @@ pub struct Flat {
     flatten: wgpu::ComputePipeline,
     compute_layout: wgpu::BindGroupLayout,
     flatten_seen: wgpu::ComputePipeline,
+    flatten_seen_prefix: Option<wgpu::ComputePipeline>,
     seen_layout: wgpu::BindGroupLayout,
     /// Phase 2's draw calls (`DrawIndexedIndirectArgs`), whose index counts
     /// `flatten_seen` makes.
@@ -131,7 +138,12 @@ pub struct Flat {
     /// GPU culling's phase 2 uses indirect draws; flat draws without culling do not.
     indirect_execution: bool,
     /// Bindings reused while the range and all GPU buffers are unchanged.
-    phase2_group: Option<CachedGroup<4>>,
+    phase2_group: Option<Phase2Group>,
+    phase2_offsets: wgpu::Buffer,
+    phase2_offset_capacity: u64,
+    phase2_spans: wgpu::Buffer,
+    phase2_span_capacity: u64,
+    phase2_span_data: Vec<[u32; 2]>,
     groups: Vec<CachedGroup<3>>,
     /// The layout of a page's bind group 1 (shader packs' terrain pipelines share it).
     pub(super) draw_layout: wgpu::BindGroupLayout,
@@ -434,6 +446,21 @@ fn plan(
     }
 }
 
+/// Each phase 2 call's contiguous input range span, in the CPU's draw order.
+fn seen_spans(ranges: &[Range], calls: usize, spans: &mut Vec<[u32; 2]>) {
+    spans.clear();
+    spans.resize(calls, [0; 2]);
+    for (i, range) in ranges.iter().enumerate() {
+        let span = &mut spans[range[3] as usize];
+        if span[1] == 0 {
+            span[0] = i as u32;
+        } else {
+            debug_assert_eq!(span[0] + span[1], i as u32);
+        }
+        span[1] += 1;
+    }
+}
+
 impl Flat {
     /// `pipeline(layout, label, vertex entry, fragment entry, blend, cull, pulled)` builds a
     /// terrain pipeline as the per-section ones, without the origin buffer, and without
@@ -479,14 +506,29 @@ impl Flat {
                 storage(2, compute, false),
             ],
         });
+        // Keep the four-binding fallback on adapters with lower compute limits.
+        // Init-only A/B switch: 0 retains atomic reservation order.
+        let ordered_phase2 = indirect_execution
+            && device.limits().max_storage_buffers_per_shader_stage >= 6
+            && std::env::var("HORIZON_PHASE2_ORDERED").as_deref() != Ok("0");
+        if indirect_execution {
+            log::info!(
+                "Horizon renderer: phase 2 compaction {}",
+                if ordered_phase2 { "ordered" } else { "atomic" }
+            );
+        }
+        let mut seen_entries = vec![
+            storage(0, compute, true),
+            storage(2, compute, false),
+            storage(3, compute, true),
+            storage(4, compute, false),
+        ];
+        if ordered_phase2 {
+            seen_entries.extend([storage(5, compute, false), storage(6, compute, true)]);
+        }
         let seen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Flatten phase 2 section draws"),
-            entries: &[
-                storage(0, compute, true),
-                storage(2, compute, false),
-                storage(3, compute, true),
-                storage(4, compute, false),
-            ],
+            entries: &seen_entries,
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Flatten section draws"),
@@ -509,7 +551,16 @@ impl Flat {
             })
         };
         let flatten = compute_pipeline(&compute_layout, "flatten");
-        let flatten_seen = compute_pipeline(&seen_layout, "flatten_seen");
+        let flatten_seen = compute_pipeline(
+            &seen_layout,
+            if ordered_phase2 {
+                "flatten_seen_ordered"
+            } else {
+                "flatten_seen"
+            },
+        );
+        let flatten_seen_prefix =
+            ordered_phase2.then(|| compute_pipeline(&seen_layout, "prefix_seen"));
         let storage_usage = wgpu::BufferUsages::STORAGE;
         let back = Some(wgpu::Face::Back);
         Self {
@@ -577,6 +628,7 @@ impl Flat {
             flatten,
             compute_layout,
             flatten_seen,
+            flatten_seen_prefix,
             seen_layout,
             phase2_calls: buffer(
                 device,
@@ -593,6 +645,11 @@ impl Flat {
             phase2_call_data: Vec::new(),
             indirect_execution,
             phase2_group: None,
+            phase2_offsets: buffer(device, "Phase 2 ordered destinations", 4, storage_usage),
+            phase2_offset_capacity: 1,
+            phase2_spans: buffer(device, "Phase 2 input spans", 8, storage_usage),
+            phase2_span_capacity: 1,
+            phase2_span_data: Vec::new(),
             groups: Vec::new(),
             draw_layout,
             blocks_per_page: page_vertices.div_ceil(GRAIN),
@@ -937,40 +994,95 @@ impl Flat {
             phase2,
             self.segments.iter().find(|(s, ..)| *s == Source::Seen),
         ) {
-            let buffers = [&self.ranges, &self.indices, phase2, &self.phase2_calls];
-            if !self
-                .phase2_group
-                .as_ref()
-                .is_some_and(|cached| cached.key.matches(first, count, buffers))
-            {
+            let ordered = self.flatten_seen_prefix.is_some();
+            if ordered {
+                seen_spans(
+                    &self.range_data[first as usize..(first + count) as usize],
+                    phase2_calls as usize,
+                    &mut self.phase2_span_data,
+                );
+                if phase2_calls > self.phase2_span_capacity {
+                    self.phase2_span_capacity = phase2_calls.next_power_of_two();
+                    self.phase2_spans = buffer(
+                        device,
+                        "Phase 2 input spans",
+                        self.phase2_span_capacity * 8,
+                        wgpu::BufferUsages::STORAGE,
+                    );
+                }
+                if count > self.phase2_offset_capacity {
+                    self.phase2_offset_capacity = count.next_power_of_two();
+                    self.phase2_offsets = buffer(
+                        device,
+                        "Phase 2 ordered destinations",
+                        self.phase2_offset_capacity * 4,
+                        wgpu::BufferUsages::STORAGE,
+                    );
+                }
+                uploads.buffer(
+                    encoder,
+                    &self.phase2_spans,
+                    0,
+                    bytemuck::cast_slice(&self.phase2_span_data),
+                );
+            }
+            let buffers = [
+                &self.ranges,
+                &self.indices,
+                phase2,
+                &self.phase2_calls,
+                &self.phase2_offsets,
+                &self.phase2_spans,
+            ];
+            if !self.phase2_group.as_ref().is_some_and(|cached| {
+                cached.calls == phase2_calls as u32 && cached.key.matches(first, count, buffers)
+            }) {
+                let mut entries = vec![
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: ranges_at(first, count),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.indices.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: phase2.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.phase2_calls.as_entire_binding(),
+                    },
+                ];
+                if ordered {
+                    entries.extend([
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: self.phase2_offsets.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.phase2_spans,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(phase2_calls * 8),
+                            }),
+                        },
+                    ]);
+                }
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("Flatten phase 2 section draws"),
                     layout: &self.seen_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: ranges_at(first, count),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: self.indices.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: phase2.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: self.phase2_calls.as_entire_binding(),
-                        },
-                    ],
+                    entries: &entries,
                 });
-                self.phase2_group = Some(CachedGroup {
+                self.phase2_group = Some(Phase2Group {
                     key: BindingKey {
                         first,
                         count,
                         buffers: buffers.map(|b| b.clone()),
                     },
+                    calls: phase2_calls as u32,
                     group,
                 });
             }
@@ -1113,6 +1225,12 @@ impl Flat {
             label: Some("Flatten phase 2 section draws"),
             timestamp_writes: timing.and_then(|t| t.compute_writes("Flatten phase 2")),
         });
+        if let Some(prefix) = &self.flatten_seen_prefix {
+            let groups = cached.calls.div_ceil(64);
+            pass.set_pipeline(prefix);
+            pass.set_bind_group(0, &cached.group, &[]);
+            pass.dispatch_workgroups(groups.min(GROUP_LIMIT), groups.div_ceil(GROUP_LIMIT), 1);
+        }
         pass.set_pipeline(&self.flatten_seen);
         pass.set_bind_group(0, &cached.group, &[]);
         pass.dispatch_workgroups(count.min(GROUP_LIMIT), count.div_ceil(GROUP_LIMIT), 1);
@@ -1187,6 +1305,8 @@ impl Flat {
             + self.ranges.size()
             + self.origins.size()
             + self.phase2_calls.size()
+            + self.phase2_offsets.size()
+            + self.phase2_spans.size()
             + tables
     }
     /// The origins by section id, which the visibility buffer's resolve (`visbuffer`) reads
@@ -1745,6 +1865,172 @@ mod tests {
                 assert_eq!(
                     got[run.first as usize..(run.first + draws[3][0]) as usize],
                     indices(&draws[3], None)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase2_spans_preserve_call_boundaries_in_draw_order() {
+        let ranges = [
+            [12, 0, 100, 0],
+            [6, 1, 200, 0],
+            [18, 2, 300, 0],
+            [12, 3, 400, 1],
+        ];
+        let mut spans = Vec::new();
+        seen_spans(&ranges, 2, &mut spans);
+        assert_eq!(spans, [[0, 3], [3, 1]]);
+        seen_spans(&ranges[..1], 1, &mut spans);
+        assert_eq!(spans, [[0, 1]]);
+    }
+
+    /// Multiple visible draws in one call keep their input order across changing visibility.
+    #[test]
+    fn ordered_phase2_writes_stable_visible_indices_and_resets_hidden_calls() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let instance = crate::gfx::test_gpu::instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&Default::default()))
+        else {
+            eprintln!("no GPU device: skipped");
+            return;
+        };
+        if device.limits().max_storage_buffers_per_shader_stage < 6 {
+            eprintln!("ordered phase 2 needs six storage bindings: skipped");
+            return;
+        }
+        use wgpu::util::DeviceExt;
+        let make_buffer = |words: &[u32], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(words),
+                usage: wgpu::BufferUsages::STORAGE | usage,
+            })
+        };
+        let ranges: [Range; 5] = [
+            [12, 0, 100, 0],
+            [6, 1, 200, 0],
+            [18, 2, 300, 0],
+            [12, 3, 400, 1],
+            [6, 4, 500, 1],
+        ];
+        let mut spans = Vec::new();
+        seen_spans(&ranges, 2, &mut spans);
+        let none = wgpu::BufferUsages::empty();
+        let range_buffer = make_buffer(bytemuck::cast_slice(&ranges), none);
+        let spans_buffer = make_buffer(bytemuck::cast_slice(&spans), none);
+        let offsets = make_buffer(&[0; 5], none);
+        let calls = make_buffer(&[0, 1, 0, 0, 0, 0, 1, 36, 0, 0], wgpu::BufferUsages::COPY_SRC);
+        let out = make_buffer(&[0; 54], wgpu::BufferUsages::COPY_SRC);
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                storage(0, compute, true),
+                storage(2, compute, false),
+                storage(3, compute, true),
+                storage(4, compute, false),
+                storage(5, compute, false),
+                storage(6, compute, true),
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(include_str!("flatten.wgsl").into()),
+        });
+        let pipeline = |entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let (prefix, copy) = (pipeline("prefix_seen"), pipeline("flatten_seen_ordered"));
+        for visible in [[1, 0, 1, 0, 0], [0, 1, 1, 1, 1], [0; 5], [1, 1, 1, 1, 0]] {
+            let phase2: Vec<u32> = ranges
+                .iter()
+                .zip(visible)
+                .flat_map(|(r, seen)| [r[0], seen, 0, 0, 0])
+                .collect();
+            let phase2 = make_buffer(&phase2, none);
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: range_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: out.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: phase2.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: calls.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: offsets.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: spans_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            let read = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (10 + 54) * 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &group, &[]);
+                pass.set_pipeline(&prefix);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(&copy);
+                pass.dispatch_workgroups(5, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&calls, 0, &read, 0, 10 * 4);
+            encoder.copy_buffer_to_buffer(&out, 0, &read, 10 * 4, 54 * 4);
+            queue.submit([encoder.finish()]);
+            read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let mapped = read.slice(..).get_mapped_range().unwrap();
+            let words: &[u32] = bytemuck::cast_slice(&mapped);
+            for (call, (start, end)) in [(0, 3), (3, 5)].into_iter().enumerate() {
+                let expected: Vec<u32> = (start..end)
+                    .filter(|&r| visible[r] != 0)
+                    .flat_map(|r| {
+                        (0..ranges[r][0]).map(move |k| {
+                            ranges[r][2] + (k / 6) * 4 + [0, 1, 2, 0, 2, 3][(k % 6) as usize]
+                        })
+                    })
+                    .collect();
+                assert_eq!(words[call * 5], expected.len() as u32);
+                let first = words[call * 5 + 2] as usize;
+                assert_eq!(
+                    &words[10 + first..10 + first + expected.len()],
+                    expected.as_slice()
                 );
             }
         }
