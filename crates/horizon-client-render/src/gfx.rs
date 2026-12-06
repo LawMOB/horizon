@@ -4354,7 +4354,11 @@ impl Renderer {
                 let mut cull = cull::Cull::new(&device, frame_format, depth_test)?;
                 cull.always = cull_env.as_deref() == Ok("all");
                 if !cull.always && adapter_info.backend == wgpu::Backend::Metal {
-                    cull.min_sections = cull::TILED_MIN_SECTIONS;
+                    cull.min_sections = if adapter_info.name == "Apple A13 GPU" {
+                        cull::A13_TILED_MIN_SECTIONS
+                    } else {
+                        cull::TILED_MIN_SECTIONS
+                    };
                 }
                 Some(cull)
             });
