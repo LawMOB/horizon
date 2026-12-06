@@ -1515,6 +1515,7 @@ pub struct Renderer {
     world_view_side: u32,
     entity_pipeline: wgpu::RenderPipeline,
     model_entity_pipeline: wgpu::RenderPipeline,
+    culled_model_entity_pipeline: wgpu::RenderPipeline,
     static_entity_pipeline: wgpu::RenderPipeline,
     static_entity_group: wgpu::BindGroup,
     static_entity_transform: wgpu::Buffer,
@@ -3687,18 +3688,23 @@ impl Renderer {
         };
         // Plain mob/player materials need fewer interpolated values than portals, glints and
         // other special entity overlays. Keep the existing blend and depth behavior.
-        let model_entity_pipeline = entity_pipeline_with(EntityPipelineOptions {
-            label: "Entity models",
-            cull_mode: None,
-            depth_write: true,
-            compare: wgpu::CompareFunction::GreaterEqual,
-            bias: entity_bias,
-            blend: alpha_blend,
-            clouds: false,
-            vertex: "vs_entity_model",
-            fragment: "fs_entity_model",
-            write_mask: wgpu::ColorWrites::ALL,
-        });
+        let model_pipeline = |label, cull_mode| {
+            entity_pipeline_with(EntityPipelineOptions {
+                label,
+                cull_mode,
+                depth_write: true,
+                compare: wgpu::CompareFunction::GreaterEqual,
+                bias: entity_bias,
+                blend: alpha_blend,
+                clouds: false,
+                vertex: "vs_entity_model",
+                fragment: "fs_entity_model",
+                write_mask: wgpu::ColorWrites::ALL,
+            })
+        };
+        let model_entity_pipeline = model_pipeline("Entity models", None);
+        let culled_model_entity_pipeline =
+            model_pipeline("Culled entity models", Some(wgpu::Face::Back));
         let entity_pipeline = entity_pipeline(
             "Entities",
             None,
@@ -4475,6 +4481,7 @@ impl Renderer {
             world_view_side: max_side,
             entity_pipeline,
             model_entity_pipeline,
+            culled_model_entity_pipeline,
             static_entity_pipeline,
             weather,
             crumbling_pipeline,
@@ -10328,7 +10335,9 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
                 if self.prepared_draws.is_empty() {
                     let runs = self.entity_model_draws.get().filter(|runs| {
-                        entity_stage.is_none() && !pack_entities && runs.len() > 1
+                        entity_stage.is_none()
+                            && !pack_entities
+                            && (runs.len() > 1 || runs.first().is_some_and(|run| run.cull))
                     });
                     if let Some(runs) = runs {
                         // Keep the posed-prefix/CPU order, alpha blending and
@@ -10338,6 +10347,7 @@ impl Renderer {
                             &mut pass,
                             runs,
                             &self.model_entity_pipeline,
+                            &self.culled_model_entity_pipeline,
                             &self.entity_pipeline,
                         );
                     } else {
