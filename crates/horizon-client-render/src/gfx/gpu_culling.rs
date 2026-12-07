@@ -2,7 +2,9 @@
 //! by a compute pass, and drawn with one `multi_draw_indexed_indirect_count`
 //! per arena page, where the device can draw a count the GPU wrote
 //! (`MULTI_DRAW_INDIRECT_COUNT`: DX12, Vulkan 1.2 or
-//! `VK_KHR_draw_indirect_count`). Walking those sections on the CPU, listing a
+//! `VK_KHR_draw_indirect_count`). The experimental Metal A13 path instead
+//! submits each page's fixed capacity with `multi_draw_indexed_indirect`,
+//! after clearing every unused command to zero. Walking sections on the CPU, listing a
 //! few draws per section by the sides it shows the eye and grouping them by
 //! page costs the render thread time in proportion to the sections in view.
 //!
@@ -131,8 +133,8 @@ impl Record {
     }
     /// The record, its solid quads in `sides`' buckets by the side they face,
     /// so that the pass draws the runs of them that can face the eye as the CPU
-    /// does (gfx.rs `facing_runs`). A mesh sorted for two passes (Metal's,
-    /// which GPU culling never runs on) stays drawn whole.
+    /// does (gfx.rs `facing_runs`). A mesh sorted for two passes (Metal's)
+    /// stays drawn whole.
     pub fn facing(mut self, sides: &Sides) -> Self {
         let Some((ends, t)) = sides.thresholds() else {
             return self;
@@ -511,6 +513,12 @@ fn tables(input: &FrameInputs<'_>, words: &mut Vec<u32>) -> Option<Params> {
     })
 }
 
+/// Whether this adapter is the narrowly scoped fixed-capacity Metal experiment.
+/// Capabilities and the runtime opt-out are checked separately by its callers.
+pub(super) fn metal_trial(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Metal && info.name == "Apple A13 GPU"
+}
+
 /// Whether GPU culling is offered: where the device draws a count the GPU wrote
 /// and runs compute shaders, where its multi-draws offset instance-rate origins
 /// by each draw's first instance (`multi_draw`; Intel Gen11/Gen12's Vulkan
@@ -518,7 +526,9 @@ fn tables(input: &FrameInputs<'_>, words: &mut Vec<u32>) -> Option<Params> {
 /// when flat draws are off), where Translucent Batching is
 /// (`translucent_batchable`), and where vanilla frames never draw flat (flat
 /// draws off, or for a shader pack's terrain alone): flat draws copy the CPU's
-/// lists.
+/// lists. The Metal A13 trial can keep flat draws allocated and uses ordinary
+/// multi-draws instead of count draws, with explicit compute, indirect execution,
+/// base vertex and first instance support.
 pub(super) fn supported(
     info: &wgpu::AdapterInfo,
     features: wgpu::Features,
@@ -527,14 +537,29 @@ pub(super) fn supported(
     multi_draw: bool,
     flat_min_sections: Option<usize>,
 ) -> bool {
-    super::translucent_batchable(info, multi_draw)
+    let counted = super::translucent_batchable(info, multi_draw)
         && flat_min_sections.is_none_or(|min| min == usize::MAX)
         && features.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
         && downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
         // The pass binds 8, the last cave culling's graph.
         && limits.max_storage_buffers_per_shader_stage >= 8
         && !super::flat::is_broken_intel_vulkan(info)
-        && !loses_base_vertex(info, flat_min_sections.is_some())
+        && !loses_base_vertex(info, flat_min_sections.is_some());
+    counted
+        || (metal_trial(info)
+            && !super::is_software(info.device_type)
+            && super::translucent_batchable(info, multi_draw)
+            && features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+            && downlevel.contains(
+                wgpu::DownlevelFlags::COMPUTE_SHADERS
+                    | wgpu::DownlevelFlags::INDIRECT_EXECUTION
+                    | wgpu::DownlevelFlags::BASE_VERTEX,
+            )
+            && limits.max_storage_buffers_per_shader_stage >= 8
+            // scan's workgroup is larger than apply/cull/scatter's WORKGROUP.
+            && limits.max_compute_invocations_per_workgroup >= 256
+            && limits.max_compute_workgroup_size_x >= 256
+            && limits.max_compute_workgroups_per_dimension >= ROW)
 }
 
 /// DX12's count draws leave each draw's base vertex out of `vertex_index`, by which the
@@ -985,9 +1010,18 @@ impl BoxTest {
     }
 }
 
+/// How a page's compacted commands are submitted. Fixed draws every slot of
+/// its region, so commands not written by scatter must stay completely zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawMode {
+    Counted,
+    Fixed,
+}
+
 /// The pass, its buffers and the records it draws from: made when GPU culling
 /// is switched on, dropped when it is switched off.
 pub(super) struct GpuCulling {
+    mode: DrawMode,
     /// `gpu_culling.wgsl`'s entry points: apply, cull, scan, scatter.
     pipelines: [wgpu::ComputePipeline; 4],
     layout: wgpu::BindGroupLayout,
@@ -1046,6 +1080,22 @@ impl GpuCulling {
     /// buffers is missing (caught, not raised: raised errors are fatal). `test`:
     /// the world pass's colour format, where frames can run the occlusion test.
     pub fn new(device: &wgpu::Device, test: Option<wgpu::TextureFormat>) -> Option<Self> {
+        Self::new_with_mode(device, test, DrawMode::Counted)
+    }
+
+    /// The Metal A13 experiment: ordinary multi-draws over zero-padded regions.
+    /// Metal has no supported early-depth box test, so it never creates one.
+    pub fn new_metal_trial(device: &wgpu::Device) -> Option<Self> {
+        let gpu = Self::new_with_mode(device, None, DrawMode::Fixed)?;
+        log::info!("Horizon renderer: experimental Metal A13 fixed-capacity GPU culling");
+        Some(gpu)
+    }
+
+    fn new_with_mode(
+        device: &wgpu::Device,
+        test: Option<wgpu::TextureFormat>,
+        mode: DrawMode,
+    ) -> Option<Self> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
@@ -1117,6 +1167,7 @@ impl GpuCulling {
             })
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
+            mode,
             pipelines,
             layout,
             params: try_create(
@@ -1154,7 +1205,7 @@ impl GpuCulling {
                 device,
                 "GPU culling draws",
                 4096 * 20,
-                U::STORAGE | U::INDIRECT | TEST_READ,
+                U::STORAGE | U::INDIRECT | U::COPY_DST | TEST_READ,
             )?,
             origins: Grown::new(
                 device,
@@ -1379,6 +1430,7 @@ impl GpuCulling {
         // are written before they are read.
         let cleared = if self.occluding { tests_at } else { phase1_end };
         encoder.clear_buffer(&self.counts.buffer, 0, Some(cleared * 4));
+        self.clear_draws(encoder);
         if let Some(t) = timing {
             t.encoder_end(encoder, uploading);
         }
@@ -1401,6 +1453,14 @@ impl GpuCulling {
         self.n_updates = params.updates;
         self.pass_pages = pass_pages;
         Some(Prepared::Gpu)
+    }
+
+    /// Fixed submission reads the whole capacity, including a previous frame's
+    /// longer regions. Clear the allocation, even when this frame has no ids.
+    fn clear_draws(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.mode == DrawMode::Fixed {
+            encoder.clear_buffer(&self.draws.buffer, 0, None);
+        }
     }
 
     fn bind(&self, device: &wgpu::Device) -> wgpu::BindGroup {
@@ -1453,7 +1513,7 @@ impl GpuCulling {
         );
     }
 
-    /// The kept sections' solid draws, a count draw per page, with the quad
+    /// The kept sections' solid draws, a multi-draw per page, with the quad
     /// indices bound. Leaves the origins at vertex slot 1. `group`: the page's group 1 for
     /// pipelines that read the page themselves (`Flat::page_group`), else none.
     /// `phase`: 0, or 1 after `compact` in a frame that occludes.
@@ -1477,19 +1537,30 @@ impl GpuCulling {
             if let Some(looks) = looks {
                 pass.set_bind_group(super::looks::GROUP, looks.page(page, false), &[]);
             }
-            pass.multi_draw_indexed_indirect_count(
-                &self.draws.buffer,
-                u64::from(first) * 20,
-                &self.counts.buffer,
-                (STATS + phase * u64::from(self.pass_pages) + u64::from(page)) * 4,
-                size,
-            );
+            match self.mode {
+                DrawMode::Counted => pass.multi_draw_indexed_indirect_count(
+                    &self.draws.buffer,
+                    u64::from(first) * 20,
+                    &self.counts.buffer,
+                    (STATS + phase * u64::from(self.pass_pages) + u64::from(page)) * 4,
+                    size,
+                ),
+                DrawMode::Fixed => pass.multi_draw_indexed_indirect(
+                    &self.draws.buffer,
+                    u64::from(first) * 20,
+                    size,
+                ),
+            }
         }
     }
 
-    /// Draw calls `draw` makes.
+    /// Native draw calls `draw` submits. Metal expands ordinary multi-draws
+    /// into one native indirect draw per slot, including zeroed commands.
     pub fn draw_calls(&self) -> usize {
-        self.pages.len()
+        match self.mode {
+            DrawMode::Counted => self.pages.len(),
+            DrawMode::Fixed => self.pages.iter().map(|&(_, _, size)| size as usize).sum(),
+        }
     }
 
     /// Whether the frame occludes (`prepare`): phase 1's `draw`, then `test` in
@@ -1529,6 +1600,8 @@ impl GpuCulling {
         if !self.occluding {
             return;
         }
+        // Phase 2 reuses phase 1's regions, often with fewer commands.
+        self.clear_draws(encoder);
         let [count2, scan2, scatter2] = &test.phase2;
         let blocks = self.ids.div_ceil(WORKGROUP);
         let rows = [blocks.min(ROW), blocks.div_ceil(ROW)];
@@ -3388,6 +3461,58 @@ mod tests {
         on_each_device(draws_land);
     }
 
+    /// Fixed-capacity draws preserve each section's base vertex and first
+    /// instance, clear removed commands and sparse page tails, then draw
+    /// nothing when every live section is culled or every record is removed.
+    /// Includes Metal, which the counted tests' adapter list does not request.
+    #[test]
+    fn fixed_capacity_draws_clear_unused_commands_and_keep_origins() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let run = |adapter: wgpu::Adapter, name: &str| {
+            let features = wgpu::Features::INDIRECT_FIRST_INSTANCE;
+            let downlevel = wgpu::DownlevelFlags::COMPUTE_SHADERS
+                | wgpu::DownlevelFlags::INDIRECT_EXECUTION
+                | wgpu::DownlevelFlags::BASE_VERTEX;
+            let limits = adapter.limits();
+            if !adapter.features().contains(features)
+                || !adapter.get_downlevel_capabilities().flags.contains(downlevel)
+                || limits.max_storage_buffers_per_shader_stage < 8
+                || limits.max_compute_invocations_per_workgroup < 256
+                || limits.max_compute_workgroup_size_x < 256
+                || limits.max_compute_workgroups_per_dimension < ROW
+                || super::super::flat::is_broken_intel_vulkan(&adapter.get_info())
+            {
+                return false;
+            }
+            eprintln!(
+                "fixed-capacity GPU culling on {} ({name})",
+                adapter.get_info().name
+            );
+            // No count feature is requested: Metal never implements count draws.
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_features: features,
+                    ..Default::default()
+                }))
+                .expect("fixed-capacity GPU culling device");
+            draws_land_with_mode(&device, &Queue::new(queue, false), DrawMode::Fixed);
+            true
+        };
+        let mut tested = false;
+        for (adapter, name) in crate::gfx::test_gpu::each_adapter() {
+            tested |= run(adapter, name);
+        }
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::METAL;
+        let instance = wgpu::Instance::new(descriptor);
+        if let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) {
+            tested |= run(adapter, "Metal");
+        }
+        if !tested {
+            eprintln!("no GPU with fixed indirect draws and first instances: skipped");
+        }
+    }
+
     /// `draws_land`'s shaders: a quad's corners put it on its pixel, which
     /// gets the bits of the origin it is drawn with.
     const ORIGINS: &str = "
@@ -3404,6 +3529,10 @@ struct Quad {
 ";
 
     fn draws_land(device: &wgpu::Device, queue: &Queue) {
+        draws_land_with_mode(device, queue, DrawMode::Counted);
+    }
+
+    fn draws_land_with_mode(device: &wgpu::Device, queue: &Queue, mode: DrawMode) {
         use crate::mesher::TerrainVertex;
         // Section i's quad q covers pixel (4 * (i % 16) + q, i / 16). The
         // sections take turns on pages 0, 1 and 3, a grain each: page 2 has none.
@@ -3415,7 +3544,11 @@ struct Quad {
         for _ in 0..4 {
             assert!(arena.open_page(device, u64::from(SECTIONS / 3) * grain));
         }
-        let mut gpu = GpuCulling::new(device, None).expect("the pass");
+        let mut gpu = match mode {
+            DrawMode::Counted => GpuCulling::new(device, None),
+            DrawMode::Fixed => GpuCulling::new_metal_trial(device),
+        }
+        .expect("the pass");
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         // The sections' buckets by facing side have their own sequence.
         let mut shapes = Rng(0xA54F_F53A_5F1D_36F1);
@@ -3518,10 +3651,16 @@ struct Quad {
         };
         let lens = super::super::world_projection(70.0, 16.0 / 9.0, 512.0);
         let (ahead, eye) = through(lens * crate::camera::view_matrix(0.0, 0.0));
-        let frames = [
+        let none = Frustum {
+            planes: [-Vec4::W; 6],
+        };
+        let mut frames = vec![
             (DVec3::new(8.375, 70.625, 3.125), &all, None),
             (DVec3::new(2.75, -3.5, 13.875), &ahead, Some(eye)),
         ];
+        if mode == DrawMode::Fixed {
+            frames.extend([(DVec3::ZERO, &none, None), (DVec3::ZERO, &all, None)]);
+        }
         let (mut words, mut before) = (Vec::new(), usize::MAX);
         for (frame, (camera, frustum, eye)) in frames.into_iter().enumerate() {
             if frame == 1 {
@@ -3534,6 +3673,15 @@ struct Quad {
                         section.2 = Record::FREE;
                     }
                 }
+            } else if frame == 3 {
+                gpu.records.clear();
+                for section in &mut sections {
+                    section.2 = Record::FREE;
+                }
+                // No ids must still clear the entire allocation, even when
+                // dispatch and draw will both return without issuing work.
+                let stale = vec![u32::MAX; gpu.draws.bytes as usize / 4];
+                queue.write_buffer(&gpu.draws.buffer, 0, bytemuck::cast_slice(&stale));
             }
             let mut encoder = device.create_command_encoder(&Default::default());
             let input = FrameInputs {
@@ -3545,10 +3693,12 @@ struct Quad {
                 reach: None,
                 eye,
                 view_proj: Mat4::IDENTITY,
-                occlude: false,
+                // The Metal constructor must leave the unsupported box test off.
+                occlude: mode == DrawMode::Fixed,
             };
             let prepared = gpu.prepare(device, queue, &mut uploads, &mut encoder, &input, None);
             assert_eq!(prepared, Prepared::Gpu, "frame {frame}");
+            assert!(!gpu.occluding(), "the origin test has no occlusion pipeline");
             let mut params = tables(&input, &mut words).expect("the planes fit");
             params.pages = gpu.pass_pages;
             let mut expected = vec![[0; 4]; (width * height) as usize];
@@ -3567,12 +3717,16 @@ struct Quad {
                     kept += 1;
                 }
             }
-            assert!(kept > 0 && kept < before, "frame {frame}: {kept} kept");
-            assert_eq!(
-                hidden > 0,
-                eye.is_some(),
-                "frame {frame}: {hidden} quads turned away"
-            );
+            if frame < 2 {
+                assert!(kept > 0 && kept < before, "frame {frame}: {kept} kept");
+                assert_eq!(
+                    hidden > 0,
+                    eye.is_some(),
+                    "frame {frame}: {hidden} quads turned away"
+                );
+            } else {
+                assert_eq!(kept, 0, "frame {frame}: all pixels must stay clear");
+            }
             before = kept;
             gpu.dispatch(&mut encoder, None);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3606,6 +3760,30 @@ struct Quad {
             );
             uploads.finish(&encoder);
             queue.submit([encoder.finish()]);
+            if mode == DrawMode::Fixed {
+                let counts = read(
+                    device,
+                    queue,
+                    &gpu.counts.buffer,
+                    (STATS + u64::from(gpu.pass_pages)) * 4,
+                );
+                let draws = read(device, queue, &gpu.draws.buffer, gpu.draws.bytes);
+                let mut end = 0;
+                for &(page, first, size) in &gpu.pages {
+                    let count = counts[(STATS + u64::from(page)) as usize];
+                    assert!(count <= size, "frame {frame}, page {page}: within capacity");
+                    let tail = (first + count) as usize * 5;
+                    end = (first + size) as usize * 5;
+                    assert!(
+                        draws[tail..end].iter().all(|&word| word == 0),
+                        "frame {frame}, page {page}: every unused command is zero"
+                    );
+                }
+                assert!(
+                    draws[end..].iter().all(|&word| word == 0),
+                    "frame {frame}: unused allocation and empty frames are zero"
+                );
+            }
             let got = read(device, queue, &pixels, pixels.size());
             let row = width as usize;
             for (p, (got, want)) in got.chunks(4).zip(&expected).enumerate() {
