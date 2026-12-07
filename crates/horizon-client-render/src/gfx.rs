@@ -4187,7 +4187,8 @@ impl Renderer {
             let info = adapter.get_info();
             // Metal's per-section path drops cutout leaves (the canopy above trunks vanishes),
             // and cave culling can drop the listed count below MIN_SECTIONS on a normal view:
-            // so Metal draws vanilla terrain flat at any count.
+            // so Metal draws vanilla terrain flat at any count. The A13 GPU-culling
+            // trial keeps Flat allocated for fallback frames, but tests section draws.
             let min_sections = if flat::is_broken_intel_vulkan(&info)
                 || flat::is_adreno_dx12(&info)
                 || info.backend == wgpu::Backend::Metal
@@ -4299,7 +4300,8 @@ impl Renderer {
                 &device.limits(),
                 multi_draw,
                 flat.as_ref().map(|f| f.min_sections),
-            ),
+            ) && (!gpu_culling::metal_trial(&adapter.get_info())
+                || std::env::var("HORIZON_METAL_GPU_CULLING").as_deref() != Ok("0")),
             flat.is_some(),
         );
         // Not again after the device was lost in one of its frames, until Horizon restarts.
@@ -5029,6 +5031,12 @@ impl Renderer {
     pub fn gpu_culling(&self) -> bool {
         self.gpu_culling.is_some()
     }
+    /// The explicitly enabled A13 compatibility experiment is available. The settings
+    /// migrate to On once; later Off choices and the environment kill switch persist.
+    pub fn metal_gpu_culling_trial(&self) -> bool {
+        gpu_culling::metal_trial(&self.info)
+            && self.gpu_culling_offer == crate::graphics::GpuCullingOffer::Offered
+    }
     /// Whether the last frame GPU culling drew ran its occlusion test.
     pub fn gpu_occluding(&self) -> bool {
         self.gpu_frame && self.gpu_culling.as_ref().is_some_and(|g| g.occluding())
@@ -5070,7 +5078,14 @@ impl Renderer {
             .as_ref()
             .filter(|c| c.early())
             .map(|_| self.output.frame.format);
-        let Some(mut gpu) = gpu_culling::GpuCulling::new(&self.device, test) else {
+        let setup = if self.metal_gpu_culling_trial() {
+            // Metal has ordinary indexed indirect draws, but no GPU-count draws.
+            // This constructor also leaves unsupported early-depth occlusion off.
+            gpu_culling::GpuCulling::new_metal_trial(&self.device)
+        } else {
+            gpu_culling::GpuCulling::new(&self.device, test)
+        };
+        let Some(mut gpu) = setup else {
             // Not offered from now on: its switch greys out.
             self.offer_gpu_culling(crate::graphics::GpuCullingOffer::Unsupported);
             return Err("GPU culling could not be set up on this device".into());
@@ -8265,8 +8280,8 @@ impl Renderer {
         };
         let (mut opaque_draws, mut phase2_opaque) = (0, 0);
         debug_assert!(
-            !(split_solid && gpu_frame),
-            "GPU culling is never offered on Metal"
+            !(split_solid && gpu_frame) || gpu_culling::metal_trial(&self.info),
+            "Metal GPU culling requires the A13 compatibility trial"
         );
         // In a GPU frame the GPU draws the solid quads of the whole sections within the
         // render distance that have records (`SectionGpu::gpu_draws_solid`), and the walk
@@ -8623,10 +8638,17 @@ impl Renderer {
         } else {
             section_draws
         };
-        // GPU culling's draw calls, one per page; its draws come back with its statistics
-        // (`GpuCulling::copy_stats`).
+        // Counted draws use one native call per page; the A13 trial replays every
+        // capacity entry, including zeros. Split opaque/cutout pipelines replay twice,
+        // unless a native material supplies the single solid pipeline.
         if gpu_frame && let Some(gpu) = &self.gpu_culling {
-            section_draw_calls += gpu.draw_calls();
+            let split = split_solid
+                && self
+                    .external
+                    .as_deref()
+                    .and_then(|n| n.terrain_layers())
+                    .is_none();
+            section_draw_calls += gpu.draw_calls() * if split { 2 } else { 1 };
         }
         let debug_depth = frame.debug_lines.len() as u32;
         let debug_opaque = frame
@@ -9266,8 +9288,8 @@ impl Renderer {
         let flat_frame = match &mut self.flat {
             Some(flat)
                 if self.flat_on
-                    // They copy the CPU's lists alone (GPU culling is never offered
-                    // where vanilla frames draw flat).
+                    // They copy only the CPU's lists, which omit GPU-owned sections
+                    // during the A13 compatibility trial too.
                     && !gpu_frame
                     && !self.draws.is_empty()
                     && (listed >= flat.min_sections
@@ -12303,6 +12325,70 @@ mod tests {
         );
         assert_eq!(offer(&dx12, true, false), O::Offered);
         assert_eq!(offer(&dx12, false, true), O::Dx12);
+    }
+
+    #[test]
+    fn metal_a13_gpu_culling_trial_requires_real_indirect_and_compute_support() {
+        use wgpu::{DownlevelFlags as D, Features as F};
+        let mut a13 = adapter(wgpu::DeviceType::IntegratedGpu);
+        a13.name = "Apple A13 GPU".into();
+        a13.backend = wgpu::Backend::Metal;
+        let features = F::INDIRECT_FIRST_INSTANCE;
+        let downlevel = D::COMPUTE_SHADERS | D::INDIRECT_EXECUTION | D::BASE_VERTEX;
+        let limits = wgpu::Limits {
+            max_storage_buffers_per_shader_stage: 8,
+            max_compute_invocations_per_workgroup: 256,
+            max_compute_workgroup_size_x: 256,
+            max_compute_workgroups_per_dimension: 65535,
+            ..Default::default()
+        };
+        let supported = super::gpu_culling::supported;
+        // Real Metal retains Flat at min_sections=0 for CPU fallback frames.
+        // GPU-generated section commands use ordinary indirect draws, without COUNT.
+        for flat in [None, Some(0), Some(super::flat::MIN_SECTIONS), Some(usize::MAX)] {
+            assert!(supported(&a13, features, downlevel, &limits, true, flat));
+        }
+        assert!(!supported(&a13, F::empty(), downlevel, &limits, true, Some(0)));
+        assert!(!supported(&a13, features, downlevel, &limits, false, Some(0)));
+        for missing in [D::COMPUTE_SHADERS, D::INDIRECT_EXECUTION, D::BASE_VERTEX] {
+            assert!(!supported(
+                &a13,
+                features,
+                downlevel & !missing,
+                &limits,
+                true,
+                Some(0),
+            ));
+        }
+        for limited in [
+            wgpu::Limits {
+                max_storage_buffers_per_shader_stage: 7,
+                ..limits.clone()
+            },
+            wgpu::Limits {
+                max_compute_invocations_per_workgroup: 255,
+                ..limits.clone()
+            },
+            wgpu::Limits {
+                max_compute_workgroup_size_x: 255,
+                ..limits.clone()
+            },
+            wgpu::Limits {
+                max_compute_workgroups_per_dimension: 65534,
+                ..limits.clone()
+            },
+        ] {
+            assert!(!supported(&a13, features, downlevel, &limited, true, Some(0)));
+        }
+        let mut other = a13.clone();
+        other.name = "Apple A14 GPU".into();
+        assert!(!supported(&other, features, downlevel, &limits, true, Some(0)));
+        other = a13.clone();
+        other.backend = wgpu::Backend::Vulkan;
+        assert!(!supported(&other, features, downlevel, &limits, true, Some(0)));
+        other = a13;
+        other.device_type = wgpu::DeviceType::Cpu;
+        assert!(!supported(&other, features, downlevel, &limits, true, Some(0)));
     }
 
     /// The pack-flat rule: with Translucent Batching translucent quads have an arena of
