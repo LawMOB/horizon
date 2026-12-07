@@ -39,7 +39,7 @@ use horizon_client::{
     items::ItemStack,
     lan::data::{BIOME_REGISTRY, client_biomes},
     menu::Input,
-    mobs::{Mob, MobType, Who},
+    mobs::{Mob, MobType},
     motion::{MotionWorld, PlayerMotion},
     net::{Event, Session},
     particles::TrackingTarget,
