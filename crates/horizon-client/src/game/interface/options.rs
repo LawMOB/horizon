@@ -606,6 +606,19 @@ impl Game<'_> {
         }
         self.hold_fullbright();
         self.apply_phone_settings();
+        // Try A13 Metal GPU Culling once; its saved marker keeps later player choices.
+        let metal_gpu_culling_trial = self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.metal_gpu_culling_trial());
+        if self
+            .settings
+            .horizon
+            .start_metal_gpu_culling_trial(metal_gpu_culling_trial)
+            && let Some(dir) = Self::options_path().parent()
+        {
+            self.settings.horizon.save(dir);
+        }
         let s = &self.settings;
         if let Some(r) = self.renderer.as_mut() {
             r.set_msaa4x(s.horizon.msaa4x);
