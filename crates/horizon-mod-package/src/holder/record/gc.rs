@@ -22,7 +22,7 @@ impl Cleanup {
     /// Collects recognized bootstrap payloads and their raw captures as complete groups.
     /// Unknown or malformed groups are retained. Never opens a shared registry or upgrades.
     pub fn collect_records(&self) -> io::Result<usize> {
-        let records = match self.data.open_dir_nofollow("run-records") {
+        let records = match self._data.open_dir_nofollow("run-records") {
             Ok(dir) => retained_dir(dir)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e),
@@ -106,7 +106,7 @@ impl Cleanup {
                 || open_directory(&payload.entry.data)
                     .ok()
                     .and_then(|dir| identity(&dir).ok())
-                    != Some(identity(&self.data)?)
+                    != Some(identity(&self._data)?)
                 || !payload.entry.trees.iter().any(|tree| {
                     tree.identity == group_id
                         && open_directory(&tree.path)
