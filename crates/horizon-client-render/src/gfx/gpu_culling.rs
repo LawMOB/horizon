@@ -4,8 +4,10 @@
 //! (`MULTI_DRAW_INDIRECT_COUNT`: DX12, Vulkan 1.2 or
 //! `VK_KHR_draw_indirect_count`). The experimental Metal A13 path instead
 //! submits each page's fixed capacity with `multi_draw_indexed_indirect`,
-//! after clearing every unused command to zero. Walking sections on the CPU, listing a
-//! few draws per section by the sides it shows the eye and grouping them by
+//! after clearing every unused command to zero. It keeps one whole-section
+//! run and separate all/opaque/cutout command streams; grouped Metal meshes
+//! submit each material's contiguous range only. Walking sections on the CPU,
+//! listing a few draws per section by the sides it shows the eye and grouping them by
 //! page costs the render thread time in proportion to the sections in view.
 //!
 //! Every resident section with solid quads has a record here, under an id it
@@ -67,8 +69,9 @@
 //! before a larger mesh uploads), and its base vertex lies in its section's own
 //! range of the page it is drawn from; its first instance is an id below the
 //! table's end, which `origins` holds; and each page's count is clamped to its
-//! region, which `scatter` never writes past. A region has room for `RUNS` draws
-//! of every record of its page, the most a section has, so nothing is clamped.
+//! region, which `scatter` never writes past. Counted regions have room for
+//! `RUNS` draws of every record of their page; fixed regions have one per
+//! record in each command stream, so nothing is clamped.
 use super::{
     Frustum, SectionKey,
     arena::{Arena, try_create},
@@ -78,7 +81,10 @@ use super::{
     submit::Queue,
     upload::Uploads,
 };
-use crate::{graphics::GpuCullingOffer, mesher::Sides};
+use crate::{
+    graphics::GpuCullingOffer,
+    mesher::{Part, Sides},
+};
 use glam::{DVec3, DVec4, Mat4, Vec3};
 use std::{
     cmp::Reverse,
@@ -98,19 +104,24 @@ pub(super) struct Record {
     key: [i32; 4],
     /// The first vertex of its solid quads (a draw's base vertex, an i32: a
     /// page holds fewer vertices), its solid quads (where its last bucket by
-    /// facing side ends), its box (`rounded_box`), then its flags (`FADING`).
+    /// facing side ends), its box (`rounded_box`), then its flags
+    /// (`FADING`, `PART_RANGES`).
     a: [u32; 4],
     /// Where its first six buckets end, in `mesher::Sides` order: +X, +Z, the
     /// other bucket, +Y, -Z, -X (`facing`).
     ends: [u32; 6],
     /// What its buckets facing +X, +Z, +Y, -Z, -X and -Y compare the eye's
-    /// keys with (`facing`).
+    /// keys with (`facing`). With `PART_RANGES`, the otherwise unused first
+    /// key holds the first cutout quad instead.
     keys: [u32; 6],
 }
 
 /// In `Record::a[3]`: the CPU draws the section's solid quads while it fades
 /// (gfx.rs `SectionGpu::gpu_fading`), and the pass leaves it out.
 const FADING: u32 = 1;
+/// In `Record::a[3]`: its all-other bucket holds known contiguous opaque and
+/// cutout parts, with the first cutout quad in `keys[0]`.
+const PART_RANGES: u32 = 2;
 
 impl Record {
     const FREE: Self = Self {
@@ -134,12 +145,19 @@ impl Record {
     /// The record, its solid quads in `sides`' buckets by the side they face,
     /// so that the pass draws the runs of them that can face the eye as the CPU
     /// does (gfx.rs `facing_runs`). A mesh sorted for two passes (Metal's)
-    /// stays drawn whole.
+    /// keeps one whole run, with its material boundary in an unused key.
     pub fn facing(mut self, sides: &Sides) -> Self {
+        self.a[3] &= !PART_RANGES;
+        let quads = self.a[1];
+        self.ends = [0, 0, quads, quads, quads, quads];
+        self.keys = [0; 6];
+        if let Some(end) = sides.opaque_end() {
+            self.a[3] |= PART_RANGES;
+            self.keys[0] = end.min(quads);
+        }
         let Some((ends, t)) = sides.thresholds() else {
             return self;
         };
-        let quads = self.a[1];
         debug_assert_eq!(ends[6], quads, "its buckets hold its solid quads");
         // Within its solid quads whatever its buckets say, so its runs are too.
         self.ends = std::array::from_fn(|b| ends[b].min(quads));
@@ -189,8 +207,8 @@ fn threshold_key(t: f32, positive: bool) -> u32 {
     }
 }
 
-/// The most draws a section has: the runs its buckets that can face the eye
-/// lie in. Two runs are apart by a bucket left out, so 7 buckets hold at most 4.
+/// The most counted draws a section has: the runs its buckets that can face
+/// the eye lie in. Two runs are apart by a bucket left out, so 7 buckets hold at most 4.
 const RUNS: u32 = 4;
 /// Words per id in `runs` (the shader's `RUN_WORDS`): its page, flags and draws,
 /// then each draw's first quad and quads, then its two occlusion stamps.
@@ -272,12 +290,13 @@ struct Params {
     /// Its height in sections, and the level's (the sky band's top section).
     reach_height: i32,
     reach_sections: i32,
-    /// `REACH`, `SKY`, `EYE`, `OCCLUDE`, `PROBE`.
+    /// `REACH`, `SKY`, `EYE`, `OCCLUDE`, `PROBE`, `FIXED`.
     flags: u32,
     /// With `EYE`, where the eye's keys start in `tables`, in words.
     eyes: u32,
     /// With `OCCLUDE`: the frame's stamp (never 0), where the boxes to test
-    /// start in `counts`, in words, 0, 0.
+    /// start in `counts`, in words. With `FIXED`, word 2 is each command
+    /// stream's capacity (all quads, opaque, then cutout); word 3 is 0.
     occl: [u32; 4],
     /// The world pass's view projection, which the test draws its boxes with.
     view_proj: [[f32; 4]; 4],
@@ -315,6 +334,8 @@ const EYE: u32 = 4;
 /// and it tests every box (cull.rs's probe frame).
 const OCCLUDE: u32 = 8;
 const PROBE: u32 = 16;
+/// In `Params::flags`: one whole run per record and separate part streams.
+const FIXED: u32 = 32;
 /// Ids per block (the shader's `BLOCK`), and the workgroup of the passes over ids.
 const WORKGROUP: u32 = 64;
 /// Workgroups along x when there are more (the shader's `ROW`).
@@ -1011,7 +1032,8 @@ impl BoxTest {
 }
 
 /// How a page's compacted commands are submitted. Fixed draws every slot of
-/// its region, so commands not written by scatter must stay completely zero.
+/// its selected all/opaque/cutout stream, so commands not written by scatter
+/// must stay completely zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DrawMode {
     Counted,
@@ -1048,13 +1070,15 @@ pub(super) struct GpuCulling {
     /// is: gfx.rs `mark_fades` takes both beside the renderer's sections.
     pub fades: Fades,
     /// This frame's pages with records: (page, first draw of its region, the
-    /// region's size).
+    /// region's size within one command stream).
     pages: Vec<(u32, u32, u32)>,
     /// This frame's ids to test, records to `apply`, and pages the counts
     /// cover (at least one).
     ids: u32,
     n_updates: u32,
     pass_pages: u32,
+    /// Commands per stream in fixed mode: all quads, opaque, then cutout.
+    stream_draws: u32,
     /// This frame's updates and table words, kept for their room.
     scratch: Vec<Update>,
     words: Vec<u32>,
@@ -1087,7 +1111,9 @@ impl GpuCulling {
     /// Metal has no supported early-depth box test, so it never creates one.
     pub fn new_metal_trial(device: &wgpu::Device) -> Option<Self> {
         let gpu = Self::new_with_mode(device, None, DrawMode::Fixed)?;
-        log::info!("Horizon renderer: experimental Metal A13 fixed-capacity GPU culling");
+        log::info!(
+            "Horizon renderer: experimental Metal A13 fixed-capacity GPU culling v2 (split ranges)"
+        );
         Some(gpu)
     }
 
@@ -1235,6 +1261,7 @@ impl GpuCulling {
             ids: 0,
             n_updates: 0,
             pass_pages: 1,
+            stream_draws: 0,
             scratch: Vec::new(),
             words: Vec::new(),
             readbacks,
@@ -1311,8 +1338,14 @@ impl GpuCulling {
         let planes = tables(input, &mut self.words);
         let regions = self.words.len() as u32;
         let pass_pages = self.records.page_sections.len().max(1) as u32;
-        // A region has room for every draw of every record on its page.
-        let total = RUNS * self.records.page_sections.iter().sum::<u32>();
+        // Fixed mode keeps one whole run per record, in three streams: all
+        // quads, opaque, then cutout. Counted mode keeps its facing runs.
+        let runs = match self.mode {
+            DrawMode::Counted => RUNS,
+            DrawMode::Fixed => 1,
+        };
+        let total = runs * self.records.page_sections.iter().sum::<u32>();
+        let streams = if self.mode == DrawMode::Fixed { 3 } else { 1 };
         // The statistics, each page's count in both phases, each block's per
         // page in both phases, then where the test exists the boxes to test.
         let blocks = u64::from(ids.div_ceil(WORKGROUP));
@@ -1327,7 +1360,7 @@ impl GpuCulling {
             (&mut self.origins, u64::from(ids) * 16),
             (&mut self.tables, u64::from(regions + 2 * pass_pages) * 4),
             (&mut self.counts, count_words * 4),
-            (&mut self.draws, u64::from(total.max(1)) * 20),
+            (&mut self.draws, (u64::from(total) * streams).max(1) * 20),
         ] {
             if buffer.reserve(device, bytes)? {
                 self.group = None;
@@ -1390,7 +1423,7 @@ impl GpuCulling {
         self.records.all_dirty = false;
         let (sizes, mut first) = (&self.records.page_sections, 0);
         for page in 0..pass_pages {
-            let size = RUNS * sizes.get(page as usize).copied().unwrap_or(0);
+            let size = runs * sizes.get(page as usize).copied().unwrap_or(0);
             self.words.extend([first, size]);
             if size > 0 {
                 self.pages.push((page, first, size));
@@ -1408,11 +1441,19 @@ impl GpuCulling {
             updates: self.scratch.len() as u32,
             pages: pass_pages,
             regions,
-            occl: [self.stamp, tests_at as u32, 0, 0],
+            occl: [
+                self.stamp,
+                tests_at as u32,
+                if self.mode == DrawMode::Fixed { total } else { 0 },
+                0,
+            ],
             view_proj: input.view_proj.to_cols_array_2d(),
             ..params
         };
         params.flags |= occl;
+        if self.mode == DrawMode::Fixed {
+            params.flags |= FIXED;
+        }
         if let Some(r) = &input.reach {
             if self.reach_generation != Some(r.generation) {
                 // Through the belt: a search lands every few frames while the
@@ -1452,6 +1493,7 @@ impl GpuCulling {
         self.ids = ids;
         self.n_updates = params.updates;
         self.pass_pages = pass_pages;
+        self.stream_draws = total;
         Some(Prepared::Gpu)
     }
 
@@ -1500,23 +1542,21 @@ impl GpuCulling {
         let (mut apply, mut cull) = (step(group, apply, updates), step(group, cull, rows));
         let pages = [self.pass_pages, 1];
         let (mut scan, mut scatter) = (step(group, scan, pages), step(group, scatter, rows));
-        compute_parts(
-            encoder,
-            timing,
-            "GPU culling",
-            &mut [
-                ("apply", &mut apply),
-                ("cull", &mut cull),
-                ("scan", &mut scan),
-                ("scatter", &mut scatter),
-            ],
-        );
+        let mut parts: [super::pack_timing::Part<'_>; 4] = [
+            ("apply", &mut apply),
+            ("cull", &mut cull),
+            ("scan", &mut scan),
+            ("scatter", &mut scatter),
+        ];
+        let first = usize::from(self.n_updates == 0);
+        compute_parts(encoder, timing, "GPU culling", &mut parts[first..]);
     }
 
     /// The kept sections' solid draws, a multi-draw per page, with the quad
     /// indices bound. Leaves the origins at vertex slot 1. `group`: the page's group 1 for
     /// pipelines that read the page themselves (`Flat::page_group`), else none.
     /// `phase`: 0, or 1 after `compact` in a frame that occludes.
+    #[cfg(test)]
     pub fn draw<'a>(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -1524,6 +1564,20 @@ impl GpuCulling {
         group: impl Fn(u32) -> Option<&'a wgpu::BindGroup>,
         phase: u64,
         looks: Option<&super::looks::LookGroups>,
+    ) {
+        self.draw_part(pass, arena, group, phase, looks, Part::All);
+    }
+
+    /// `draw` for one solid pass. Only fixed mode has separate part streams;
+    /// counted draws retain their original facing runs.
+    pub fn draw_part<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        arena: &Arena,
+        group: impl Fn(u32) -> Option<&'a wgpu::BindGroup>,
+        phase: u64,
+        looks: Option<&super::looks::LookGroups>,
+        part: Part,
     ) {
         if self.pages.is_empty() {
             return;
@@ -1545,11 +1599,15 @@ impl GpuCulling {
                     (STATS + phase * u64::from(self.pass_pages) + u64::from(page)) * 4,
                     size,
                 ),
-                DrawMode::Fixed => pass.multi_draw_indexed_indirect(
-                    &self.draws.buffer,
-                    u64::from(first) * 20,
-                    size,
-                ),
+                DrawMode::Fixed => {
+                    let stream = match part {
+                        Part::All => 0,
+                        Part::Opaque => 1,
+                        Part::Cutout => 2,
+                    };
+                    let first = u64::from(first) + u64::from(self.stream_draws) * stream;
+                    pass.multi_draw_indexed_indirect(&self.draws.buffer, first * 20, size);
+                }
             }
         }
     }
@@ -2267,6 +2325,8 @@ mod tests {
             ("REACH", u64::from(REACH)),
             ("SKY", u64::from(SKY)),
             ("FADING", u64::from(FADING)),
+            ("PART_RANGES", u64::from(PART_RANGES)),
+            ("FIXED", u64::from(FIXED)),
             ("EYE", u64::from(EYE)),
             ("RUN_WORDS", RUN_WORDS),
         ] {
@@ -3462,8 +3522,9 @@ mod tests {
     }
 
     /// Fixed-capacity draws preserve each section's base vertex and first
-    /// instance, clear removed commands and sparse page tails, then draw
-    /// nothing when every live section is culled or every record is removed.
+    /// instance in all/opaque/cutout streams, exclude the other material
+    /// before vertex work, and clear empty parts, removals and sparse tails.
+    /// Culled, fading and removed sections draw nothing in every stream.
     /// Includes Metal, which the counted tests' adapter list does not request.
     #[test]
     fn fixed_capacity_draws_clear_unused_commands_and_keep_origins() {
@@ -3574,9 +3635,33 @@ struct Quad {
             queue.write_buffer(arena.buffer(page), start * stride, bytes);
             let near = |rng: &mut Rng| rng.range(-radius, radius);
             let key = (near(&mut rng), rng.range(0, levels - 1), near(&mut rng));
-            let sides = sides_of(&mut shapes, quads);
+            let sides = if mode == DrawMode::Fixed {
+                match i % 4 {
+                    0 => Sides::unsorted(quads),
+                    1 => sides_of(&mut shapes, quads),
+                    _ => {
+                        let opaque = match (i / 4) % 3 {
+                            0 => 0,
+                            1 => quads,
+                            _ => quads / 2,
+                        };
+                        let ends = std::array::from_fn(|n| {
+                            if n < 7 {
+                                opaque * (n as u32 + 1) / 7
+                            } else {
+                                opaque + (quads - opaque) * (n as u32 - 6) / 7
+                            }
+                        });
+                        Sides::from_parts(ends, true, true, [8.0; 7])
+                    }
+                }
+            } else {
+                sides_of(&mut shapes, quads)
+            };
             let record = Record::new(key, page, start, quads, rounded_box(bounds(&mut rng)));
-            let record = record.facing(&sides);
+            let record = record
+                .facing(&sides)
+                .fading(mode == DrawMode::Fixed && i % 17 == 0);
             gpu.records.insert(record);
             sections.push((key, sides, record));
         }
@@ -3634,9 +3719,14 @@ struct Quad {
             view_formats: &[],
         });
         let view = target.create_view(&Default::default());
+        let parts: &[Part] = match mode {
+            DrawMode::Counted => &[Part::All],
+            DrawMode::Fixed => &[Part::All, Part::Opaque, Part::Cutout],
+        };
+        let image_bytes = u64::from(width * height) * 16;
         let pixels = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(width * height) * 16,
+            size: image_bytes * parts.len() as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -3701,7 +3791,7 @@ struct Quad {
             assert!(!gpu.occluding(), "the origin test has no occlusion pipeline");
             let mut params = tables(&input, &mut words).expect("the planes fit");
             params.pages = gpu.pass_pages;
-            let mut expected = vec![[0; 4]; (width * height) as usize];
+            let mut expected = vec![vec![[0; 4]; (width * height) as usize]; parts.len()];
             let (mut kept, mut hidden) = (0, 0);
             for (i, &(key, sides, record)) in sections.iter().enumerate() {
                 if keeps(&params, &words, &record) {
@@ -3709,11 +3799,36 @@ struct Quad {
                     let instance = super::super::section_instance(origin.to_array(), 0, 1.0);
                     let at = i / 16 * width as usize + 4 * (i % 16);
                     hidden += sides.quads();
-                    super::super::facing_runs(&sides, eye, origin.to_array(), |first, count| {
-                        let first = at + first as usize;
-                        expected[first..first + count as usize].fill(instance.map(f32::to_bits));
-                        hidden -= count;
-                    });
+                    let facing_eye = if mode == DrawMode::Fixed { None } else { eye };
+                    super::super::facing_runs(
+                        &sides,
+                        facing_eye,
+                        origin.to_array(),
+                        |first, count| {
+                            let first = at + first as usize;
+                            expected[0][first..first + count as usize]
+                                .fill(instance.map(f32::to_bits));
+                            hidden -= count;
+                        },
+                    );
+                    if mode == DrawMode::Fixed {
+                        // The fixture's shader never filters by material: each
+                        // pixel proves which quads reached the vertex stage.
+                        for (bank, &part) in parts.iter().enumerate().skip(1) {
+                            let mut draw = |first: u32, count: u32| {
+                                let first = at + first as usize;
+                                expected[bank][first..first + count as usize]
+                                    .fill(instance.map(f32::to_bits));
+                            };
+                            if sides.is_grouped() {
+                                sides.every(part, &mut draw);
+                            } else {
+                                // Interleaved or unknown parts retain the whole
+                                // run for the terrain shader's conservative guard.
+                                draw(0, sides.quads());
+                            }
+                        }
+                    }
                     kept += 1;
                 }
             }
@@ -3721,7 +3836,7 @@ struct Quad {
                 assert!(kept > 0 && kept < before, "frame {frame}: {kept} kept");
                 assert_eq!(
                     hidden > 0,
-                    eye.is_some(),
+                    mode == DrawMode::Counted && eye.is_some(),
                     "frame {frame}: {hidden} quads turned away"
                 );
             } else {
@@ -3729,35 +3844,41 @@ struct Quad {
             }
             before = kept;
             gpu.dispatch(&mut encoder, None);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+            for (bank, &part) in parts.iter().enumerate() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                if part == Part::All {
+                    gpu.draw(&mut pass, &arena, |_| None, 0, None);
+                } else {
+                    gpu.draw_part(&mut pass, &arena, |_| None, 0, None, part);
+                }
+                drop(pass);
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &pixels,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: image_bytes * bank as u64,
+                            bytes_per_row: Some(width * 16),
+                            rows_per_image: None,
+                        },
                     },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-            gpu.draw(&mut pass, &arena, |_| None, 0, None);
-            drop(pass);
-            encoder.copy_texture_to_buffer(
-                target.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &pixels,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(width * 16),
-                        rows_per_image: None,
-                    },
-                },
-                target.size(),
-            );
+                    target.size(),
+                );
+            }
             uploads.finish(&encoder);
             queue.submit([encoder.finish()]);
             if mode == DrawMode::Fixed {
@@ -3768,17 +3889,45 @@ struct Quad {
                     (STATS + u64::from(gpu.pass_pages)) * 4,
                 );
                 let draws = read(device, queue, &gpu.draws.buffer, gpu.draws.bytes);
-                let mut end = 0;
-                for &(page, first, size) in &gpu.pages {
-                    let count = counts[(STATS + u64::from(page)) as usize];
-                    assert!(count <= size, "frame {frame}, page {page}: within capacity");
-                    let tail = (first + count) as usize * 5;
-                    end = (first + size) as usize * 5;
-                    assert!(
-                        draws[tail..end].iter().all(|&word| word == 0),
-                        "frame {frame}, page {page}: every unused command is zero"
-                    );
+                for bank in 0..3 {
+                    let offset = bank * gpu.stream_draws;
+                    for &(page, first, size) in &gpu.pages {
+                        let count = counts[(STATS + u64::from(page)) as usize];
+                        assert!(count <= size, "frame {frame}, page {page}: within capacity");
+                        let tail = (offset + first + count) as usize * 5;
+                        let end = (offset + first + size) as usize * 5;
+                        assert!(
+                            draws[tail..end].iter().all(|&word| word == 0),
+                            "frame {frame}, bank {bank}, page {page}: unused commands are zero"
+                        );
+                        for command in draws[(offset + first) as usize * 5..tail].chunks_exact(5) {
+                            if command[0] == 0 {
+                                assert_eq!(command, [0; 5], "an empty part is completely zero");
+                                continue;
+                            }
+                            let id = command[4] as usize;
+                            let (_, sides, record) = sections[id];
+                            let split = sides.opaque_end();
+                            let (part_first, part_quads) = match (bank, split) {
+                                (1, Some(end)) => (0, end),
+                                (2, Some(end)) => (end, sides.quads() - end),
+                                _ => (0, sides.quads()),
+                            };
+                            assert_eq!(
+                                command,
+                                [
+                                    part_quads * 6,
+                                    1,
+                                    0,
+                                    record.a[0] + part_first * 4,
+                                    id as u32,
+                                ],
+                                "frame {frame}, bank {bank}, section {id}: exact range and origin"
+                            );
+                        }
+                    }
                 }
+                let end = gpu.stream_draws as usize * 3 * 5;
                 assert!(
                     draws[end..].iter().all(|&word| word == 0),
                     "frame {frame}: unused allocation and empty frames are zero"
@@ -3786,10 +3935,82 @@ struct Quad {
             }
             let got = read(device, queue, &pixels, pixels.size());
             let row = width as usize;
-            for (p, (got, want)) in got.chunks(4).zip(&expected).enumerate() {
-                let (i, q) = (p / row * 16 + p % row / 4, p % 4);
-                assert_eq!(got, want, "frame {frame}, section {i}, quad {q}");
+            for (bank, (got, expected)) in got
+                .chunks_exact((width * height * 4) as usize)
+                .zip(&expected)
+                .enumerate()
+            {
+                for (p, (got, want)) in got.chunks(4).zip(expected).enumerate() {
+                    let (i, q) = (p / row * 16 + p % row / 4, p % 4);
+                    assert_eq!(
+                        got, want,
+                        "frame {frame}, bank {bank}, section {i}, quad {q}"
+                    );
+                }
             }
+        }
+        if mode == DrawMode::Fixed {
+            // Packed vertices use sentinel base indices, so inspect commands
+            // without sending them to this fixture's unpacked vertex layout.
+            // One unknown record was previously grouped, exercising metadata
+            // removal when a section is rebuilt from an older unsorted mesh.
+            let sides = Sides::from_parts(
+                [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3],
+                true,
+                true,
+                [8.0; 7],
+            );
+            let near = crate::mesher::packed::PACKED_BASE + 4 * 7;
+            let far = crate::lod::packed::FAR_BASE + 4 * 11;
+            let records = [
+                Record::new((0, 0, 0), 0, u64::from(near), 3, UNBOUNDED).facing(&sides),
+                Record::new((1, 0, 0), 3, u64::from(far), 3, UNBOUNDED)
+                    .facing(&sides)
+                    .facing(&Sides::unsorted(3)),
+                Record::new((2, 0, 0), 1, u64::from(near + 64), 3, UNBOUNDED)
+                    .facing(&sides)
+                    .fading(true),
+            ];
+            for record in records {
+                gpu.records.insert(record);
+            }
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let input = inputs(DVec3::ZERO, radius, &all);
+            assert_eq!(
+                gpu.prepare(device, queue, &mut uploads, &mut encoder, &input, None),
+                Prepared::Gpu
+            );
+            gpu.dispatch(&mut encoder, None);
+            uploads.finish(&encoder);
+            queue.submit([encoder.finish()]);
+            let draws = read(device, queue, &gpu.draws.buffer, gpu.draws.bytes);
+            let mut expected = vec![0; draws.len()];
+            for (id, record) in records[..2].iter().enumerate() {
+                let &(_, first, _) = gpu
+                    .pages
+                    .iter()
+                    .find(|&&(page, _, _)| page == record.key[3] as u32)
+                    .expect("the packed record's page");
+                for bank in 0..3 {
+                    let (first_quad, quads) = match (id, bank) {
+                        (0, 1) => (0, 1),
+                        (0, 2) => (1, 2),
+                        _ => (0, 3),
+                    };
+                    let at = (first + bank * gpu.stream_draws) as usize * 5;
+                    expected[at..at + 5].copy_from_slice(&[
+                        quads * 6,
+                        1,
+                        0,
+                        record.a[0] + first_quad * 4,
+                        id as u32,
+                    ]);
+                }
+            }
+            assert_eq!(
+                draws, expected,
+                "packed parts keep bases, ids and fading holes"
+            );
         }
     }
 }
