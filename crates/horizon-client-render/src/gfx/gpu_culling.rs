@@ -1471,7 +1471,7 @@ impl GpuCulling {
         // are written before they are read.
         let cleared = if self.occluding { tests_at } else { phase1_end };
         encoder.clear_buffer(&self.counts.buffer, 0, Some(cleared * 4));
-        self.clear_draws(encoder);
+        self.clear_draws(encoder, total);
         if let Some(t) = timing {
             t.encoder_end(encoder, uploading);
         }
@@ -1497,11 +1497,15 @@ impl GpuCulling {
         Some(Prepared::Gpu)
     }
 
-    /// Fixed submission reads the whole capacity, including a previous frame's
-    /// longer regions. Clear the allocation, even when this frame has no ids.
-    fn clear_draws(&self, encoder: &mut wgpu::CommandEncoder) {
-        if self.mode == DrawMode::Fixed {
-            encoder.clear_buffer(&self.draws.buffer, 0, None);
+    /// Fixed submission reads the current regions in all three streams. Tails
+    /// outside them are never submitted, and are cleared if they return to use.
+    fn clear_draws(&self, encoder: &mut wgpu::CommandEncoder, stream_draws: u32) {
+        if self.mode == DrawMode::Fixed && stream_draws > 0 {
+            encoder.clear_buffer(
+                &self.draws.buffer,
+                0,
+                Some(u64::from(stream_draws) * 3 * 20),
+            );
         }
     }
 
@@ -1659,7 +1663,7 @@ impl GpuCulling {
             return;
         }
         // Phase 2 reuses phase 1's regions, often with fewer commands.
-        self.clear_draws(encoder);
+        self.clear_draws(encoder, self.stream_draws);
         let [count2, scan2, scatter2] = &test.phase2;
         let blocks = self.ids.div_ceil(WORKGROUP);
         let rows = [blocks.min(ROW), blocks.div_ceil(ROW)];
@@ -3523,8 +3527,10 @@ mod tests {
 
     /// Fixed-capacity draws preserve each section's base vertex and first
     /// instance in all/opaque/cutout streams, exclude the other material
-    /// before vertex work, and clear empty parts, removals and sparse tails.
-    /// Culled, fading and removed sections draw nothing in every stream.
+    /// before vertex work, and clear empty parts, removals and sparse tails
+    /// within the submitted streams, including after they shrink and regrow.
+    /// Culled, fading and removed sections draw nothing in every stream; an
+    /// unused allocation tail can hold stale words without being submitted.
     /// Includes Metal, which the counted tests' adapter list does not request.
     #[test]
     fn fixed_capacity_draws_clear_unused_commands_and_keep_origins() {
@@ -3749,8 +3755,13 @@ struct Quad {
             (DVec3::new(2.75, -3.5, 13.875), &ahead, Some(eye)),
         ];
         if mode == DrawMode::Fixed {
-            frames.extend([(DVec3::ZERO, &none, None), (DVec3::ZERO, &all, None)]);
+            frames.extend([
+                (DVec3::ZERO, &none, None),
+                (DVec3::ZERO, &all, None),
+                (DVec3::new(2.75, -3.5, 13.875), &ahead, Some(eye)),
+            ]);
         }
+        let saved_records: Vec<_> = sections.iter().map(|section| section.2).collect();
         let (mut words, mut before) = (Vec::new(), usize::MAX);
         for (frame, (camera, frustum, eye)) in frames.into_iter().enumerate() {
             if frame == 1 {
@@ -3768,10 +3779,15 @@ struct Quad {
                 for section in &mut sections {
                     section.2 = Record::FREE;
                 }
-                // No ids must still clear the entire allocation, even when
-                // dispatch and draw will both return without issuing work.
+                // No ids submit no commands. Poison the old allocation: it
+                // stays unused now, and returning streams must clear it.
                 let stale = vec![u32::MAX; gpu.draws.bytes as usize / 4];
                 queue.write_buffer(&gpu.draws.buffer, 0, bytemuck::cast_slice(&stale));
+            } else if frame == 4 {
+                for (id, section) in sections.iter_mut().enumerate() {
+                    section.2 = saved_records[id];
+                    assert_eq!(gpu.records.insert(section.2), id as u32);
+                }
             }
             let mut encoder = device.create_command_encoder(&Default::default());
             let input = FrameInputs {
@@ -3839,8 +3855,10 @@ struct Quad {
                     mode == DrawMode::Counted && eye.is_some(),
                     "frame {frame}: {hidden} quads turned away"
                 );
-            } else {
+            } else if frame < 4 {
                 assert_eq!(kept, 0, "frame {frame}: all pixels must stay clear");
+            } else {
+                assert!(kept > 0, "the returning streams draw their visible sections");
             }
             before = kept;
             gpu.dispatch(&mut encoder, None);
@@ -3927,11 +3945,13 @@ struct Quad {
                         }
                     }
                 }
-                let end = gpu.stream_draws as usize * 3 * 5;
-                assert!(
-                    draws[end..].iter().all(|&word| word == 0),
-                    "frame {frame}: unused allocation and empty frames are zero"
-                );
+                if frame >= 3 {
+                    let end = gpu.stream_draws as usize * 3 * 5;
+                    assert!(
+                        draws[end..].iter().all(|&word| word == u32::MAX),
+                        "frame {frame}: unused allocation tails are left untouched"
+                    );
+                }
             }
             let got = read(device, queue, &pixels, pixels.size());
             let row = width as usize;
@@ -3954,6 +3974,7 @@ struct Quad {
             // without sending them to this fixture's unpacked vertex layout.
             // One unknown record was previously grouped, exercising metadata
             // removal when a section is rebuilt from an older unsorted mesh.
+            gpu.records.clear();
             let sides = Sides::from_parts(
                 [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 3, 3, 3, 3],
                 true,
@@ -3983,7 +4004,12 @@ struct Quad {
             gpu.dispatch(&mut encoder, None);
             uploads.finish(&encoder);
             queue.submit([encoder.finish()]);
-            let draws = read(device, queue, &gpu.draws.buffer, gpu.draws.bytes);
+            let draws = read(
+                device,
+                queue,
+                &gpu.draws.buffer,
+                u64::from(gpu.stream_draws) * 3 * 20,
+            );
             let mut expected = vec![0; draws.len()];
             for (id, record) in records[..2].iter().enumerate() {
                 let &(_, first, _) = gpu
