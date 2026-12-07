@@ -342,6 +342,23 @@ fn translucent_batchable(info: &wgpu::AdapterInfo, multi_draw: bool) -> bool {
     multi_draw && info.backend != wgpu::Backend::Gl
 }
 
+/// Fixed-capacity Metal replay regresses terrain rendering on A13. Keep it as
+/// an explicit diagnostic opt-in, even when an older build saved GPU Culling On.
+/// Native counted paths on other adapters keep their existing capability policy.
+fn gpu_culling_allowed(info: &wgpu::AdapterInfo, metal_trial: Option<&str>) -> bool {
+    !gpu_culling::metal_trial(info) || metal_trial == Some("1")
+}
+
+/// Which GPU command range this solid pipeline consumes. A native material uses
+/// the whole mesh; Metal's own split pipelines consume disjoint mesh parts.
+fn gpu_culling_part(split_solid: bool, material: bool, pass: usize) -> Quads {
+    match (split_solid && !material, pass) {
+        (true, 0) => Quads::Opaque,
+        (true, 1) => Quads::Cutout,
+        _ => Quads::All,
+    }
+}
+
 /// The vertices flat draws bind for a call's page key: a page of the section arena, or of
 /// the translucent arena up to its last range in use (`flat::TRANSLUCENT_KEYS`).
 fn flat_vertices<'a>(
@@ -4291,6 +4308,15 @@ impl Renderer {
         let batchable = translucent_batchable(&adapter.get_info(), multi_draw);
         crate::graphics::offer_translucent_batching(batchable);
         let translucent_batching = batchable && translucent_batching;
+        let allow_gpu_culling = gpu_culling_allowed(
+            &adapter.get_info(),
+            std::env::var("HORIZON_METAL_GPU_CULLING").ok().as_deref(),
+        );
+        if gpu_culling::metal_trial(&adapter.get_info()) && !allow_gpu_culling {
+            log::info!(
+                "Horizon renderer: Metal A13 fixed-capacity GPU culling trial disabled by default; retaining normal terrain path (HORIZON_METAL_GPU_CULLING=1 opts in)"
+            );
+        }
         let gpu_culling_offer = gpu_culling::offer(
             &adapter.get_info(),
             gpu_culling::supported(
@@ -4300,8 +4326,7 @@ impl Renderer {
                 &device.limits(),
                 multi_draw,
                 flat.as_ref().map(|f| f.min_sections),
-            ) && (!gpu_culling::metal_trial(&adapter.get_info())
-                || std::env::var("HORIZON_METAL_GPU_CULLING").as_deref() != Ok("0")),
+            ) && allow_gpu_culling,
             flat.is_some(),
         );
         // Not again after the device was lost in one of its frames, until Horizon restarts.
@@ -5031,8 +5056,8 @@ impl Renderer {
     pub fn gpu_culling(&self) -> bool {
         self.gpu_culling.is_some()
     }
-    /// The explicitly enabled A13 compatibility experiment is available. The settings
-    /// migrate to On once; later Off choices and the environment kill switch persist.
+    /// The diagnostic A13 compatibility experiment was explicitly opted into and is
+    /// available. Without that opt-in, even a saved On leaves the normal terrain path.
     pub fn metal_gpu_culling_trial(&self) -> bool {
         gpu_culling::metal_trial(&self.info)
             && self.gpu_culling_offer == crate::graphics::GpuCullingOffer::Offered
@@ -10207,16 +10232,17 @@ impl Renderer {
                                     .then(|| self.flat.as_ref()?.page_group(page))
                                     .flatten()
                             };
-                            for (pipeline, draws, _) in passes {
+                            for (part, (pipeline, draws, _)) in passes.iter().enumerate() {
                                 pass.set_pipeline(pipeline);
                                 // GPU culling's draws first, all within the render distance.
                                 if let Some(gpu) = gpu {
-                                    gpu.draw(
+                                    gpu.draw_part(
                                         &mut pass,
                                         &self.arena,
                                         page_group,
                                         0,
                                         self.look_groups.as_ref(),
+                                        gpu_culling_part(split_solid, material.is_some(), part),
                                     );
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                 }
@@ -10262,14 +10288,15 @@ impl Renderer {
                                     wgpu::IndexFormat::Uint32,
                                 );
                                 pass.stage(self.own_timing.as_mut(), "solid terrain phase 2");
-                                for (pipeline, draws, _) in passes {
+                                for (part, (pipeline, draws, _)) in passes.iter().enumerate() {
                                     pass.set_pipeline(pipeline);
-                                    gpu.draw(
+                                    gpu.draw_part(
                                         &mut pass,
                                         &self.arena,
                                         page_group,
                                         1,
                                         self.look_groups.as_ref(),
+                                        gpu_culling_part(split_solid, material.is_some(), part),
                                     );
                                     pass.set_vertex_buffer(1, self.instances.slice(..));
                                     self.draw_sections_from(
@@ -12254,6 +12281,55 @@ mod tests {
         assert!(batchable(&metal, true));
         assert!(!batchable(&vulkan, false));
         assert!(!batchable(&gl, true));
+    }
+
+    #[test]
+    fn metal_a13_fixed_culling_requires_explicit_opt_in_even_with_saved_on() {
+        let mut a13 = adapter(wgpu::DeviceType::IntegratedGpu);
+        a13.name = "Apple A13 GPU".into();
+        a13.backend = wgpu::Backend::Metal;
+        let saved = crate::graphics::Graphics::parse(
+            "gpuCulling:true\nmetalGpuCullingTrialApplied:true\n",
+        );
+        assert_eq!(saved.gpu_culling, crate::graphics::GpuCullingMode::On);
+        let allowed = super::gpu_culling_allowed;
+        for value in [
+            None,
+            Some("0"),
+            Some(""),
+            Some("auto"),
+            Some("true"),
+            Some("all"),
+        ] {
+            assert!(
+                !allowed(&a13, value),
+                "{value:?}: saved On cannot bypass the gate"
+            );
+        }
+        assert!(allowed(&a13, Some("1")));
+        // Other adapters still use their preceding supported()/offer() checks.
+        let vulkan = adapter(wgpu::DeviceType::DiscreteGpu);
+        let mut other_metal = a13;
+        other_metal.name = "Apple A14 GPU".into();
+        for info in [&vulkan, &other_metal] {
+            for value in [None, Some("0"), Some("1")] {
+                assert!(allowed(info, value));
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_culling_uses_disjoint_parts_only_for_engine_split_pipelines() {
+        use crate::mesher::Part;
+        let part = super::gpu_culling_part;
+        assert_eq!(part(true, false, 0), Part::Opaque);
+        assert_eq!(part(true, false, 1), Part::Cutout);
+        for split in [false, true] {
+            for pass in 0..2 {
+                assert_eq!(part(split, true, pass), Part::All);
+            }
+        }
+        assert_eq!(part(false, false, 0), Part::All);
     }
 
     /// GPU culling is offered where the device draws counts the GPU wrote and runs compute
