@@ -100,11 +100,13 @@ pub(super) struct ModelRun {
 }
 
 /// A special layer must not move an otherwise ordinary crowd to the general
-/// shader. Highly interleaved layers retain the original single-draw path.
+/// shader. Cull-state fragmentation first returns to shader culling; highly
+/// interleaved shader families retain the original single-draw path.
 #[derive(Default)]
 pub(super) struct ModelRuns {
     runs: Vec<ModelRun>,
     vertices: u32,
+    shader_only: bool,
     fallback: bool,
 }
 
@@ -114,6 +116,7 @@ impl ModelRuns {
     pub(super) fn clear(&mut self) {
         self.runs.clear();
         self.vertices = 0;
+        self.shader_only = false;
         self.fallback = false;
     }
 
@@ -135,12 +138,36 @@ impl ModelRuns {
         if count == 0 {
             return;
         }
-        let cull = model && cull;
+        let cull = model && cull && !self.shader_only;
         let first = self.vertices;
         self.vertices += count;
         if self.fallback {
             return;
         }
+        if self.runs.len() == Self::LIMIT
+            && !self.shader_only
+            && self
+                .runs
+                .last()
+                .is_some_and(|last| last.model != model || last.cull != cull)
+        {
+            // Hardware culling is optional: the shaders still discard the same
+            // tagged back faces. Reclaim cull-only splits before giving up the
+            // ordinary model shader, without changing a vertex's draw order.
+            self.shader_only = true;
+            let mut kept = 0;
+            for index in 0..self.runs.len() {
+                let run = self.runs[index];
+                if kept > 0 && self.runs[kept - 1].model == run.model {
+                    self.runs[kept - 1].count += run.count;
+                } else {
+                    self.runs[kept] = ModelRun { cull: false, ..run };
+                    kept += 1;
+                }
+            }
+            self.runs.truncate(kept);
+        }
+        let cull = cull && !self.shader_only;
         if let Some(last) = self.runs.last_mut()
             && last.model == model
             && last.cull == cull
@@ -595,17 +622,25 @@ mod tests {
         assert_eq!(combined.get().unwrap()[0], run(0, 8, true));
         assert!(!combined.get().unwrap()[1].cull);
 
-        // Cull changes alone can exhaust the bounded storage before a general
-        // overlay appears. The fallback must still select the general shader.
+        // Cull changes alone must not spend the shader-family run budget before
+        // a general overlay appears.
         let mut cull_fragmented: Vec<_> = (0..ModelRuns::LIMIT + 2)
             .flat_map(|i| if i.is_multiple_of(2) { quad(0) } else { mixed_cull })
             .collect();
         batch.update(&cull_fragmented, &[], &[], &[], false);
-        assert!(batch.model_runs.get().is_none());
-        assert!(batch.model_only, "cull-only fallback retains the model shader");
+        let vertices = cull_fragmented.len() as u32;
+        let model_run = ModelRun {
+            cull: false,
+            ..run(0, vertices, true)
+        };
+        assert_eq!(batch.model_runs.get().unwrap(), &[model_run]);
+        assert!(batch.model_only, "cull-only splits retain the model shader");
         cull_fragmented.extend(quad(36));
         batch.update(&cull_fragmented, &[], &[], &[], false);
-        assert!(batch.model_runs.get().is_none());
+        assert_eq!(
+            batch.model_runs.get().unwrap(),
+            &[model_run, run(vertices, 4, false)],
+        );
         assert!(!batch.model_only);
         assert_eq!(batch.model_runs.vertices(), cull_fragmented.len() as u32);
 
@@ -622,6 +657,54 @@ mod tests {
         assert_eq!(combined.vertices(), 8 + fragmented.len() as u32);
         batch.update(&quad(0), &[], &[], &[], false);
         assert_eq!(batch.model_runs.get().unwrap(), &[run(0, 4, true)]);
+    }
+
+    #[test]
+    fn cull_run_limit_degrades_once_and_append_keeps_shader_boundaries() {
+        let mut runs = ModelRuns::default();
+        for index in 0..ModelRuns::LIMIT {
+            runs.push(4, true, index.is_multiple_of(2));
+        }
+        let boundary = ModelRuns::LIMIT as u32 * 4;
+        assert_eq!(runs.vertices(), boundary);
+        assert_eq!(runs.get().unwrap().len(), ModelRuns::LIMIT);
+        assert!(runs.get().unwrap()[0].cull);
+        assert!(!runs.get().unwrap().last().unwrap().cull);
+
+        let mut suffix = ModelRuns::default();
+        suffix.push(8, true, true);
+        suffix.push(4, false, false);
+        suffix.push(4, true, true);
+        runs.append(&suffix);
+        // The append's first run crosses the limit and joins the posed prefix.
+        // Later model runs retain shader culling until the next clear.
+        runs.push(4, true, false);
+        let run = |first, count, model| ModelRun {
+            first,
+            count,
+            model,
+            cull: false,
+        };
+        assert_eq!(
+            runs.get().unwrap(),
+            &[
+                run(0, boundary + 8, true),
+                run(boundary + 8, 4, false),
+                run(boundary + 12, 8, true),
+            ],
+        );
+        assert_eq!(runs.vertices(), boundary + 20);
+
+        runs.clear();
+        runs.push(4, true, true);
+        assert_eq!(
+            runs.get().unwrap(),
+            &[ModelRun {
+                cull: true,
+                ..run(0, 4, true)
+            }],
+        );
+        assert_eq!(runs.vertices(), 4);
     }
 
     #[test]
