@@ -56,7 +56,7 @@ fn reduce_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // One invocation owns each test and its two packed phase-two draw ranges.
-fn enable(index: u32) {
+fn mark_visible(index: u32) {
     atomicStore(&results[index], params.stamp);
     let draw = tests[index].data;
     for (var k = 0u; k < (draw.z & 0xffffu); k++) {
@@ -80,12 +80,12 @@ fn test_boxes(@builtin(global_invocation_id) gid: vec3<u32>) {
     let high = test.high.xyz;
     if !finite4(vec4(origin, 1.0)) || !finite4(test.low) || !finite4(test.high)
         || any(low > high) {
-        enable(index);
+        mark_visible(index);
         return;
     }
     let near = all(origin < vec3(1.0) - low) && all(origin > vec3(-1.0) - high);
     if near {
-        enable(index);
+        mark_visible(index);
         return;
     }
     var lo = vec2(1e30);
@@ -99,12 +99,12 @@ fn test_boxes(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         let clip = globals.view_proj * vec4(corner, 1.0);
         if !finite4(clip) || clip.w <= 1e-6 {
-            enable(index);
+            mark_visible(index);
             return;
         }
         let q = clip.xyz / clip.w;
         if !finite4(vec4(q, 1.0)) {
-            enable(index);
+            mark_visible(index);
             return;
         }
         lo = min(lo, q.xy);
@@ -118,7 +118,7 @@ fn test_boxes(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let extent = max(right - left, vec2(0.0));
     if closest >= 1.0 || extent.x * extent.y > params.big * 4.0 {
-        enable(index);
+        mark_visible(index);
         return;
     }
     let size = textureDimensions(depth);
@@ -143,7 +143,7 @@ fn test_boxes(@builtin(global_invocation_id) gid: vec3<u32>) {
             let tile_first = vec2(tx, ty) * 8;
             let tile_last = min(tile_first + vec2(7), last_pixel);
             if all(tile_first >= first) && all(tile_last <= last) {
-                enable(index);
+                mark_visible(index);
                 return;
             }
             // The cached minimum might be outside the rectangle. Examine only
@@ -154,7 +154,7 @@ fn test_boxes(@builtin(global_invocation_id) gid: vec3<u32>) {
                 for (var x = begin.x; x <= end.x; x++) {
                     let z = textureLoad(depth, vec2(x, y), 0).r;
                     if !(z > query_depth) {
-                        enable(index);
+                        mark_visible(index);
                         return;
                     }
                 }
