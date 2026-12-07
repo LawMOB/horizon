@@ -135,6 +135,12 @@ impl Sides {
         self.grouped
     }
 
+    /// The first cutout quad when both parts are contiguous and known. Old,
+    /// unsorted meshes give either pass every quad instead (`every`).
+    pub fn opaque_end(&self) -> Option<u32> {
+        (self.grouped && self.split).then_some(self.ends[6])
+    }
+
     /// Where the `n`th part ends (0..14).
     pub fn part_end(&self, n: usize) -> u32 {
         self.ends[n]
