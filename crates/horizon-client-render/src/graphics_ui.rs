@@ -723,15 +723,16 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
             rows.retain(|r| !matches!(r.item, Item::Horizon(H::ParallelTick)));
         }
     }
-    // Only Windows and Linux have more than one graphics API, translucent batching (Metal
-    // draws flat) and GPU culling (Metal draws no count the GPU wrote).
+    // Apple has one graphics API and uses flat translucent draws. GPU Culling stays
+    // visible: the A13 Metal trial supports it without native indirect count draws,
+    // and the runtime offer greys it out on unsupported devices.
     if cfg!(any(target_os = "macos", target_os = "ios")) {
         for (_, groups) in &mut pages {
             for (_, rows) in groups {
                 rows.retain(|r| {
                     !matches!(
                         r.item,
-                        Item::Horizon(H::GraphicsApi | H::TranslucentBatching | H::GpuCulling)
+                        Item::Horizon(H::GraphicsApi | H::TranslucentBatching)
                     )
                 });
             }
@@ -2797,11 +2798,7 @@ mod tests {
         use crate::graphics::GpuCullingOffer;
         let item = Item::Horizon(H::GpuCulling);
         let at = |item| items().into_iter().position(|(_, i)| i == item);
-        if cfg!(any(target_os = "macos", target_os = "ios")) {
-            // Metal draws no count the GPU wrote: never offered, so not shown.
-            assert_eq!(at(item), None);
-            return;
-        }
+        // Present on Apple too: runtime capability controls whether it can be used.
         let i = at(item).unwrap();
         assert_eq!(items()[i].0, Page::Performance);
         assert_eq!(at(Item::Horizon(H::CaveCulling)), Some(i - 1));
@@ -2833,8 +2830,13 @@ mod tests {
         // Where it is, it steps through its three values and leaves the preset.
         crate::graphics::offer_gpu_culling(GpuCullingOffer::Offered);
         assert_eq!(item.blocked(&s, &NONE), None);
+        let mut ui = ui();
         for label in ["Auto", "Off", "On"] {
-            item.cycle(&mut s, false, FB, &NONE);
+            let r = row(&mut ui, &s, item);
+            assert_eq!(
+                press(&mut ui, &mut s, (r[0] + 4.0, r[1] + 4.0)),
+                [CLICK, CHANGED]
+            );
             assert_eq!(
                 item.label(&s, &NONE).plain(),
                 format!("GPU Culling: {label}")
