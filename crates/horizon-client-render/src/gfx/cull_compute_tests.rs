@@ -28,6 +28,8 @@ fn compute_occlusion_preserves_holes_and_complete_runs_across_frames() {
         [[-8.0, -8.0, -18.0], [8.0, 8.0, -16.0]],
         [[-18.0, -18.0, -12.0], [18.0, 18.0, -10.0]],
         [[-0.1; 3], [0.1; 3]],
+        // A small box reaches the last partial tile's bottom-right corner.
+        [[19.4, -20.0, -18.0], [20.0, -19.4, -16.0]],
     ];
     let origins = buffer(&device, "Test origins", 16, TESTS_USAGE);
     queue.write_buffer(&origins, 0, bytemuck::cast_slice(&[0.0f32; 4]));
@@ -82,12 +84,13 @@ fn compute_occlusion_preserves_holes_and_complete_runs_across_frames() {
     cull.phase2 = buffer(&device, "Readable phase 2", commands as u64 * WORDS,
         PHASE2_USAGE | wgpu::BufferUsages::COPY_SRC);
     for (clear, hole, visible) in [
-        (0.3, None, [true, false, true, true]),
-        (0.6, None, [false, false, true, true]),
-        (0.6, Some((24, 24)), [true; 4]),
-        (0.6, Some((18, 24)), [false, false, true, true]),
-        (0.0, None, [true; 4]),
-        (0.6, None, [false, false, true, true]),
+        (0.3, None, [true, false, true, true, false]),
+        (0.6, None, [false, false, true, true, false]),
+        (0.6, Some((24, 24)), [true, true, true, true, false]),
+        (0.6, Some((18, 24)), [false, false, true, true, false]),
+        (0.6, Some((64, 66)), [false, false, true, true, true]),
+        (0.0, None, [true; 5]),
+        (0.6, None, [false, false, true, true, false]),
     ] {
         assert!(cull.begin(&device));
         let mut draws = vec![[6u32, 0, 0, 0, 0]; commands];
