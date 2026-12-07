@@ -18,13 +18,15 @@ pub(super) fn redraw_flow(frame_drawn: &mut bool, offscreen: bool, now: Instant)
 #[cfg(target_os = "ios")]
 static NEXT_FRAME: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
-/// Reference deadline arithmetic, with the clock passed in for deterministic tests.
+/// Keep the regular cadence, but do not add an idle interval after a missed slot.
 #[cfg(any(target_os = "ios", test))]
 fn next_deadline(previous: Option<Instant>, limit: i32, now: Instant) -> Option<Instant> {
     (limit > 0 && limit < 260).then(|| {
         let period = Duration::from_nanos(1_000_000_000 / limit as u64);
-        let base = previous.filter(|due| now.saturating_duration_since(*due) < period);
-        base.unwrap_or(now) + period
+        // A drawable wait may already have consumed the next slot. Resume at
+        // once, reanchoring the next deadline here instead of sleeping a second
+        // full interval after the stall. Ordinary frames keep their prior grid.
+        previous.map_or(now + period, |due| (due + period).max(now))
     })
 }
 
@@ -93,7 +95,7 @@ mod tests {
     }
 
     #[test]
-    fn ios_deadlines_follow_the_reference_grid_and_restart_when_late() {
+    fn ios_deadlines_keep_the_grid_without_an_extra_idle_frame_after_a_stall() {
         let now = Instant::now();
         let period = Duration::from_nanos(1_000_000_000 / 60);
         let first = next_deadline(None, 60, now).unwrap();
@@ -103,9 +105,25 @@ mod tests {
             next_deadline(Some(first), 60, first + Duration::from_millis(5)),
             Some(first + period),
         );
-        // A missed slot starts again from now, without a burst of catch-up frames.
+        // Backpressure already consumed a slot: render once immediately, then
+        // keep the reanchored cadence rather than replaying missed deadlines.
         let late = first + period * 2;
-        assert_eq!(next_deadline(Some(first), 60, late), Some(late + period));
+        let resumed = next_deadline(Some(first), 60, late).unwrap();
+        assert_eq!(resumed, late);
+        assert_eq!(
+            next_deadline(Some(resumed), 60, late + Duration::from_millis(5)),
+            Some(late + period),
+        );
+        // A tiny overrun must not add a full period either.
+        let overrun = first + period + Duration::from_micros(100);
+        assert_eq!(next_deadline(Some(first), 60, overrun), Some(overrun));
+        // Long background pauses reanchor once, with no catch-up burst.
+        let resumed = now + Duration::from_secs(10);
+        assert_eq!(next_deadline(Some(first), 60, resumed), Some(resumed));
+        assert_eq!(
+            next_deadline(Some(resumed), 60, resumed + Duration::from_millis(3)),
+            Some(resumed + period),
+        );
         for unlimited in [0, -1, 260, 1000] {
             assert_eq!(next_deadline(Some(first), unlimited, now), None);
         }
