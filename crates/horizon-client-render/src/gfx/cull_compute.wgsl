@@ -29,30 +29,37 @@ fn finite4(v: vec4<f32>) -> bool {
     return all(exponent != vec4(0x7f800000u));
 }
 
-// The depth is reversed: the smallest value is the least occluding pixel.
-// A zero/invalid pixel keeps the tile open. Edge tiles include every actual
-// pixel, including the last row/column of an odd-sized world target.
+var<workgroup> tile_minimum: array<f32, 64>;
+
+// One workgroup owns one 8x8 tile. Its lanes read adjacent depth pixels,
+// then reduce their minima together instead of serially loading 64 pixels
+// in every invocation. Reversed depth uses the least occluding pixel;
+// invalid pixels keep the tile open, and out-of-target edge lanes are neutral.
 @compute @workgroup_size(8, 8)
-fn reduce_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn reduce_depth(
+    @builtin(workgroup_id) tile: vec3<u32>,
+    @builtin(local_invocation_id) pixel: vec3<u32>,
+    @builtin(local_invocation_index) lane: u32,
+) {
     let size = textureDimensions(depth);
     let tile_count = (size + vec2(7u)) / 8u;
-    if any(gid.xy >= tile_count) {
-        return;
+    let at = tile.xy * 8u + pixel.xy;
+    var minimum = 1.0;
+    if all(at < size) {
+        let z = textureLoad(depth, vec2<i32>(at), 0).r;
+        minimum = select(0.0, z, z >= 0.0 && z <= 1.0);
     }
-    let first = gid.xy * 8u;
-    let end = min(first + vec2(8u), size);
-    var nearest_occluder = 1.0;
-    for (var y = first.y; y < end.y; y++) {
-        for (var x = first.x; x < end.x; x++) {
-            let z = textureLoad(depth, vec2<i32>(i32(x), i32(y)), 0).r;
-            if !(z >= 0.0 && z <= 1.0) {
-                nearest_occluder = 0.0;
-            } else {
-                nearest_occluder = min(nearest_occluder, z);
-            }
+    tile_minimum[lane] = minimum;
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride /= 2u) {
+        if lane < stride {
+            tile_minimum[lane] = min(tile_minimum[lane], tile_minimum[lane + stride]);
         }
+        workgroupBarrier();
     }
-    tile_depth[gid.y * tile_count.x + gid.x] = nearest_occluder;
+    if lane == 0u {
+        tile_depth[tile.y * tile_count.x + tile.x] = tile_minimum[0];
+    }
 }
 
 // One invocation owns each test and its two packed phase-two draw ranges.
