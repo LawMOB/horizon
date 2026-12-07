@@ -75,32 +75,53 @@ fn flatten_seen(@builtin(workgroup_id) group: vec3<u32>,
     }
 }
 
-// A linear prefix per page call assigns destinations in the CPU's front-to-back
+// A parallel prefix per page call assigns destinations in the CPU's front-to-back
 // order. The parallel copy below no longer relies on atomic reservation order.
 @group(0) @binding(5) var<storage, read_write> seen_offsets: array<u32>;
 @group(0) @binding(6) var<storage, read> seen_spans: array<vec2<u32>>;
+var<workgroup> seen_counts: array<u32, 64>;
 
 @compute @workgroup_size(64)
 fn prefix_seen(@builtin(workgroup_id) group: vec3<u32>,
     @builtin(local_invocation_index) lane: u32) {
-    let call = (group.y * 65535u + group.x) * GROUP + lane;
+    let call = group.y * 65535u + group.x;
     if call >= arrayLength(&seen_spans) {
         return;
     }
     let span = seen_spans[call];
-    let first = atomicLoad(&calls[call * 5u + 2u]);
+    let limit = span.x + span.y;
+    let chunk = (span.y + GROUP - 1u) / GROUP;
+    let begin = min(span.x + lane * chunk, limit);
+    let end = min(begin + chunk, limit);
     var count = 0u;
-    // Spans are disjoint and cover all input ranges: total prefix work is O(ranges).
-    for (var r = span.x; r < span.x + span.y; r++) {
+    for (var r = begin; r < end; r++) {
+        let d = ranges[r];
+        if draws[d.first * 5u + 1u] != 0u {
+            count += d.count;
+        }
+    }
+    seen_counts[lane] = count;
+    workgroupBarrier();
+    // Each lane owns a contiguous input slice. Shared counts stay immutable
+    // after the barrier, so this bounded scan preserves their input order.
+    var prefix = 0u;
+    for (var i = 0u; i < lane; i++) {
+        prefix += seen_counts[i];
+    }
+    let first = atomicLoad(&calls[call * 5u + 2u]);
+    var at = first + prefix;
+    for (var r = begin; r < end; r++) {
         let d = ranges[r];
         var dst = UNSEEN;
         if draws[d.first * 5u + 1u] != 0u {
-            dst = first + count;
-            count += d.count;
+            dst = at;
+            at += d.count;
         }
         seen_offsets[r] = dst;
     }
-    atomicStore(&calls[call * 5u], count);
+    if lane == GROUP - 1u {
+        atomicStore(&calls[call * 5u], prefix + count);
+    }
 }
 
 @compute @workgroup_size(64)
