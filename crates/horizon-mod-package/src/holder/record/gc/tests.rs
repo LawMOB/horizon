@@ -110,7 +110,7 @@ fn closed_stdio_actor() {
         }
     }
     let cleanup = Cleanup::existing(Path::new(&root)).unwrap();
-    let dir = retained_dir(cleanup.data.open_dir_nofollow("run-records").unwrap()).unwrap();
+    let dir = retained_dir(cleanup._data.open_dir_nofollow("run-records").unwrap()).unwrap();
     assert!(dir.as_raw_fd() > 2);
     assert_eq!(cleanup.collect_records().unwrap(), 1);
     std::process::exit(0);
