@@ -238,7 +238,8 @@ impl ComputeCull {
             pass.set_pipeline(&self.reduce);
             pass.set_bind_group(0, &group.group, &[]);
             pass.set_bind_group(1, &depth.group, &[]);
-            pass.dispatch_workgroups(depth.tiles[0].div_ceil(8), depth.tiles[1].div_ceil(8), 1);
+            // Each workgroup cooperatively reduces one complete depth tile.
+            pass.dispatch_workgroups(depth.tiles[0], depth.tiles[1], 1);
         }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
