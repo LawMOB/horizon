@@ -514,7 +514,7 @@ impl Flat {
         if indirect_execution {
             log::info!(
                 "Horizon renderer: phase 2 compaction {}",
-                if ordered_phase2 { "ordered" } else { "atomic" }
+                if ordered_phase2 { "ordered parallel" } else { "atomic" }
             );
         }
         let mut seen_entries = vec![
@@ -1226,7 +1226,7 @@ impl Flat {
             timestamp_writes: timing.and_then(|t| t.compute_writes("Flatten phase 2")),
         });
         if let Some(prefix) = &self.flatten_seen_prefix {
-            let groups = cached.calls.div_ceil(64);
+            let groups = cached.calls;
             pass.set_pipeline(prefix);
             pass.set_bind_group(0, &cached.group, &[]);
             pass.dispatch_workgroups(groups.min(GROUP_LIMIT), groups.div_ceil(GROUP_LIMIT), 1);
@@ -1911,21 +1911,24 @@ mod tests {
                 usage: wgpu::BufferUsages::STORAGE | usage,
             })
         };
-        let ranges: [Range; 5] = [
-            [12, 0, 100, 0],
-            [6, 1, 200, 0],
-            [18, 2, 300, 0],
-            [12, 3, 400, 1],
-            [6, 4, 500, 1],
-        ];
+        // Both calls exceed one range per lane, crossing slice and call boundaries.
+        let ranges: Vec<Range> = (0..193u32)
+            .map(|i| [6 * (1 + i % 3), i, 100 + i * 16, u32::from(i >= 128)])
+            .collect();
         let mut spans = Vec::new();
         seen_spans(&ranges, 2, &mut spans);
+        assert_eq!(spans, [[0, 128], [128, 65]]);
+        let call_first: u32 = ranges[..128].iter().map(|r| r[0]).sum();
+        let total: u32 = ranges.iter().map(|r| r[0]).sum();
         let none = wgpu::BufferUsages::empty();
         let range_buffer = make_buffer(bytemuck::cast_slice(&ranges), none);
         let spans_buffer = make_buffer(bytemuck::cast_slice(&spans), none);
-        let offsets = make_buffer(&[0; 5], none);
-        let calls = make_buffer(&[0, 1, 0, 0, 0, 0, 1, 36, 0, 0], wgpu::BufferUsages::COPY_SRC);
-        let out = make_buffer(&[0; 54], wgpu::BufferUsages::COPY_SRC);
+        let offsets = make_buffer(&vec![0; ranges.len()], none);
+        let calls = make_buffer(
+            &[0, 1, 0, 0, 0, 0, 1, call_first, 0, 0],
+            wgpu::BufferUsages::COPY_SRC,
+        );
+        let out = make_buffer(&vec![0; total as usize], wgpu::BufferUsages::COPY_SRC);
         let compute = wgpu::ShaderStages::COMPUTE;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
@@ -1958,11 +1961,19 @@ mod tests {
             })
         };
         let (prefix, copy) = (pipeline("prefix_seen"), pipeline("flatten_seen_ordered"));
-        for visible in [[1, 0, 1, 0, 0], [0, 1, 1, 1, 1], [0; 5], [1, 1, 1, 1, 0]] {
+        let cases: [Vec<u32>; 4] = [
+            (0..ranges.len()).map(|i| u32::from(i % 3 != 1)).collect(),
+            (0..ranges.len())
+                .map(|i| u32::from(i < 128 && i % 2 != 0))
+                .collect(),
+            vec![0u32; ranges.len()],
+            vec![1u32; ranges.len()],
+        ];
+        for visible in cases {
             let phase2: Vec<u32> = ranges
                 .iter()
-                .zip(visible)
-                .flat_map(|(r, seen)| [r[0], seen, 0, 0, 0])
+                .zip(&visible)
+                .flat_map(|(r, &seen)| [r[0], seen, 0, 0, 0])
                 .collect();
             let phase2 = make_buffer(&phase2, none);
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1997,7 +2008,7 @@ mod tests {
             });
             let read = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: (10 + 54) * 4,
+                size: (10 + u64::from(total)) * 4,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -2006,23 +2017,24 @@ mod tests {
                 let mut pass = encoder.begin_compute_pass(&Default::default());
                 pass.set_bind_group(0, &group, &[]);
                 pass.set_pipeline(&prefix);
-                pass.dispatch_workgroups(1, 1, 1);
+                pass.dispatch_workgroups(2, 1, 1);
                 pass.set_pipeline(&copy);
-                pass.dispatch_workgroups(5, 1, 1);
+                pass.dispatch_workgroups(ranges.len() as u32, 1, 1);
             }
             encoder.copy_buffer_to_buffer(&calls, 0, &read, 0, 10 * 4);
-            encoder.copy_buffer_to_buffer(&out, 0, &read, 10 * 4, 54 * 4);
+            encoder.copy_buffer_to_buffer(&out, 0, &read, 10 * 4, u64::from(total) * 4);
             queue.submit([encoder.finish()]);
             read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             let mapped = read.slice(..).get_mapped_range().unwrap();
             let words: &[u32] = bytemuck::cast_slice(&mapped);
-            for (call, (start, end)) in [(0, 3), (3, 5)].into_iter().enumerate() {
+            for (call, (start, end)) in [(0, 128), (128, 193)].into_iter().enumerate() {
                 let expected: Vec<u32> = (start..end)
                     .filter(|&r| visible[r] != 0)
                     .flat_map(|r| {
-                        (0..ranges[r][0]).map(move |k| {
-                            ranges[r][2] + (k / 6) * 4 + [0, 1, 2, 0, 2, 3][(k % 6) as usize]
+                        let draw = ranges[r];
+                        (0..draw[0]).map(move |k| {
+                            draw[2] + (k / 6) * 4 + [0, 1, 2, 0, 2, 3][(k % 6) as usize]
                         })
                     })
                     .collect();
