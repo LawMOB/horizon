@@ -12,7 +12,9 @@
 // with floats: the origins are the CPU's bits, copied, the frustum test adds
 // integers the CPU computed, and facing compares keys that order as the floats
 // the CPU compares. `cull` leaves sections fading in or out to the CPU
-// (`FADING`).
+// (`FADING`). Fixed submission keeps one whole run per section, with separate
+// all/opaque/cutout command streams. Known grouped parts reach only their own
+// material pass; unknown layouts keep the terrain shader's conservative guard.
 // Frames that occlude (`OCCLUDE`, gpu_occlusion.wgsl) draw in two phases, each
 // in id order: `cull` leaves to phase 2 the sections whose box the last test
 // did not see and lists the boxes to test; after the test, `count2`, `scan2`
@@ -42,14 +44,15 @@ struct Params {
     w: array<vec4<i32>, 2>,
     // Cave culling's graph (occlusion.rs `Reach`): from x, from z, radius, lowest
     // section y; its height in sections and the level's; REACH, SKY, EYE,
-    // OCCLUDE and PROBE; where the eye's keys start in `tables`.
+    // OCCLUDE, PROBE and FIXED; where the eye's keys start in `tables`.
     reach: vec4<i32>,
     reach_height: i32,
     reach_sections: i32,
     flags: u32,
     eyes: u32,
     // Occlusion (OCCLUDE): this frame's stamp (never 0), where the boxes to
-    // test start in `counts`, 0, 0.
+    // test start in `counts`. With FIXED, z is each command stream's capacity
+    // (all quads, opaque, then cutout); w is 0.
     occl: vec4<u32>,
     // The world pass's view projection, TAA's jitter included (gfx.rs
     // `globals.view_proj`).
@@ -69,7 +72,8 @@ struct Section {
     // other bucket, +Y, -Z, -X.
     ends: array<u32, 6>,
     // What its buckets facing +X, +Z, +Y, -Z, -X and -Y compare the eye's keys
-    // with (gpu_culling.rs `Record::facing`).
+    // with (gpu_culling.rs `Record::facing`). With PART_RANGES, the otherwise
+    // unused first key holds the first cutout quad instead.
     keys: array<u32, 6>,
 }
 
@@ -130,6 +134,8 @@ const REACH: u32 = 1u;
 const SKY: u32 = 2u;
 // In a section's `a.w`: it fades in or out, and the CPU draws it with its fade.
 const FADING: u32 = 1u;
+// Its all-other bucket has known contiguous parts, with the cutout start in keys[0].
+const PART_RANGES: u32 = 2u;
 // In `params.flags`: solid quads facing away from the eye are left out, its
 // keys in `tables` from `params.eyes`.
 const EYE: u32 = 4u;
@@ -146,6 +152,8 @@ const TESTED_WORD: u32 = 10u;
 // In `params.flags`: the frame occludes, and tests every box (cull.rs's probe).
 const OCCLUDE: u32 = 8u;
 const PROBE: u32 = 16u;
+// One whole run per record, written into all/opaque/cutout command streams.
+const FIXED: u32 = 32u;
 // cull.rs `RETEST` and `BIG`.
 const RETEST: u32 = 8u;
 const BIG: f32 = 0.25;
@@ -380,7 +388,7 @@ fn cull(@builtin(global_invocation_id) gid: vec3<u32>) {
     // gfx.rs `facing_runs`: the runs of its buckets that can face the eye, an
     // empty bucket breaking none, a draw each; without an eye, its solid quads.
     var n = 0u;
-    if (params.flags & EYE) == 0u {
+    if (params.flags & FIXED) != 0u || (params.flags & EYE) == 0u {
         runs[at + 1u] = 0u;
         runs[at + 2u] = s.a.y;
         n = 1u;
@@ -514,6 +522,34 @@ fn scatter_block(block: u32, lane: u32, phase: u32) {
         draws[d + 2u] = 0u;
         draws[d + 3u] = base + runs[at + 1u + 2u * k] * 4u;
         draws[d + 4u] = id;
+        if (params.flags & FIXED) != 0u {
+            let s = sections[id];
+            let known = (s.a.w & PART_RANGES) != 0u;
+            let split = min(s.keys[0], s.a.y);
+            let first = runs[at + 1u + 2u * k];
+            let end = first + runs[at + 2u + 2u * k];
+            let opaque_end = min(end, select(s.a.y, split, known));
+            let cutout_first = min(end, max(first, select(0u, split, known)));
+            // Unknown or unsorted meshes conservatively give both passes
+            // the whole run; their terrain vertex shader still filters it.
+            // An empty part leaves its completely cleared command untouched.
+            if opaque_end > first {
+                let opaque = d + params.occl.z * 5u;
+                draws[opaque] = (opaque_end - first) * 6u;
+                draws[opaque + 1u] = 1u;
+                draws[opaque + 2u] = 0u;
+                draws[opaque + 3u] = base + first * 4u;
+                draws[opaque + 4u] = id;
+            }
+            if end > cutout_first {
+                let cutout = d + params.occl.z * 10u;
+                draws[cutout] = (end - cutout_first) * 6u;
+                draws[cutout + 1u] = 1u;
+                draws[cutout + 2u] = 0u;
+                draws[cutout + 3u] = base + cutout_first * 4u;
+                draws[cutout + 4u] = id;
+            }
+        }
     }
 }
 
