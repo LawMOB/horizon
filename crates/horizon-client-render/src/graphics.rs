@@ -707,9 +707,9 @@ impl GpuCullingMode {
 /// value waits for a renderer that offers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuCullingOffer {
-    /// No count draws the GPU wrote, compute shaders or working first instances (OpenGL, Metal,
-    /// Vulkan without `VK_KHR_draw_indirect_count`, Intel Gen11/Gen12's Vulkan driver), vanilla
-    /// frames drawn flat, or a pass the driver couldn't build.
+    /// No count draws the GPU wrote, compute shaders or working first instances (OpenGL,
+    /// Metal outside the A13 trial, Vulkan without `VK_KHR_draw_indirect_count`, Intel
+    /// Gen11/Gen12's Vulkan driver), vanilla frames drawn flat, or a pass the driver couldn't build.
     Unsupported = 0,
     /// A software adapter (WARP, lavapipe): the pass would run on the CPU, beside the frame.
     Software = 1,
@@ -839,11 +839,13 @@ pub struct Graphics {
     /// Skip sections hidden behind closed ones (vanilla's occlusion graph).
     pub cave_culling: bool,
     /// Near solid terrain culled, and its draws listed, on the GPU (`gfx::gpu_culling`), where it
-    /// is offered (`gpu_culling_offer`). Off by default (GPU Culling, Performance graphics); it
-    /// applies at once, and every preset sets it to Auto. Every save writes it, so a default
-    /// turned on later needs a new key, as `batchTranslucent` did. Auto turns it on only where
+    /// is offered (`gpu_culling_offer`). Off by default except for the one-time A13 Metal trial;
+    /// it applies at once, and every preset sets it to Auto. Auto turns it on only where
     /// the CPU limits the frame and it makes the frame faster (`autotune`).
     pub gpu_culling: GpuCullingMode,
+    /// Whether the one-time A13 Metal GPU Culling trial has been applied to these settings.
+    /// Kept separately from the mode so later player choices stay as saved.
+    pub metal_gpu_culling_trial_applied: bool,
     /// Skip drawing entities hidden behind opaque terrain, synchronously or asynchronously.
     pub entity_culling: EntityCullingMode,
     /// Minimum entity population for coarse AABB culling; zero disables it.
@@ -974,6 +976,7 @@ impl Default for Graphics {
             blue_map: crate::bluemap::Settings::default(),
             cave_culling: true,
             gpu_culling: GpuCullingMode::Off,
+            metal_gpu_culling_trial_applied: false,
             entity_culling: EntityCullingMode::Off,
             entity_culling_precheck: 64,
             particle_culling: ParticleCullingMode::Off,
@@ -1055,6 +1058,16 @@ impl Graphics {
         }
         g
     }
+    /// Start the A13 Metal GPU Culling trial once when the renderer offers it.
+    /// Returns whether settings changed and need saving; later player choices stay as saved.
+    pub fn start_metal_gpu_culling_trial(&mut self, eligible: bool) -> bool {
+        if !eligible || self.metal_gpu_culling_trial_applied {
+            return false;
+        }
+        self.metal_gpu_culling_trial_applied = true;
+        self.gpu_culling = GpuCullingMode::On;
+        true
+    }
     /// Whether HDR output is held back on a window whose graphics driver is `driver`
     /// (`gfx::output::window_driver`): the last start on it ended before HDR output
     /// showed a frame ([`Graphics::hdr_failed_start`]).
@@ -1117,6 +1130,9 @@ impl Graphics {
                 "blueMapAutoDetect" => g.blue_map.auto_detect = flag(g.blue_map.auto_detect),
                 "caveCulling" => g.cave_culling = flag(g.cave_culling),
                 "gpuCulling" => g.gpu_culling = GpuCullingMode::parse(value, g.gpu_culling),
+                "metalGpuCullingTrialApplied" => {
+                    g.metal_gpu_culling_trial_applied = flag(g.metal_gpu_culling_trial_applied)
+                }
                 "entityCulling" => g.entity_culling = EntityCullingMode::parse(value),
                 "entityCullingPrecheck" => {
                     g.entity_culling_precheck = number(g.entity_culling_precheck).min(512)
@@ -1299,6 +1315,10 @@ impl Graphics {
             text += &format!("hdrFailedStart:{driver}\n");
         }
         text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
+        text += &format!(
+            "metalGpuCullingTrialApplied:{}\n",
+            bool_text(self.metal_gpu_culling_trial_applied)
+        );
         text += &self.blue_map.serialize();
         text
     }
@@ -1628,6 +1648,37 @@ mod tests {
     }
 
     #[test]
+    fn metal_gpu_culling_trial_starts_once_and_keeps_later_choices() {
+        let before = Graphics::parse("gpuCulling:false\n");
+        let mut g = before.clone();
+        assert!(!g.start_metal_gpu_culling_trial(false));
+        assert_eq!(g, before);
+        assert!(g.start_metal_gpu_culling_trial(true));
+        assert_eq!(g.gpu_culling, GpuCullingMode::On);
+        assert!(g.metal_gpu_culling_trial_applied);
+
+        let mut g = Graphics::parse(&g.serialize());
+        assert!(g.metal_gpu_culling_trial_applied);
+        assert!(!g.start_metal_gpu_culling_trial(true));
+        g.gpu_culling = GpuCullingMode::Off;
+        let mut g = Graphics::parse(&g.serialize());
+        assert!(!g.start_metal_gpu_culling_trial(true));
+        assert_eq!(g.gpu_culling, GpuCullingMode::Off);
+
+        for preset in Preset::ALL {
+            let mut s = crate::settings::Settings {
+                horizon: g.clone(),
+                ..crate::settings::Settings::default()
+            };
+            apply_preset(preset, &mut s);
+            let chosen = s.horizon.gpu_culling;
+            assert!(s.horizon.metal_gpu_culling_trial_applied, "{preset:?}");
+            assert!(!s.horizon.start_metal_gpu_culling_trial(true), "{preset:?}");
+            assert_eq!(s.horizon.gpu_culling, chosen, "{preset:?}");
+        }
+    }
+
+    #[test]
     fn round_trips() {
         let g = Graphics {
             preset: Preset::Balanced,
@@ -1641,6 +1692,7 @@ mod tests {
             },
             cave_culling: false,
             gpu_culling: GpuCullingMode::On,
+            metal_gpu_culling_trial_applied: true,
             entity_culling: EntityCullingMode::Synchronous,
             entity_culling_precheck: 128,
             particle_culling: ParticleCullingMode::Asynchronous,
@@ -1758,7 +1810,7 @@ mod tests {
                 .contains("hdrSmoothGradients")
         );
         assert!(Graphics::parse("translucentBatching:false\n").translucent_batching);
-        // GPU Culling is opt-in: only the file or its switch turns it on.
+        // GPU Culling defaults to Off; the renderer applies the A13 Metal trial separately.
         assert_eq!(Graphics::default().gpu_culling, GpuCullingMode::Off);
         assert_eq!(
             Graphics::parse("gpuCulling:true\n").gpu_culling,
