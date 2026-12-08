@@ -4322,6 +4322,38 @@ impl Renderer {
             gpu_culling_offer
         };
         crate::graphics::offer_gpu_culling(gpu_culling_offer);
+        #[cfg(target_os = "ios")]
+        {
+            static REPORTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let info = adapter.get_info();
+                let features = device.features();
+                let flags = adapter.get_downlevel_capabilities().flags;
+                let limits = device.limits();
+                log::info!(
+                    "Horizon renderer: [GpuCull] capabilities backend={:?} adapter={} first_instance={} indirect_count={} compute={} indirect={} base_vertex={} multi_draw={} storage_buffers={} workgroup_x={} invocations={} dispatch_dim={} buffer_bytes={} storage_binding_bytes={} storage_align={} uniform_align={} offer={:?} reason={:?}",
+                    info.backend,
+                    info.name,
+                    features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
+                    features.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
+                    flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS),
+                    flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
+                    flags.contains(wgpu::DownlevelFlags::BASE_VERTEX),
+                    multi_draw,
+                    limits.max_storage_buffers_per_shader_stage,
+                    limits.max_compute_workgroup_size_x,
+                    limits.max_compute_invocations_per_workgroup,
+                    limits.max_compute_workgroups_per_dimension,
+                    limits.max_buffer_size,
+                    limits.max_storage_buffer_binding_size,
+                    limits.min_storage_buffer_offset_alignment,
+                    limits.min_uniform_buffer_offset_alignment,
+                    gpu_culling_offer,
+                    gpu_culling_offer.reason(),
+                );
+            }
+        }
         // A new renderer runs no shader pack: the game loads the picked one on its
         // first world frame (`shader_pack`: the picked pack draws flat, a `shaders/`
         // pack or one of Horizon's own with `[shadow]`), and the frames before it, the
@@ -5079,6 +5111,10 @@ impl Renderer {
             }
         };
         if !on {
+            #[cfg(target_os = "ios")]
+            for counter in gpu_culling::ios_culling_counters() {
+                counter.set(0.0);
+            }
             if self.gpu_culling.take().is_some() {
                 forget_records(&mut self.sections, self.layout.sections());
             }
@@ -5110,6 +5146,14 @@ impl Renderer {
                 // Keep the CPU renderer and disable retries until a new renderer.
                 self.offer_gpu_culling(offer);
                 let why = offer.reason().unwrap_or_default();
+                // iOS pipeline validation already logged its detailed error.
+                #[cfg(target_os = "ios")]
+                if offer == crate::graphics::GpuCullingOffer::Unsupported {
+                    REPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    report(why);
+                }
+                #[cfg(not(target_os = "ios"))]
                 report(why);
                 return Err(why.into());
             }
@@ -8030,6 +8074,23 @@ impl Renderer {
             }
         }
         self.gpu_frame = gpu_frame;
+        #[cfg(target_os = "ios")]
+        {
+            let fixed = gpu_frame && gpu_culling::metal_trial(&self.info);
+            let [active, visible, slots] = gpu_culling::ios_culling_counters();
+            active.set(if fixed { 1.0 } else { 0.0 });
+            if !fixed {
+                visible.set(0.0);
+                slots.set(0.0);
+            }
+            static ACTIVE_REPORTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if fixed && !ACTIVE_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::info!(
+                    "Horizon renderer: [GpuCull] active path=fixed-indexed-indirect culling=frustum+distance+cave-if-enabled depth_occlusion=off; GPU Culling=Off selects CPU"
+                );
+            }
+        }
         let reachable = &self.occlusion;
         let cutout = &self.lod_cutout;
         // Sections fading out (`leave_section`) are past the render distance:
