@@ -11,6 +11,11 @@ on:
       - "tools/ci/test_ios_native_mods.py"
       - "tools/ci/ios_native_modules.rs"
       - "crates/**"
+      - "third_party/**"
+      - ".cargo/**"
+      - "tools/ci/rust-version"
+      - "tools/ci/rustup_install.sh"
+      - "tools/ci/ios-toolchain.sh"
       - "Cargo.toml"
       - "Cargo.lock"
       - "packaging/ios/**"
@@ -29,6 +34,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+      - name: Check the Apple toolchain
+        run: bash tools/ci/ios-toolchain.sh
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -44,9 +51,12 @@ jobs:
             --env "$RUNNER_TEMP/native-mods.env" \
             2>&1 | tee native-mods-build.log
           cat "$RUNNER_TEMP/native-mods.env" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
+      - name: Install pinned Rust and iOS standard library
+        run: |
+          set -euo pipefail
+          bash tools/ci/rustup_install.sh --profile minimal --target aarch64-apple-ios
+          rustc --version
+          cargo --version
       - uses: Swatinem/rust-cache@v2
         with:
           key: ios-release-official-cgu1-lto-thin
@@ -54,6 +64,8 @@ jobs:
         if: ${{ env.NATIVE_MODS_PRESENT == '1' }}
         run: |
           set -euo pipefail
+          # This tool keeps its own compiler pin; the game uses tools/ci/rust-version.
+          rustup toolchain install 1.95.0 --profile minimal
           expected_mixins="e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
           if [[ "$NATIVE_MODS_MIXINS" != "$expected_mixins" ]]; then
             echo "ERROR: bundled horizon-mixins source supports $expected_mixins, but the mod requires $NATIVE_MODS_MIXINS" >&2
@@ -152,7 +164,7 @@ jobs:
           name: ios-native-mod-diagnostics
           path: native-mods-build.log
           if-no-files-found: ignore
-      - name: Package
+      - name: Package for TrollStore Lite (jailbreak RAM)
         env:
           IOS_PROFILE: jailbreak-ram
         run: |
