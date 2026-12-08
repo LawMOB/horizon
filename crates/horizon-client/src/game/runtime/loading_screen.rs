@@ -657,13 +657,13 @@ pub(super) fn window_size(
 /// iOS gives the window its size after the renderer has configured its
 /// surface, often with no `Resized`: a surface left at the size it started
 /// with draws one stretched pixel, a screen of one colour. The renderer takes
-/// the window's (outer) size when they differ. Elsewhere `Resized` does this.
+/// the render view's size when they differ. Elsewhere `Resized` does this.
 pub(super) fn follow_window_size(window: Option<&Window>, renderer: Option<&mut Renderer>) {
     #[cfg(target_os = "ios")]
     if let (Some(window), Some(renderer)) = (window, renderer) {
-        // The outer size: the view, and so the surface, covers the whole screen; the inner
-        // size is only the safe area (clear of the notch and the home bar).
-        let size = window.outer_size();
+        // Vendored winit reports the full render-view bounds, matching resize events
+        // and touch coordinates even while the window changes orientation.
+        let size = window.inner_size();
         if size.width > 0
             && size.height > 0
             && (size.width, size.height) != (renderer.config.width, renderer.config.height)
