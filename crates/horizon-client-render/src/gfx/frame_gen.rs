@@ -557,13 +557,12 @@ struct Pair {
 
 /// Whether the present thread may call `Window::pre_present_notify`.
 ///
-/// On macOS winit implements that call as `dispatch_sync` onto the main queue,
-/// and the callback it runs there is empty. This thread is not the main thread.
-/// The main thread is blocked in the pair channel until `show` returns, so the
-/// sync never runs and the window stops (spinning cursor). Wayland is the
-/// platform that uses the notify.
+/// On macOS and iOS winit synchronously dispatches the call onto the main
+/// queue, although the platform callback is empty. The main thread can be
+/// waiting for this presenter to return frames or finish shutdown, so that
+/// dispatch would deadlock. Wayland is the platform that uses the notify.
 fn notify_before_present(vsync: bool) -> bool {
-    vsync && cfg!(not(target_os = "macos"))
+    vsync && cfg!(not(any(target_os = "macos", target_os = "ios")))
 }
 
 /// The thread that copies frames to the swapchain and presents them on time.
@@ -693,12 +692,15 @@ mod tests {
         }
     }
 
-    /// macOS must not hop to the main queue from the present thread. That hop is
+    /// Apple platforms must not hop to the main queue from the present thread. That hop is
     /// what froze the window with upscaling and frame generation on.
     #[test]
     fn the_present_thread_does_not_wait_on_the_main_queue() {
         assert!(!notify_before_present(false));
-        assert_eq!(notify_before_present(true), cfg!(not(target_os = "macos")));
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        assert!(!notify_before_present(true));
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        assert!(notify_before_present(true));
     }
 
     /// A swing lands halfway; a hand still on screen while the camera turns stays still;
