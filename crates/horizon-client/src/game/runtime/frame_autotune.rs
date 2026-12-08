@@ -28,11 +28,20 @@ pub(super) fn observe(
     }
     let gpu_ms = r.gpu_times.last().copied();
     // GPU Culling's Auto, only where it can be switched.
+    // Metal expands fixed multi-draws on the render/submit path. Compare its
+    // render work (acquire/present/queue waits excluded), not gameplay tick time.
+    let culling_cpu_ms = if r.metal_gpu_culling_trial() {
+        r.last_encode.as_secs_f32() * 1000.0
+    } else {
+        cpu_ms
+    };
     if g.gpu_culling == GpuCullingMode::Auto
         && horizon_client::graphics::gpu_culling_offer()
             .reason()
             .is_none()
-        && let Some(on) = culling.observe(cpu_ms, gpu_ms, frame_ms)
+        // Do not judge a Metal trial using frames its command cap/gates left to the CPU.
+        && (!r.metal_gpu_culling_trial() || !culling.on() || r.gpu_frame())
+        && let Some(on) = culling.observe(culling_cpu_ms, gpu_ms, frame_ms)
     {
         log::info!(
             "Horizon: GPU Culling Auto turns it {} ({})",
