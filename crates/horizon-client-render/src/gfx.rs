@@ -1405,6 +1405,9 @@ pub struct Renderer {
     /// (acquiring, presenting, offscreen pacing, the submit thread holding the queue),
     /// excluded from CPU time.
     pub last_wait: std::time::Duration,
+    /// The current frame's successful window-image acquisition, consumed by iOS pacing.
+    /// Absent for skipped frames, offscreen rendering and frame generation.
+    pub acquired_at: Option<std::time::Instant>,
     /// Consumed by the client once per frame; absent when tracing is disabled.
     /// CPU time of the last `render`, waits excluded.
     pub last_encode: std::time::Duration,
@@ -4322,38 +4325,6 @@ impl Renderer {
             gpu_culling_offer
         };
         crate::graphics::offer_gpu_culling(gpu_culling_offer);
-        #[cfg(target_os = "ios")]
-        {
-            static REPORTED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let info = adapter.get_info();
-                let features = device.features();
-                let flags = adapter.get_downlevel_capabilities().flags;
-                let limits = device.limits();
-                log::info!(
-                    "Horizon renderer: [GpuCull] capabilities backend={:?} adapter={} first_instance={} indirect_count={} compute={} indirect={} base_vertex={} multi_draw={} storage_buffers={} workgroup_x={} invocations={} dispatch_dim={} buffer_bytes={} storage_binding_bytes={} storage_align={} uniform_align={} offer={:?} reason={:?}",
-                    info.backend,
-                    info.name,
-                    features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE),
-                    features.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT),
-                    flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS),
-                    flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION),
-                    flags.contains(wgpu::DownlevelFlags::BASE_VERTEX),
-                    multi_draw,
-                    limits.max_storage_buffers_per_shader_stage,
-                    limits.max_compute_workgroup_size_x,
-                    limits.max_compute_invocations_per_workgroup,
-                    limits.max_compute_workgroups_per_dimension,
-                    limits.max_buffer_size,
-                    limits.max_storage_buffer_binding_size,
-                    limits.min_storage_buffer_offset_alignment,
-                    limits.min_uniform_buffer_offset_alignment,
-                    gpu_culling_offer,
-                    gpu_culling_offer.reason(),
-                );
-            }
-        }
         // A new renderer runs no shader pack: the game loads the picked one on its
         // first world frame (`shader_pack`: the picked pack draws flat, a `shaders/`
         // pack or one of Horizon's own with `[shadow]`), and the frames before it, the
@@ -4477,6 +4448,7 @@ impl Renderer {
             gpu_times: Vec::new(),
             lightmap_pixels: [0; 16 * 16 * 4],
             last_wait: std::time::Duration::ZERO,
+            acquired_at: None,
             last_encode: std::time::Duration::ZERO,
             window,
             ray_scene: rt::scene::RayScene::forced(&device),
@@ -5103,18 +5075,7 @@ impl Renderer {
     /// sections' other walk marks (`SectionGpu::listed`) and the cave-culling
     /// graph's bits (`occlusion::Reach`), which are the same either way.
     pub fn set_gpu_culling(&mut self, on: bool) -> Result<()> {
-        // Capability/setup failures can be revisited by settings; report once per run.
-        static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let report = |why: &str| {
-            if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::warn!("Horizon renderer: GPU culling unavailable: {why}");
-            }
-        };
         if !on {
-            #[cfg(target_os = "ios")]
-            for counter in gpu_culling::ios_culling_counters() {
-                counter.set(0.0);
-            }
             if self.gpu_culling.take().is_some() {
                 forget_records(&mut self.sections, self.layout.sections());
             }
@@ -5125,7 +5086,6 @@ impl Renderer {
             return Ok(());
         }
         if let Some(why) = self.gpu_culling_offer.reason() {
-            report(why);
             return Err(why.into());
         }
         let test = self
@@ -5140,23 +5100,10 @@ impl Renderer {
         } else {
             gpu_culling::GpuCulling::new(&self.device, test)
         };
-        let mut gpu = match setup {
-            Ok(gpu) => gpu,
-            Err(offer) => {
-                // Keep the CPU renderer and disable retries until a new renderer.
-                self.offer_gpu_culling(offer);
-                let why = offer.reason().unwrap_or_default();
-                // iOS pipeline validation already logged its detailed error.
-                #[cfg(target_os = "ios")]
-                if offer == crate::graphics::GpuCullingOffer::Unsupported {
-                    REPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    report(why);
-                }
-                #[cfg(not(target_os = "ios"))]
-                report(why);
-                return Err(why.into());
-            }
+        let Some(mut gpu) = setup else {
+            // Not offered from now on: its switch greys out.
+            self.offer_gpu_culling(crate::graphics::GpuCullingOffer::Unsupported);
+            return Err("GPU culling could not be set up on this device".into());
         };
         let sections = self.layout.sections();
         for (key, s, bounds) in self.sections.iter_mut() {
@@ -7303,6 +7250,7 @@ impl Renderer {
     }
     #[horizon_mod_api_macros::replaceable]
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        self.acquired_at = None;
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
         if self.device_lost() {
@@ -7344,6 +7292,9 @@ impl Renderer {
             self.queue.submit([copies]);
         }
         // A scaled screenshot's frame never reached the window.
+        if !matches!(rendered, Ok(true)) || scaled.is_some() {
+            self.acquired_at = None;
+        }
         rendered.map(|drawn| drawn && scaled.is_none())
     }
     /// Whether the device's loss callback has fired. A surface reconfigure
@@ -7623,6 +7574,7 @@ impl Renderer {
             }
         };
         if surface_frame.is_some() {
+            self.acquired_at = Some(acquire + acquired_in);
             self.acquire_validation_failures = 0;
             self.frame_gen.paused = false;
         }
@@ -8074,23 +8026,6 @@ impl Renderer {
             }
         }
         self.gpu_frame = gpu_frame;
-        #[cfg(target_os = "ios")]
-        {
-            let fixed = gpu_frame && gpu_culling::metal_trial(&self.info);
-            let [active, visible, slots] = gpu_culling::ios_culling_counters();
-            active.set(if fixed { 1.0 } else { 0.0 });
-            if !fixed {
-                visible.set(0.0);
-                slots.set(0.0);
-            }
-            static ACTIVE_REPORTED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if fixed && !ACTIVE_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::info!(
-                    "Horizon renderer: [GpuCull] active path=fixed-indexed-indirect culling=frustum+distance+cave-if-enabled depth_occlusion=off; GPU Culling=Off selects CPU"
-                );
-            }
-        }
         let reachable = &self.occlusion;
         let cutout = &self.lod_cutout;
         // Sections fading out (`leave_section`) are past the render distance:
