@@ -360,6 +360,22 @@ fn id_workgroups(count: u32) -> u32 {
     count.div_ceil(WORKGROUP)
 }
 
+/// iOS capture gauges: active frame, visible All-stream commands, candidate slots.
+/// Visibility and slots arrive together through the existing asynchronous readback.
+#[cfg(target_os = "ios")]
+pub(super) fn ios_culling_counters() -> &'static [horizon_perf_format::Gauge; 3] {
+    static COUNTERS: std::sync::OnceLock<[horizon_perf_format::Gauge; 3]> =
+        std::sync::OnceLock::new();
+    COUNTERS.get_or_init(|| {
+        [
+            "renderer.gpu_culling.active",
+            "renderer.gpu_culling.visible_draws",
+            "renderer.gpu_culling.candidate_slots",
+        ]
+        .map(|name| horizon_perf_format::gauge(name, &[]))
+    })
+}
+
 /// The frustum test's unit: its terms are 256ths of a block.
 const SCALE: f64 = 256.0;
 /// f32's unit roundoff: one rounding of the walk's f32 frustum test is off by
@@ -907,6 +923,9 @@ struct Readback {
     cpu: [usize; 3],
     /// Its frame occluded: its counts carry the test's.
     occluded: bool,
+    /// Slots in one Fixed command stream of the same frame as these counts.
+    #[cfg(target_os = "ios")]
+    candidate_slots: u32,
 }
 
 /// The occlusion test (`gpu_occlusion.wgsl`): its boxes' pipeline and bind
@@ -1064,6 +1083,9 @@ pub(super) struct GpuCulling {
     /// Optional diagnostic cap per solid pass; above it the whole frame stays CPU-owned.
     fixed_command_limit: u64,
     fixed_limit_reported: bool,
+    /// Reject a delayed readback older than the last published iOS capture values.
+    #[cfg(target_os = "ios")]
+    ios_stats_frame: u64,
     /// `gpu_culling.wgsl`'s entry points: apply, cull, scan, scatter.
     pipelines: [wgpu::ComputePipeline; 4],
     layout: wgpu::BindGroupLayout,
@@ -1204,7 +1226,17 @@ impl GpuCulling {
         if memory.is_some() {
             return Err(GpuCullingOffer::OutOfMemory);
         }
-        if internal.or(validation).is_some() {
+        if let Some(error) = internal.or(validation) {
+            #[cfg(target_os = "ios")]
+            {
+                static REPORTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    log::warn!("Horizon renderer: [GpuCull] pipeline failed; CPU fallback: {error}");
+                }
+            }
+            #[cfg(not(target_os = "ios"))]
+            let _ = error;
             return Err(GpuCullingOffer::Unsupported);
         }
         let test = test.and_then(|color| BoxTest::new(device, color, &layout));
@@ -1222,6 +1254,8 @@ impl GpuCulling {
                     frame: 0,
                     cpu: [0; 3],
                     occluded: false,
+                    #[cfg(target_os = "ios")]
+                    candidate_slots: 0,
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -1230,6 +1264,8 @@ impl GpuCulling {
             mode,
             fixed_command_limit: u64::MAX,
             fixed_limit_reported: false,
+            #[cfg(target_os = "ios")]
+            ios_stats_frame: 0,
             pipelines,
             layout,
             params: try_create(
@@ -1779,6 +1815,10 @@ impl GpuCulling {
         }
         encoder.copy_buffer_to_buffer(&self.counts.buffer, 0, &r.buffer, 0, STATS * 4);
         (r.frame, r.cpu, r.occluded) = (frame, cpu, self.occluding);
+        #[cfg(target_os = "ios")]
+        {
+            r.candidate_slots = self.stream_draws;
+        }
         self.current = Some(self.next);
     }
 
@@ -1836,6 +1876,13 @@ impl GpuCulling {
                 }
                 let [sections, cpu_draws, calls] = r.cpu;
                 if newest.is_none_or(|(frame, _)| r.frame > frame) {
+                    #[cfg(target_os = "ios")]
+                    if self.mode == DrawMode::Fixed && r.frame > self.ios_stats_frame {
+                        self.ios_stats_frame = r.frame;
+                        let [_, visible, slots] = ios_culling_counters();
+                        visible.set(f64::from(draws));
+                        slots.set(f64::from(r.candidate_slots));
+                    }
                     newest = Some((
                         r.frame,
                         [sections + kept as usize, cpu_draws + draws as usize, calls],
