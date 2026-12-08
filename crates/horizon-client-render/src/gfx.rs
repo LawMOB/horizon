@@ -5071,6 +5071,13 @@ impl Renderer {
     /// sections' other walk marks (`SectionGpu::listed`) and the cave-culling
     /// graph's bits (`occlusion::Reach`), which are the same either way.
     pub fn set_gpu_culling(&mut self, on: bool) -> Result<()> {
+        // Capability/setup failures can be revisited by settings; report once per run.
+        static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let report = |why: &str| {
+            if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!("Horizon renderer: GPU culling unavailable: {why}");
+            }
+        };
         if !on {
             if self.gpu_culling.take().is_some() {
                 forget_records(&mut self.sections, self.layout.sections());
@@ -5082,6 +5089,7 @@ impl Renderer {
             return Ok(());
         }
         if let Some(why) = self.gpu_culling_offer.reason() {
+            report(why);
             return Err(why.into());
         }
         let test = self
@@ -5096,10 +5104,15 @@ impl Renderer {
         } else {
             gpu_culling::GpuCulling::new(&self.device, test)
         };
-        let Some(mut gpu) = setup else {
-            // Not offered from now on: its switch greys out.
-            self.offer_gpu_culling(crate::graphics::GpuCullingOffer::Unsupported);
-            return Err("GPU culling could not be set up on this device".into());
+        let mut gpu = match setup {
+            Ok(gpu) => gpu,
+            Err(offer) => {
+                // Keep the CPU renderer and disable retries until a new renderer.
+                self.offer_gpu_culling(offer);
+                let why = offer.reason().unwrap_or_default();
+                report(why);
+                return Err(why.into());
+            }
         };
         let sections = self.layout.sections();
         for (key, s, bounds) in self.sections.iter_mut() {
