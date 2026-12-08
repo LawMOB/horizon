@@ -834,8 +834,19 @@ impl Game<'_> {
         let limit = self.framerate_limit();
         #[cfg(target_os = "ios")]
         if !self.options.offscreen {
-            // Reference iOS pacing: leave the main loop free to deliver touch input.
-            super::event_loop::schedule_next_frame(limit);
+            // Pocket paces from the drawable, avoiding a second limiter beside FIFO.
+            // Use the screen's maximum: a display link requesting 30 Hz on a 60 Hz
+            // screen does not itself guarantee the game's lower cap.
+            let maximum = horizon_client::phone::ios::effective_frame_cap(260);
+            let acquired = self.renderer.as_mut().and_then(|renderer| {
+                renderer
+                    .acquired_at
+                    .take()
+                    .filter(|_| renderer.config.present_mode == wgpu::PresentMode::Fifo)
+                    .map(|at| (at, maximum))
+            });
+            // Keep the main loop free to deliver touch input until the deadline.
+            super::event_loop::schedule_next_frame(limit, acquired);
             return;
         }
         match self.settings.horizon.pacing {
