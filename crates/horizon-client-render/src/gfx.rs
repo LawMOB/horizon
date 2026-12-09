@@ -5100,10 +5100,16 @@ impl Renderer {
         } else {
             gpu_culling::GpuCulling::new(&self.device, test)
         };
-        let Some(mut gpu) = setup else {
-            // Not offered from now on: its switch greys out.
-            self.offer_gpu_culling(crate::graphics::GpuCullingOffer::Unsupported);
-            return Err("GPU culling could not be set up on this device".into());
+        let mut gpu = match setup {
+            Ok(gpu) => gpu,
+            Err(offer) => {
+                // Not offered from now on: its switch greys out with this reason.
+                self.offer_gpu_culling(offer);
+                return Err(offer
+                    .reason()
+                    .unwrap_or("GPU culling could not be set up on this device")
+                    .into());
+            }
         };
         let sections = self.layout.sections();
         for (key, s, bounds) in self.sections.iter_mut() {
