@@ -338,44 +338,11 @@ const PROBE: u32 = 16;
 const FIXED: u32 = 32;
 /// Ids per block (the shader's `BLOCK`), and the workgroup of the passes over ids.
 const WORKGROUP: u32 = 64;
-/// `scan` assigns one whole page to a workgroup (`gpu_culling.wgsl`).
-const SCAN_WORKGROUP: u32 = 256;
-/// Five 32-bit words in `DrawIndexedIndirectArgs`, also written by scatter.
-const DRAW_BYTES: u64 = 20;
 /// Workgroups along x when there are more (the shader's `ROW`).
 const ROW: u32 = 65535;
-
 /// Changed records past which the whole table is written at once: their
 /// updates would pass a megabyte, the staging belt's chunk (`upload::Uploads`).
 const DIRTY_LIMIT: usize = (1 << 20) / Update::BYTES as usize;
-
-/// Bound a submitted or cleared command range to its actual allocation.
-fn command_range(first: u64, count: u64, bytes: u64) -> std::ops::Range<u64> {
-    let capacity = bytes / DRAW_BYTES;
-    first.min(capacity)..first.saturating_add(count).min(capacity)
-}
-
-/// apply/cull/scatter process one id per lane; scan instead owns a whole page.
-fn id_workgroups(count: u32) -> u32 {
-    count.div_ceil(WORKGROUP)
-}
-
-/// iOS capture gauges: active frame, visible All-stream commands, candidate slots.
-/// Visibility and slots arrive together through the existing asynchronous readback.
-#[cfg(target_os = "ios")]
-pub(super) fn ios_culling_counters() -> &'static [horizon_perf_format::Gauge; 3] {
-    static COUNTERS: std::sync::OnceLock<[horizon_perf_format::Gauge; 3]> =
-        std::sync::OnceLock::new();
-    COUNTERS.get_or_init(|| {
-        [
-            "renderer.gpu_culling.active",
-            "renderer.gpu_culling.visible_draws",
-            "renderer.gpu_culling.candidate_slots",
-        ]
-        .map(|name| horizon_perf_format::gauge(name, &[]))
-    })
-}
-
 /// The frustum test's unit: its terms are 256ths of a block.
 const SCALE: f64 = 256.0;
 /// f32's unit roundoff: one rounding of the walk's f32 frustum test is off by
@@ -611,8 +578,8 @@ pub(super) fn supported(
             )
             && limits.max_storage_buffers_per_shader_stage >= 8
             // scan's workgroup is larger than apply/cull/scatter's WORKGROUP.
-            && limits.max_compute_invocations_per_workgroup >= SCAN_WORKGROUP
-            && limits.max_compute_workgroup_size_x >= SCAN_WORKGROUP
+            && limits.max_compute_invocations_per_workgroup >= 256
+            && limits.max_compute_workgroup_size_x >= 256
             && limits.max_compute_workgroups_per_dimension >= ROW)
 }
 
@@ -923,9 +890,6 @@ struct Readback {
     cpu: [usize; 3],
     /// Its frame occluded: its counts carry the test's.
     occluded: bool,
-    /// Slots in one Fixed command stream of the same frame as these counts.
-    #[cfg(target_os = "ios")]
-    candidate_slots: u32,
 }
 
 /// The occlusion test (`gpu_occlusion.wgsl`): its boxes' pipeline and bind
@@ -1080,12 +1044,6 @@ enum DrawMode {
 /// is switched on, dropped when it is switched off.
 pub(super) struct GpuCulling {
     mode: DrawMode,
-    /// Optional diagnostic cap per solid pass; above it the whole frame stays CPU-owned.
-    fixed_command_limit: u64,
-    fixed_limit_reported: bool,
-    /// Reject a delayed readback older than the last published iOS capture values.
-    #[cfg(target_os = "ios")]
-    ios_stats_frame: u64,
     /// `gpu_culling.wgsl`'s entry points: apply, cull, scan, scatter.
     pipelines: [wgpu::ComputePipeline; 4],
     layout: wgpu::BindGroupLayout,
@@ -1142,9 +1100,9 @@ pub(super) struct GpuCulling {
 }
 
 impl GpuCulling {
-    /// Returns the capability or allocation failure for the settings' reason.
-    /// Allocation failures are caught, not raised. `test` is
-    /// the world pass's colour format, where frames can run the occlusion test.
+    /// Returns why setup failed: unsupported pipelines or missing buffer memory
+    /// (caught, not raised: raised errors are fatal). `test` is the world pass's
+    /// colour format, where frames can run the occlusion test.
     pub fn new(
         device: &wgpu::Device,
         test: Option<wgpu::TextureFormat>,
@@ -1155,12 +1113,7 @@ impl GpuCulling {
     /// The Metal A13 experiment: ordinary multi-draws over zero-padded regions.
     /// Metal has no supported early-depth box test, so it never creates one.
     pub fn new_metal_trial(device: &wgpu::Device) -> Result<Self, GpuCullingOffer> {
-        let mut gpu = Self::new_with_mode(device, None, DrawMode::Fixed)?;
-        // No cap by default. Zero forces CPU frames for a diagnostic comparison.
-        gpu.fixed_command_limit = std::env::var("HORIZON_METAL_GPU_CULLING_MAX_COMMANDS")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .map_or(u64::MAX, u64::from);
+        let gpu = Self::new_with_mode(device, None, DrawMode::Fixed)?;
         log::info!(
             "Horizon renderer: experimental Metal A13 fixed-capacity GPU culling v2 (split ranges)"
         );
@@ -1174,7 +1127,6 @@ impl GpuCulling {
     ) -> Result<Self, GpuCullingOffer> {
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -1220,23 +1172,9 @@ impl GpuCulling {
                 cache: None,
             })
         });
-        let memory = pollster::block_on(memory.pop());
         let internal = pollster::block_on(internal.pop());
-        let validation = pollster::block_on(validation.pop());
-        if memory.is_some() {
-            return Err(GpuCullingOffer::OutOfMemory);
-        }
-        if let Some(error) = internal.or(validation) {
-            #[cfg(target_os = "ios")]
-            {
-                static REPORTED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !REPORTED.swap(true, Ordering::Relaxed) {
-                    log::warn!("Horizon renderer: [GpuCull] pipeline failed; CPU fallback: {error}");
-                }
-            }
-            #[cfg(not(target_os = "ios"))]
-            let _ = error;
+        if let Some(e) = internal.or(pollster::block_on(validation.pop())) {
+            log::warn!("Horizon renderer: GPU culling unavailable ({e})");
             return Err(GpuCullingOffer::Unsupported);
         }
         let test = test.and_then(|color| BoxTest::new(device, color, &layout));
@@ -1254,18 +1192,12 @@ impl GpuCulling {
                     frame: 0,
                     cpu: [0; 3],
                     occluded: false,
-                    #[cfg(target_os = "ios")]
-                    candidate_slots: 0,
                 })
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(GpuCullingOffer::OutOfMemory)?;
         Ok(Self {
             mode,
-            fixed_command_limit: u64::MAX,
-            fixed_limit_reported: false,
-            #[cfg(target_os = "ios")]
-            ios_stats_frame: 0,
             pipelines,
             layout,
             params: try_create(
@@ -1357,10 +1289,6 @@ impl GpuCulling {
         })
     }
 
-    // Uploads are encoder copies from GPU-completion-recalled staging buffers.
-    // Queue::write_buffer waits for the preceding frame to be submitted; the
-    // same GPU queue orders its reads before this frame's copies/clear/compute.
-    // No destination buffer is mapped or overwritten directly by the CPU.
     /// Records the frame's uploads into `encoder` and clears its counts, before
     /// the walk: the records that changed (through the queue when the whole
     /// table goes), the origins along each axis and the frustum planes' terms
@@ -1429,23 +1357,11 @@ impl GpuCulling {
             DrawMode::Counted => RUNS,
             DrawMode::Fixed => 1,
         };
-        let total = self.records.page_sections.iter().try_fold(0u32, |sum, &size| {
-            sum.checked_add(size.checked_mul(runs)?)
-        })?;
-        if self.mode == DrawMode::Fixed && u64::from(total) > self.fixed_command_limit {
-            if !self.fixed_limit_reported {
-                log::info!(
-                    "Horizon renderer: Metal GPU culling CPU fallback: {total} commands per solid pass exceed HORIZON_METAL_GPU_CULLING_MAX_COMMANDS={}",
-                    self.fixed_command_limit
-                );
-                self.fixed_limit_reported = true;
-            }
-            return Some(Prepared::Cpu);
-        }
+        let total = runs * self.records.page_sections.iter().sum::<u32>();
         let streams = if self.mode == DrawMode::Fixed { 3 } else { 1 };
         // The statistics, each page's count in both phases, each block's per
         // page in both phases, then where the test exists the boxes to test.
-        let blocks = u64::from(id_workgroups(ids));
+        let blocks = u64::from(ids.div_ceil(WORKGROUP));
         let phase1_end = STATS + u64::from(pass_pages) * (2 + blocks);
         let tests_at = phase1_end + u64::from(pass_pages) * blocks;
         let count_words = match self.test {
@@ -1597,9 +1513,12 @@ impl GpuCulling {
     /// Fixed submission reads the current regions in all three streams. Tails
     /// outside them are never submitted, and are cleared if they return to use.
     fn clear_draws(&self, encoder: &mut wgpu::CommandEncoder, stream_draws: u32) {
-        let range = command_range(0, u64::from(stream_draws) * 3, self.draws.bytes);
-        if self.mode == DrawMode::Fixed && !range.is_empty() {
-            encoder.clear_buffer(&self.draws.buffer, 0, Some(range.end * DRAW_BYTES));
+        if self.mode == DrawMode::Fixed && stream_draws > 0 {
+            encoder.clear_buffer(
+                &self.draws.buffer,
+                0,
+                Some(u64::from(stream_draws) * 3 * 20),
+            );
         }
     }
 
@@ -1633,17 +1552,11 @@ impl GpuCulling {
         let Some(group) = self.group.as_ref().filter(|_| self.ids > 0) else {
             return;
         };
-        let _span = crate::spans::guard(if self.mode == DrawMode::Fixed {
-            "gpu culling fixed dispatch"
-        } else {
-            "gpu culling counted dispatch"
-        });
         let [apply, cull, scan, scatter] = &self.pipelines;
-        let blocks = id_workgroups(self.ids);
+        let blocks = self.ids.div_ceil(WORKGROUP);
         let rows = [blocks.min(ROW), blocks.div_ceil(ROW)];
-        let updates = [id_workgroups(self.n_updates), 1];
+        let updates = [self.n_updates.div_ceil(WORKGROUP), 1];
         let (mut apply, mut cull) = (step(group, apply, updates), step(group, cull, rows));
-        // scan is one 256-lane workgroup per page, not per 256 candidates.
         let pages = [self.pass_pages, 1];
         let (mut scan, mut scatter) = (step(group, scan, pages), step(group, scatter, rows));
         let mut parts: [super::pack_timing::Part<'_>; 4] = [
@@ -1686,11 +1599,6 @@ impl GpuCulling {
         if self.pages.is_empty() {
             return;
         }
-        let _span = crate::spans::guard(if self.mode == DrawMode::Fixed {
-            "gpu culling fixed draw"
-        } else {
-            "gpu culling counted draw"
-        });
         pass.set_vertex_buffer(1, self.origins.buffer.slice(..));
         for &(page, first, size) in &self.pages {
             pass.set_vertex_buffer(0, arena.buffer(page).slice(..));
@@ -1714,16 +1622,8 @@ impl GpuCulling {
                         Part::Opaque => 1,
                         Part::Cutout => 2,
                     };
-                    let count = size.min(self.stream_draws.saturating_sub(first));
                     let first = u64::from(first) + u64::from(self.stream_draws) * stream;
-                    let range = command_range(first, u64::from(count), self.draws.bytes);
-                    if !range.is_empty() {
-                        pass.multi_draw_indexed_indirect(
-                            &self.draws.buffer,
-                            range.start * DRAW_BYTES,
-                            (range.end - range.start) as u32,
-                        );
-                    }
+                    pass.multi_draw_indexed_indirect(&self.draws.buffer, first * 20, size);
                 }
             }
         }
@@ -1734,15 +1634,7 @@ impl GpuCulling {
     pub fn draw_calls(&self) -> usize {
         match self.mode {
             DrawMode::Counted => self.pages.len(),
-            DrawMode::Fixed => self
-                .pages
-                .iter()
-                .map(|&(_, first, size)| {
-                    let count = size.min(self.stream_draws.saturating_sub(first));
-                    let range = command_range(u64::from(first), u64::from(count), self.draws.bytes);
-                    (range.end - range.start) as usize
-                })
-                .sum(),
+            DrawMode::Fixed => self.pages.iter().map(|&(_, _, size)| size as usize).sum(),
         }
     }
 
@@ -1786,7 +1678,7 @@ impl GpuCulling {
         // Phase 2 reuses phase 1's regions, often with fewer commands.
         self.clear_draws(encoder, self.stream_draws);
         let [count2, scan2, scatter2] = &test.phase2;
-        let blocks = id_workgroups(self.ids);
+        let blocks = self.ids.div_ceil(WORKGROUP);
         let rows = [blocks.min(ROW), blocks.div_ceil(ROW)];
         let pages = [self.pass_pages, 1];
         let (mut count, mut scatter) = (step(group, count2, rows), step(group, scatter2, rows));
@@ -1815,10 +1707,6 @@ impl GpuCulling {
         }
         encoder.copy_buffer_to_buffer(&self.counts.buffer, 0, &r.buffer, 0, STATS * 4);
         (r.frame, r.cpu, r.occluded) = (frame, cpu, self.occluding);
-        #[cfg(target_os = "ios")]
-        {
-            r.candidate_slots = self.stream_draws;
-        }
         self.current = Some(self.next);
     }
 
@@ -1876,13 +1764,6 @@ impl GpuCulling {
                 }
                 let [sections, cpu_draws, calls] = r.cpu;
                 if newest.is_none_or(|(frame, _)| r.frame > frame) {
-                    #[cfg(target_os = "ios")]
-                    if self.mode == DrawMode::Fixed && r.frame > self.ios_stats_frame {
-                        self.ios_stats_frame = r.frame;
-                        let [_, visible, slots] = ios_culling_counters();
-                        visible.set(f64::from(draws));
-                        slots.set(f64::from(r.candidate_slots));
-                    }
                     newest = Some((
                         r.frame,
                         [sections + kept as usize, cpu_draws + draws as usize, calls],
@@ -4170,33 +4051,5 @@ struct Quad {
                 "packed parts keep bases, ids and fading holes"
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod fixed_submission_tests {
-    use super::{command_range, id_workgroups};
-
-    #[test]
-    fn dispatch_covers_partial_workgroups_without_dispatching_zero_candidates() {
-        for (candidates, groups) in [(0, 0), (1, 1), (63, 1), (64, 1), (65, 2)] {
-            assert_eq!(id_workgroups(candidates), groups);
-        }
-        assert_eq!(id_workgroups(u32::MAX), 67_108_864);
-    }
-
-    #[test]
-    fn submitted_ranges_stop_at_capacity_even_with_overflowing_inputs() {
-        assert_eq!(command_range(2, 9, 100), 2..5);
-        assert_eq!(command_range(6, 1, 100), 5..5);
-        assert_eq!(command_range(u64::MAX, u64::MAX, 100), 5..5);
-        assert_eq!(command_range(0, 1, 19), 0..0);
-    }
-
-    #[test]
-    fn zero_candidates_submit_and_clear_no_slots() {
-        assert_eq!(command_range(0, 0, 4096), 0..0);
-        assert_eq!(command_range(0, 1, 0), 0..0);
-        assert_eq!(id_workgroups(0), 0);
     }
 }
