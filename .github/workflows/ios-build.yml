@@ -1,4 +1,4 @@
-name: iOS build
+name: Build Horizon for iOS
 
 on:
   push:
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: iOS packaging profile
+        description: Choose the IPA variant to package
         required: true
         default: standard
         type: choice
@@ -37,10 +37,11 @@ env:
 
 jobs:
   ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check the Apple toolchain
@@ -51,7 +52,8 @@ jobs:
           bash tools/ci/rustup_install.sh --profile minimal --target aarch64-apple-ios
           rustc --version
           cargo --version
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ios-release
       - name: Build Horizon iOS
@@ -60,7 +62,7 @@ jobs:
           cargo build --locked --release --target aarch64-apple-ios \
             -p horizon-official --bin horizon-official \
             --no-default-features --features audio,horizon-extras
-      - name: Package IPA
+      - name: Package ${{ inputs.profile || 'standard' }} IPA
         env:
           IOS_PROFILE: ${{ inputs.profile || 'standard' }}
         run: |
@@ -68,9 +70,10 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/horizon-official/Cargo.toml | head -1)
           bash packaging/ios/package.sh \
             target/aarch64-apple-ios/release/horizon-official "$version" dist
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload selected IPA
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Horizon-ios
+          name: Horizon-${{ inputs.profile || 'standard' }}
           path: dist/*.ipa
           if-no-files-found: error
           retention-days: 3
