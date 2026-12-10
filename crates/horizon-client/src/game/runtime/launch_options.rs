@@ -193,13 +193,22 @@ impl Options {
             .join("resources");
         let mut o = Self {
             resources: if cfg!(target_os = "ios")
-                && context.game_dir.join("resources").join("horizon-resources.json").exists()
+                && context.game_dir.join("resources").join("horizon-resources.json").is_file()
             {
                 context.game_dir.join("resources")
-            } else if sibling.join("horizon-resources.json").exists() {
+            } else if sibling.join("horizon-resources.json").is_file() {
                 sibling
             } else {
-                std::path::Path::new(".local/horizon-client").join(horizon_core::VANILLA_VERSION)
+                let legacy = std::path::Path::new(".local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION);
+                if cfg!(target_os = "ios")
+                    && !context.game_dir.join(&legacy).join("horizon-resources.json").is_file()
+                {
+                    // First launch points to Files without hiding an existing installation.
+                    context.game_dir.join("resources")
+                } else {
+                    legacy
+                }
             },
             distance: 12,
             distance_override: None,
