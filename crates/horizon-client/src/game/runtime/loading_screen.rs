@@ -79,6 +79,7 @@ pub(super) struct Loading {
     pub(super) ui_at: Option<Instant>,
     pub(super) title_drawn: bool,
     pub(super) menu: startup_menu::StartupMenu,
+    pub(super) touch_mouse: horizon_client_input::touch::TouchMouse,
     pub(super) error: Option<Box<dyn std::error::Error>>,
 }
 /// How long the handoff waits for the first title frame before building the
@@ -199,6 +200,12 @@ impl Loading {
         mut event: WindowEvent,
     ) {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            return;
+        }
+        if matches!(&event, WindowEvent::Touch(_)) {
+            for translated in self.touch_mouse.translate(event) {
+                self.window_event(event_loop, id, translated);
+            }
             return;
         }
         follow_keymap(&mut event);
