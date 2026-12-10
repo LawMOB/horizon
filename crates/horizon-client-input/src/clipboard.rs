@@ -4,7 +4,7 @@
 //! `ChatFormatting.stripFormatting`.
 
 use std::cell::RefCell;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::cell::RefMut;
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 
@@ -122,6 +122,40 @@ pub trait Clipboard {
     fn set(&mut self, text: &str);
 }
 
+/// iOS has no arboard backend: use UIKit's general pasteboard.
+#[cfg(target_os = "ios")]
+#[allow(unsafe_code)]
+mod arboard {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+
+    pub struct Clipboard;
+    pub enum Error { ContentNotAvailable, Unavailable }
+
+    fn general() -> Option<Retained<AnyObject>> {
+        // SAFETY: UIKit returns the shared pasteboard object.
+        unsafe { msg_send![class!(UIPasteboard), generalPasteboard] }
+    }
+    impl Clipboard {
+        pub fn new() -> Result<Self, Error> { Ok(Self) }
+        pub fn get_text(&mut self) -> Result<String, Error> {
+            let board = general().ok_or(Error::Unavailable)?;
+            // SAFETY: UIPasteboard.string returns an NSString or nil.
+            let text: Option<Retained<NSString>> = unsafe { msg_send![&*board, string] };
+            text.map(|t| t.to_string()).ok_or(Error::ContentNotAvailable)
+        }
+        pub fn set_text(&mut self, text: String) -> Result<(), Error> {
+            let board = general().ok_or(Error::Unavailable)?;
+            let text = NSString::from_str(&text);
+            // SAFETY: UIPasteboard accepts an NSString.
+            let () = unsafe { msg_send![&*board, setString: &*text] };
+            Ok(())
+        }
+    }
+}
+
 /// The system clipboard (`ClipboardManager`). On Wayland, arboard uses the
 /// data-control protocol and falls back to X11 (XWayland) on compositors
 /// without it. When no system clipboard can be reached, text copied in the
@@ -130,7 +164,7 @@ pub trait Clipboard {
 /// It reads and writes through `&self`, as a mod's `ClientHost` reaches it.
 #[derive(Default)]
 pub struct SystemClipboard {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     system: RefCell<Option<arboard::Clipboard>>,
     /// The text Horizon last copied (`horizon-ctl status`).
     copied: RefCell<Option<String>>,
@@ -142,7 +176,7 @@ impl SystemClipboard {
         self.copied.borrow().clone()
     }
     /// The system clipboard, connected on first use.
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn system(&self) -> RefMut<'_, Option<arboard::Clipboard>> {
         let mut system = self.system.borrow_mut();
         if system.is_none() {
@@ -152,9 +186,17 @@ impl SystemClipboard {
     }
     /// `KeyboardHandler.getClipboard`: empty when there is no text.
     pub fn text(&self) -> String {
+        #[cfg(target_os = "ios")]
+        {
+            let mut board = arboard::Clipboard::new().ok();
+            return match board.as_mut().and_then(|b| b.get_text().ok()) {
+                Some(text) => text,
+                None => self.copied().unwrap_or_default(),
+            };
+        }
         #[cfg(target_os = "android")]
         return self.copied().unwrap_or_default();
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let mut system = self.system();
             let Some(board) = system.as_mut() else {
@@ -177,7 +219,11 @@ impl SystemClipboard {
             return;
         }
         *self.copied.borrow_mut() = Some(text.to_owned());
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "ios")]
+        if let Some(mut board) = arboard::Clipboard::new().ok() {
+            let _ = board.set_text(text.to_owned());
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let mut system = self.system();
             if let Some(board) = system.as_mut()
