@@ -1,8 +1,9 @@
 name: Build Horizon for iOS
+run-name: iOS ${{ inputs.profile || 'standard' }} (${{ inputs.runner || 'auto' }})
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ios-port-*']
     paths:
       - '.github/workflows/ios-build.yml'
       - 'crates/**'
@@ -11,6 +12,7 @@ on:
       - 'tools/ci/rust-version'
       - 'tools/ci/rustup_install.sh'
       - 'tools/ci/ios-toolchain.sh'
+      - 'tools/ci/ios_runner_fallback.cjs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'packaging/ios/**'
@@ -24,7 +26,22 @@ on:
         options:
           - standard
           - jailbreak
+      runner:
+        description: Auto tries Apple Silicon, then Intel after 5 minutes in the queue
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - apple-silicon
+          - intel
+      source_sha:
+        description: Leave empty; automatic retries use this to preserve the source commit
+        required: false
+        default: ''
+        type: string
 
+# An automatic Intel retry replaces the waiting Silicon run for this same ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -36,13 +53,37 @@ env:
   IPHONEOS_DEPLOYMENT_TARGET: '16.0'
 
 jobs:
+  runner-fallback:
+    name: Watch Apple Silicon queue
+    if: ${{ inputs.runner == '' || inputs.runner == 'auto' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # If API dispatch is unavailable, keep the original build waiting for Silicon.
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check out workflow tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Retry on Intel if Silicon has no runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IOS_PROFILE: ${{ inputs.profile || 'standard' }}
+          IOS_SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+        run: node tools/ci/ios_runner_fallback.cjs
+
   ipa:
-    runs-on: macos-15-intel
-    timeout-minutes: 250
+    name: Build IPA (${{ inputs.runner == 'intel' && 'macos-15-intel' || 'macos-15' }})
+    runs-on: ${{ inputs.runner == 'intel' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: ${{ inputs.runner == 'intel' && 180 || 120 }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - name: Check the Apple toolchain
         run: bash tools/ci/ios-toolchain.sh
@@ -55,7 +96,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ios-release
+          key: ios-release-${{ runner.arch }}
       - name: Build Horizon iOS
         run: |
           set -euo pipefail
