@@ -6,8 +6,8 @@
 #
 #   packaging/ios/package.sh BINARY VERSION OUTDIR
 #
-# IOS_PROFILE=jailbreak-ram embeds memory entitlements with an ad-hoc signature for
-# TrollStore Lite on a jailbroken device, producing Horizon-jailbreak-ram.ipa.
+# IOS_PROFILE=jailbreak embeds memory entitlements with an ad-hoc signature for
+# TrollStore Lite on a jailbroken device, producing Horizon-jailbreak.ipa.
 # The default standard profile produces Horizon.ipa.
 #
 # IOS_INSTANCE (digits) makes it a separate instance: identifier dev.horizon.game.i<digits>, link
@@ -21,14 +21,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 profile=${IOS_PROFILE:-standard}
 case "$profile" in
   standard) ipa_name=Horizon.ipa ;;
-  jailbreak-ram)
-    ipa_name=Horizon-jailbreak-ram.ipa
+  jailbreak)
+    ipa_name=Horizon-jailbreak.ipa
     if [[ -n "${IOS_SIGN_IDENTITY:-}" || -n "${IOS_PROVISIONING_PROFILE:-}" ]]; then
-      echo "jailbreak-ram uses ad-hoc signing; unset IOS_SIGN_IDENTITY and IOS_PROVISIONING_PROFILE" >&2
+      echo "jailbreak uses ad-hoc signing; unset IOS_SIGN_IDENTITY and IOS_PROVISIONING_PROFILE" >&2
       exit 1
     fi
     ;;
-  *) echo "IOS_PROFILE must be standard or jailbreak-ram" >&2; exit 1 ;;
+  *) echo "IOS_PROFILE must be standard or jailbreak" >&2; exit 1 ;;
 esac
 binary=$1
 version=$2
@@ -76,8 +76,8 @@ xcrun ibtool --compile "$app/LaunchScreen.storyboardc" "$here/LaunchScreen.story
   --module Horizon
 printf 'APPL????' > "$app/PkgInfo"
 
-if [[ "$profile" == jailbreak-ram ]]; then
-  entitlements="$here/entitlements-jailbreak-ram.plist"
+if [[ "$profile" == jailbreak ]]; then
+  entitlements="$here/entitlements-jailbreak.plist"
   plutil -lint "$entitlements"
   codesign --force --sign - --timestamp=none --generate-entitlement-der \
     --entitlements "$entitlements" "$app"
