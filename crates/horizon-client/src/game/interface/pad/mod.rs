@@ -71,6 +71,12 @@ pub(super) struct Pads {
     devices: hardware::Devices,
     /// The virtual pad of `horizon-ctl pad`.
     injected: PadState,
+    /// On-screen touch controls. They feed gameplay state without making a
+    /// hardware controller active in menus.
+    pub(super) touch: horizon_client_render::touch::TouchControls,
+    pub(super) touch_state: PadState,
+    pub(super) touch_mouse: horizon_client_input::touch::TouchMouse,
+    pub(super) touch_loaded: bool,
     /// The virtual pad was in use at the last poll.
     virtual_input: bool,
     /// Buttons a `pad ... tap` releases at the next poll.
@@ -396,7 +402,9 @@ impl Game<'_> {
 
     /// Once per loop iteration: read the pads and act on button changes.
     pub(super) fn poll_pads(&mut self, event_loop: &dyn EventLoopCtl) {
-        self.pad.virtual_input = self.pad.injected != PadState::default();
+        self.pad.touch_state = self.pad.touch.poll_state();
+        let touch_live = self.pad.touch_state != PadState::default();
+        self.pad.virtual_input = self.pad.injected != PadState::default() || touch_live;
         let context = self.pad_context();
         if let Some(old) = self.pad.context.filter(|old| *old != context) {
             if old.screen != context.screen {
@@ -408,7 +416,7 @@ impl Game<'_> {
         // A registered input source drives in the pad modules' place: they read no pad and act on
         // nothing, as when controllers are off, so a pad's events can't disagree with what the
         // source answers.
-        if !self.settings.controller.enabled || self.input_source.is_some() {
+        if (!self.settings.controller.enabled && !touch_live) || self.input_source.is_some() {
             self.pad_output_off();
             self.pad_cancel_inputs(event_loop);
             // The radial menu closed with the pad: its overlay fades out, as for a cancel.
@@ -456,7 +464,7 @@ impl Game<'_> {
         }
         self.ui.options.pad_glyphs = Glyphs::of(&self.settings.controller, self.pad.style);
         self.ui.options.pad_driving = self.pad.in_use && self.pad_focus_mode();
-        let mut state = hardware.merge(&self.pad.injected);
+        let mut state = hardware.merge(&self.pad.injected).merge(&self.pad.touch_state);
         for button in std::mem::take(&mut self.pad.taps) {
             self.pad.injected.set(button, false);
         }
