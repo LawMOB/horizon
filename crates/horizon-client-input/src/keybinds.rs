@@ -322,13 +322,25 @@ pub use horizon_client_core::key_display::{
     reset_action_bindings, set_action_binding, set_action_resolver,
 };
 
+/// The unmodified layout key when the backend exposes it.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub fn layout_key(event: &winit::event::KeyEvent) -> winit::keyboard::Key {
+    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+    event.key_without_modifiers()
+}
+
+/// Mobile backends supply the logical key without the modifier supplement.
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub fn layout_key(event: &winit::event::KeyEvent) -> winit::keyboard::Key {
+    event.logical_key.clone()
+}
+
 /// A key event: what the layout writes on its key, without modifiers, names
 /// that key from now on (`key_display::learn_layout`), so an AZERTY player's
 /// Q key shows A.
 #[cfg(not(target_os = "android"))]
 pub fn learn_layout(event: &winit::event::KeyEvent) {
     use winit::keyboard::{Key, PhysicalKey};
-    use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
     let PhysicalKey::Code(code) = event.physical_key else {
         return;
     };
@@ -336,7 +348,7 @@ pub fn learn_layout(event: &winit::event::KeyEvent) {
         return;
     };
     let learn = horizon_client_core::key_display::learn_layout;
-    match event.key_without_modifiers() {
+    match layout_key(event) {
         Key::Character(text) => learn(name, &text),
         Key::Dead(Some(c)) => learn(name, c.encode_utf8(&mut [0; 4])),
         _ => {}
@@ -391,13 +403,13 @@ pub fn raw_key_code(physical: winit::keyboard::PhysicalKey) -> u32 {
             NativeKeyCode::MacOS(c) | NativeKeyCode::Windows(c) => c.into(),
             NativeKeyCode::Unidentified => 0,
         },
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         PhysicalKey::Code(_) => {
             use winit::platform::scancode::PhysicalKeyExtScancode;
             physical.to_scancode().unwrap_or(0)
         }
         // Android does not expose winit's platform scancode extension.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         PhysicalKey::Code(_) => 0,
     }
 }
@@ -837,7 +849,7 @@ mod tests {
             raw_key_code(PhysicalKey::Unidentified(NativeKeyCode::Android(0x2a))),
             0x2a
         );
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         assert_eq!(raw_key_code(w), 0);
     }
 }
