@@ -196,3 +196,8 @@ horizon-gameplay = { path = "../horizon-gameplay", features = ["test-support"] }
 horizon-perf = { path = "../horizon-perf" }
 # Every WGSL shader translated as wgpu's DirectX 12 backend does (gfx.rs tests).
 naga = { version = "30.0.1", features = ["wgsl-in", "hlsl-out", "msl-out", "spv-out"] }
+
+# UIKit fixes its main stack at about 1 MiB; event callbacks keep the same
+# thread while reserving enough stack for renderer creation and game setup.
+[target.'cfg(target_os = "ios")'.dependencies]
+stacker = "0.1"
