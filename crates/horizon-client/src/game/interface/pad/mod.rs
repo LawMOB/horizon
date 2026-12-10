@@ -404,6 +404,7 @@ impl Game<'_> {
     pub(super) fn poll_pads(&mut self, event_loop: &dyn EventLoopCtl) {
         self.pad.touch_state = self.pad.touch.poll_state();
         let touch_live = self.pad.touch_state != PadState::default();
+        let pad_on = self.settings.controller.enabled;
         self.pad.virtual_input = self.pad.injected != PadState::default() || touch_live;
         let context = self.pad_context();
         if let Some(old) = self.pad.context.filter(|old| *old != context) {
@@ -431,7 +432,10 @@ impl Game<'_> {
             }
             return;
         }
-        let hardware = match self.pad.feed {
+        let hardware = if !pad_on {
+            PadState::default()
+        } else {
+            match self.pad.feed {
             // A scripted run leaves the person's pad at rest and unread, as the window drops
             // their keys and mouse: a read makes a newly touched pad the active one, which lets
             // go of the run's A held in a menu. A held button lets go as the run starts and is
@@ -439,6 +443,7 @@ impl Game<'_> {
             _ if self.scripted_run() => PadState::default(),
             Some(state) => state,
             None => self.pad.read(),
+            }
         };
         // A Nintendo pad going by its letters is read that way: its own, or the one
         // splitscreen's router feeds this player.
@@ -464,7 +469,12 @@ impl Game<'_> {
         }
         self.ui.options.pad_glyphs = Glyphs::of(&self.settings.controller, self.pad.style);
         self.ui.options.pad_driving = self.pad.in_use && self.pad_focus_mode();
-        let mut state = hardware.merge(&self.pad.injected).merge(&self.pad.touch_state);
+        let pad_state = if pad_on {
+            hardware.merge(&self.pad.injected)
+        } else {
+            hardware
+        };
+        let mut state = pad_state.merge(&self.pad.touch_state);
         for button in std::mem::take(&mut self.pad.taps) {
             self.pad.injected.set(button, false);
         }
@@ -484,7 +494,7 @@ impl Game<'_> {
             }
             return;
         }
-        let activity = self.pad.activity.observe(&state, &self.settings.controller);
+        let activity = self.pad.activity.observe(&pad_state, &self.settings.controller);
         for (i, (stick, deadzone)) in [
             (&mut state.left, self.settings.controller.move_deadzone),
             (&mut state.right, self.settings.controller.look_deadzone),
@@ -883,7 +893,8 @@ impl Game<'_> {
 
     fn pad_move_axes(&self) -> Option<[f32; 2]> {
         let settings = &self.settings.controller;
-        if !settings.enabled
+        let touch_axes = self.pad.touch_state.left;
+        if (!settings.enabled && touch_axes == [0.0; 2])
             || self.pad_in_menu()
             || !self.pad_focused()
             || (self.pad_radial_captures() && self.pad_radial_selects(0))
