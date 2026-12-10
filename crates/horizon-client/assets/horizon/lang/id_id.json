@@ -1,4 +1,5 @@
 {
+  "horizon.no_resources.ios": "Unduh data game yang sudah dipersiapkan dari workflow \"iOS resources\" untuk build Horizon yang sama. Ekstrak ZIP dan salin folder resources ke Di iPhone Saya > Horizon > resources di File. Pastikan horizon-resources.json langsung berada di folder tersebut, lalu tutup dan buka kembali Horizon.",
   "%s KiB/frame": "%s KiB/bingkai",
   "%s MiB/frame": "%s MiB/bingkai",
   "%s chunks": "%s chunk",
