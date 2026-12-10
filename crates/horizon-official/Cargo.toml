@@ -15,7 +15,7 @@ test = false
 
 [dependencies]
 horizon-addresses = { path = "../horizon-addresses" }
-horizon-game = { path = "../horizon-game" }
+horizon-game = { path = "../horizon-game", default-features = false }
 horizon-platform = { path = "../horizon-platform" }
 horizon-theme = { path = "../horizon-theme" }
 horizon-heartbeat = { path = "../horizon-heartbeat" }
@@ -32,3 +32,11 @@ winresource = "0.1"
 
 [lints]
 workspace = true
+
+[features]
+# Keep the platform defaults for ordinary builds. iOS selects audio/extras
+# explicitly, leaving the desktop controller backend disabled.
+default = ["horizon-game/default"]
+audio = ["horizon-game/audio"]
+controllers = ["horizon-game/controllers"]
+horizon-extras = ["horizon-game/horizon-extras"]
