@@ -36,7 +36,7 @@ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
         return result;
     }
     let mut app = app_hook::app_for(game);
-    let result = EventLoop::new()?.run_app(&mut app);
+    let result = EventLoop::new()?.run_app(&mut BigStack(&mut *app));
     game = app.into_game();
     narrator::stop();
     leave_fullscreen_after(&result, &mut game.settings);
@@ -530,6 +530,63 @@ impl ApplicationHandler for App {
         if let App::Ready(game) = self {
             game.exiting(event_loop);
         }
+    }
+}
+
+/// Run iOS callbacks on a larger stack without leaving UIKit's main thread.
+/// The fixed main stack is about 1 MiB: constructing the renderer or handing
+/// resources to the game can exhaust it before the first frame is drawn.
+/// The extra stack is reserved on demand and released after each callback.
+pub(super) struct BigStack<'a, A: ?Sized>(pub &'a mut A);
+
+impl<A: ?Sized> BigStack<'_, A> {
+    #[inline]
+    fn run<R>(&mut self, f: impl FnOnce(&mut A) -> R) -> R {
+        #[cfg(target_os = "ios")]
+        {
+            let app = &mut *self.0;
+            stacker::maybe_grow(4 << 20, 64 << 20, move || f(app))
+        }
+        #[cfg(not(target_os = "ios"))]
+        f(self.0)
+    }
+}
+
+impl<A: ApplicationHandler + ?Sized> ApplicationHandler for BigStack<'_, A> {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+        self.run(|app| app.new_events(event_loop, cause));
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.run(|app| app.resumed(event_loop));
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: ()) {
+        self.run(|app| app.user_event(event_loop, event));
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.run(|app| app.window_event(event_loop, id, event));
+    }
+
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.run(|app| app.device_event(event_loop, id, event));
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.run(|app| app.about_to_wait(event_loop));
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.run(|app| app.suspended(event_loop));
+    }
+
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.run(|app| app.exiting(event_loop));
+    }
+
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        self.run(|app| app.memory_warning(event_loop));
     }
 }
 
