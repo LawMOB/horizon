@@ -543,6 +543,21 @@ impl TouchControls {
         std::mem::take(&mut self.key_events)
     }
 
+    /// One-shot shortcut requests raised by the touch HUD.
+    pub fn take_requests(&mut self) -> (bool, bool, bool, bool) {
+        let requests = (
+            self.chat_requested,
+            self.settings_requested,
+            self.debug_requested,
+            self.perspective_requested,
+        );
+        self.chat_requested = false;
+        self.settings_requested = false;
+        self.debug_requested = false;
+        self.perspective_requested = false;
+        requests
+    }
+
     /// This tick's controller state, with presses that already lifted, and
     /// sets [`Self::aim`], [`Self::holding`] and [`Self::holding_use`].
     pub fn poll_state(&mut self) -> PadState {
