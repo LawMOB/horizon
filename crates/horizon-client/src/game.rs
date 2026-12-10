@@ -5065,6 +5065,7 @@ impl Game<'_> {
         self.frame_graph
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
+        self.draw_touch_controls(batch);
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
@@ -10042,6 +10043,12 @@ impl Game<'_> {
                 }
                 WindowEvent::Ime(winit::event::Ime::Disabled) => {
                     horizon_client::preedit::set_preedit(None)
+                }
+                WindowEvent::Touch(touch) => {
+                    let events = self.touch_event(touch);
+                    for event in events {
+                        self.handle_window_event_inner(event_loop, event);
+                    }
                 }
                 WindowEvent::Resized(size) => {
                     if let Some(r) = &mut self.renderer {
