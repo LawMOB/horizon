@@ -509,6 +509,20 @@ impl PlayerSender {
         }
         self.reserve(cost)
     }
+    /// A body framed ahead of the connection's session ([`Self::prepare_payload`]: a mod's plugin message) under
+    /// the id this player's client knows the packet by. 1.21.4 and older number custom_payload one up from
+    /// 26.3, so 26.3's id reads there as custom_chat_completions and drops the client. `None` when the client
+    /// has no such packet.
+    pub fn body_for_client(
+        &self,
+        state: horizon_protocol::State,
+        body: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        match self.older_client {
+            Some(version) => version.clientbound_body_down(state, body),
+            None => Some(body),
+        }
+    }
     /// Prepare a whole encoded packet without publishing it. The channel is diagnostic only;
     /// its wire identifier must already be included in `body`.
     pub fn prepare_payload(
@@ -596,6 +610,10 @@ impl PlayerSender {
     #[cfg(test)]
     pub(crate) fn held_bodies(&self) -> Vec<Body> {
         self.held().clone()
+    }
+    /// Whether the tick holds packets it has not handed to the network thread yet.
+    pub fn flush_pending(&self) -> bool {
+        !matches!(self.to, To::Disabled) && !self.held().is_empty()
     }
     /// Several packets in order, as [`Self::send`] each: under one lock
     /// while the tick holds them. Shared bodies stay shared up to the wire.
@@ -1912,8 +1930,17 @@ fn login_and_configure(
     }
     send(c, cfg::Clientbound::UpdateTags(sync.tags.clone()))?;
     // addOptionalTasks: the code of conduct task comes first.
+    // A client before 1.21.9 has no such packet (its session drops it) and could never answer: it is skipped.
     if let Some(text) =
         super::code_of_conduct::pick(&shared.config.code_of_conducts, &info.language)
+        && c.older_client().is_none_or(|version| {
+            version
+                .clientbound_id_down(
+                    horizon_protocol::State::Configuration,
+                    horizon_protocol::ids::configuration::clientbound::CODE_OF_CONDUCT,
+                )
+                .is_some()
+        })
     {
         accept_code_of_conduct(
             c,
@@ -4733,6 +4760,39 @@ mod outgoing_budget_tests {
             connect: None,
             older_client: None,
         }
+    }
+    #[test]
+    fn a_plugin_message_framed_ahead_takes_the_older_clients_id() {
+        use horizon_protocol::{State, ids};
+        let mut s = sender(Framing::Memory);
+        let play = vec![
+            ids::play::clientbound::CUSTOM_PAYLOAD as u8,
+            3,
+            b'a',
+            b':',
+            b'b',
+            7,
+        ];
+        let config = vec![
+            ids::configuration::clientbound::CUSTOM_PAYLOAD as u8,
+            3,
+            b'a',
+            b':',
+            b'b',
+        ];
+        // A 26.3 client takes the body as it is.
+        assert_eq!(
+            s.body_for_client(State::Play, play.clone()),
+            Some(play.clone())
+        );
+        // 1.21.4: custom_payload is 25 in play, still 1 in configuration.
+        s.older_client = Some(horizon_protocol::adapter::ServerVersion::V1_21_4);
+        let down = s.body_for_client(State::Play, play.clone()).unwrap();
+        assert_eq!((down[0], &down[1..]), (25, &play[1..]));
+        assert_eq!(
+            s.body_for_client(State::Configuration, config.clone()),
+            Some(config)
+        );
     }
     #[test]
     fn empty_prepared_journal_records_are_bounded_and_fully_refunded() {

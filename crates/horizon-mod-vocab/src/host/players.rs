@@ -147,6 +147,30 @@ pub trait PlayersServerHost {
     /// [`Profiles::resolve_name`](crate::Profiles).
     #[access(WorldOnly)]
     fn profile_by_name(&self, name: &str) -> Option<GameProfile>;
+    /// Answers the permission node `node` for the player `uuid` through the one selected handler.
+    /// The built-in handler answers from the node's default, a custom one from its own policy.
+    /// Online and offline UUIDs are both accepted. Refuses with `Unregistered` for a node that is
+    /// not declared, `NotInitialized` before the server has gathered its nodes, and `InvalidInput`
+    /// for too many contexts or a badly named one. A handler's failure (including its own
+    /// `NotInitialized` or `Unregistered` for a declared node), a failed setup and a configured
+    /// handler no mod provides are `HandlerFailed`, never a grant. Writes nothing, changes no
+    /// operator level and does not fire `permissions_changed`.
+    #[access(WorldOnly)]
+    fn permission_query(
+        &mut self,
+        node: &PermissionNode,
+        uuid: u128,
+        contexts: &[PermissionContext],
+    ) -> Result<PermissionValue, PermissionError>;
+
+    /// Side: server.
+    /// The operator level, 0 to 4, of the player `uuid`, online or offline: an online player's
+    /// live level (as `player_permission_level` reads it), else the level the operator list
+    /// (`ops.json` on a dedicated server, the world's operators on a LAN or single-player one)
+    /// gives that UUID, else 0. A permission handler that grants by role or operator level reads
+    /// it for players who are not online. None on a client.
+    #[access(WorldOnly)]
+    fn operator_level(&self, uuid: u128) -> Option<u8>;
 }
 /// The client host's methods of the `players` area, implemented by the game and reached through [`crate::ClientHost`].
 #[horizon_mod_api_macros::host_area]
@@ -665,6 +689,13 @@ pub trait PlayersBackend {
         player: PlayerRef,
         state: BlockState,
     ) -> Option<bool>;
+    /// Side: server.
+    /// The packets waiting to leave the player's connection and their bytes: queued for the
+    /// network thread or held by the tick until it flushes. A queue that keeps growing tick
+    /// after tick is a client that cannot keep up. None for a stale or unavailable player, one
+    /// with no connection (a fake player), and on a client.
+    #[access(WorldOnly)]
+    fn player_outbound_queue(&self, player: PlayerRef) -> Option<OutboundQueue>;
 }
 /// The handles' client reads of the `players` area, implemented by the game and reached through [`Backend`].
 // hidden: a handle's backend, reached through `Backend`; mods call the handle, never this trait
@@ -936,6 +967,33 @@ pub trait PlayersBackendMut {
         entity: EntityRef,
         data: EntityViewData,
     ) -> Result<(), EntityViewError>;
+    /// Side: server.
+    /// Opens the inventory screen of a horse, donkey, mule, llama, camel, nautilus or other mount
+    /// for the player (`ServerPlayer.openHorseInventory`): its saddle, armor and chest slots,
+    /// whether or not it is tamed and whether or not the player rides it. The open menu closes
+    /// first, as any menu does. False for a stale player or entity, a player with no connection, an
+    /// entity that is not such a mount, or when the open is refused (a menu the player cannot leave
+    /// or a `container_open` mod that cancels it).
+    #[access(WorldOnly)]
+    fn player_open_mount_inventory(&mut self, player: PlayerRef, entity: EntityRef) -> bool;
+    /// Side: server.
+    /// Keeps one viewer's version of an entity's data (`Some`), or lets go of it (`None`): the
+    /// data `player_send_entity_data` sends once, here sent again after every `SetEntityData` the
+    /// game sends that viewer for the entity (and with its pairing), so the entity's own changes
+    /// (a sneak changes the flags byte) never show the real value again. Each set field replaces
+    /// the entity's own, the whole flags byte included. It is sent now too, as
+    /// `player_send_entity_data` would. Only that viewer's client is touched and the server's
+    /// state stays; it is kept by the entity's UUID until released or the viewer leaves (a rejoin
+    /// starts with none). `None` sends nothing: the real values come back with the entity's
+    /// next data change or pairing. Returns whether a view was kept before. Refuses like
+    /// `player_send_entity_data`, and with `Empty` for `Some` with no field set.
+    #[access(WorldOnly)]
+    fn player_watch_entity_data(
+        &mut self,
+        viewer: PlayerRef,
+        entity: EntityRef,
+        data: Option<EntityViewData>,
+    ) -> Result<bool, EntityViewError>;
     /// Side: server.
     /// Opens a block entity's menu for a connected player (`ServerPlayer.openMenu`).
     /// Returns Stale for an invalidated entity; Ok(false) for a wrong-level player,
