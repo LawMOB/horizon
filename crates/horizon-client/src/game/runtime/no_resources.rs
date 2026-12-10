@@ -2,6 +2,7 @@
 //! through a launcher): a window that says where to get them
 //! (`horizon_client::no_resources`) and quits when it is closed. No loader, no
 //! crash report: nothing went wrong in the game.
+use super::loading_screen::BigStack;
 use super::*;
 use horizon_client::no_resources::{Action, NoResources};
 use winit::event::MouseButton;
@@ -44,7 +45,7 @@ pub(super) fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<(
         error: None,
     };
 
-    EventLoop::new()?.run_app(&mut app)?;
+    EventLoop::new()?.run_app(&mut BigStack(&mut app))?;
     app.error.map_or(Ok(()), Err)
 }
 
@@ -106,8 +107,10 @@ impl ApplicationHandler for Missing {
             return;
         }
         let attributes =
-            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"))
-                .with_inner_size(winit::dpi::LogicalSize::new(1040.0, 700.0));
+            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
+        // UIKit owns the full-screen bounds; an explicit desktop size crops this screen.
+        #[cfg(not(target_os = "ios"))]
+        let attributes = attributes.with_inner_size(winit::dpi::LogicalSize::new(1040.0, 700.0));
         let made = event_loop
             .create_window(attributes)
             .map_err(Into::into)
