@@ -666,17 +666,9 @@ impl ApplicationHandler for Game<'_> {
                 PhysicalKey::Code(code) => horizon_client::keybinds::key_name(code),
                 PhysicalKey::Unidentified(_) => None,
             };
-            #[cfg(not(target_os = "android"))]
-            let layout_key = {
-                use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-                horizon_client::keybinds::layout_key_name(
-                    event.physical_key,
-                    &event.key_without_modifiers(),
-                )
-            };
-            #[cfg(target_os = "android")]
+            let layout = horizon_client::keybinds::layout_key(&event);
             let layout_key =
-                horizon_client::keybinds::layout_key_name(event.physical_key, &event.logical_key);
+                horizon_client::keybinds::layout_key_name(event.physical_key, &layout);
             let raw_code = horizon_client::keybinds::raw_key_code(event.physical_key);
             let action = match (event.state, event.repeat) {
                 (winit::event::ElementState::Released, _) => mod_api::KeyAction::Release,
