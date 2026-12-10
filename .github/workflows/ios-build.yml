@@ -37,7 +37,7 @@ env:
 
 jobs:
   ipa:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 120
     steps:
       - name: Check out source
