@@ -2,11 +2,13 @@
 use super::{Game, Screen};
 
 #[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(super) struct SoftKeyboard {
     pub(super) away: bool,
     pub(super) row: Option<[i32; 4]>,
 }
 
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 impl Game<'_> {
     /// Whether the title's native text input owns the keyboard on iOS.
     pub(super) fn keyboard_title_input_active(&self) -> bool {
