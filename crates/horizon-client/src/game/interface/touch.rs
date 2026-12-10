@@ -58,8 +58,8 @@ impl Game<'_> {
                 let scale = horizon_client::mouse::degrees_per_count(look) / 0.15;
                 let flip = |inverted: bool| if inverted { -1.0 } else { 1.0 };
                 self.look_turn(
-                    f64::from(delta[0]) * width * scale * flip(look.invert_x),
-                    f64::from(delta[1]) * height * scale * flip(look.invert_y),
+                    f64::from(delta[0]) * f64::from(width) * scale * flip(look.invert_x),
+                    f64::from(delta[1]) * f64::from(height) * scale * flip(look.invert_y),
                 );
             }
             self.last_input = std::time::Instant::now();
