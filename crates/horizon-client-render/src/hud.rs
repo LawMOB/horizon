@@ -1622,6 +1622,13 @@ impl HudAtlas {
         }
         if full {
             // Official Recipes artwork from Just Enough Items, under MIT.
+            // Bedrock touchscreen controls, separately licensed and attributed in touch/bedrock.
+            for (name, png) in crate::touch::style::SPRITES {
+                if !images.iter().any(|i| i.0 == *name) {
+                    let (width, height, rgba) = decode_bytes(png)?;
+                    images.push(((*name).to_owned(), width, height, rgba));
+                }
+            }
             for (name, png) in crate::jei_sprites::SPRITES {
                 let (width, height, rgba) = decode_bytes(png)?;
                 images.push((format!("horizon/jei/{name}"), width, height, rgba));
