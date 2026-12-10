@@ -15,6 +15,7 @@ struct Missing {
     pointer: (f64, f64),
     api: horizon_client::graphics::GraphicsApi,
     settings: Settings,
+    touch_mouse: horizon_client_input::touch::TouchMouse,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -39,6 +40,7 @@ pub(super) fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<(
         pointer: (0.0, 0.0),
         api: settings.horizon.effective_api(),
         settings: settings.clone(),
+        touch_mouse: Default::default(),
         error: None,
     };
 
@@ -140,6 +142,12 @@ impl ApplicationHandler for Missing {
         let Some(window) = self.window.clone().filter(|w| w.id() == id) else {
             return;
         };
+        if matches!(&event, WindowEvent::Touch(_)) {
+            for translated in self.touch_mouse.translate(event) {
+                self.window_event(event_loop, id, translated);
+            }
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
