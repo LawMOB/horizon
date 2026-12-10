@@ -1,0 +1,76 @@
+name: iOS build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-build.yml'
+      - 'crates/**'
+      - 'third_party/winit/**'
+      - '.cargo/**'
+      - 'tools/ci/rust-version'
+      - 'tools/ci/rustup_install.sh'
+      - 'tools/ci/ios-toolchain.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'packaging/ios/**'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: iOS packaging profile
+        required: true
+        default: standard
+        type: choice
+        options:
+          - standard
+          - jailbreak
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the Apple toolchain
+        run: bash tools/ci/ios-toolchain.sh
+      - name: Install pinned Rust and iOS standard library
+        run: |
+          set -euo pipefail
+          bash tools/ci/rustup_install.sh --profile minimal --target aarch64-apple-ios
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ios-release
+      - name: Build Horizon iOS
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target aarch64-apple-ios \
+            -p horizon-official --bin horizon-official \
+            --no-default-features --features audio,horizon-extras
+      - name: Package IPA
+        env:
+          IOS_PROFILE: ${{ inputs.profile || 'standard' }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/horizon-official/Cargo.toml | head -1)
+          bash packaging/ios/package.sh \
+            target/aarch64-apple-ios/release/horizon-official "$version" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Horizon-ios
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 3
