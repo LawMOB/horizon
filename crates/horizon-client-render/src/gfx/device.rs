@@ -84,7 +84,7 @@ impl wgpu::rwh::HasDisplayHandle for WindowDisplay {
 /// OpenGL. Each is tried when the one before has no surface, adapter or device. A native
 /// crash in the driver can't be caught in the game; the launcher switches the setting to
 /// DirectX 12 after one at the renderer's start on Vulkan (#746) or, on Windows, OpenGL
-/// (#18291). macOS has Metal only.
+/// (#18291). macOS and iOS have Metal only.
 pub(crate) fn backend_order(
     api: GraphicsApi,
     os: &str,
@@ -92,6 +92,9 @@ pub(crate) fn backend_order(
     wgpu_backend: bool,
 ) -> Vec<wgpu::Backends> {
     use wgpu::Backends;
+    if os == "ios" && !wgpu_backend {
+        return vec![Backends::METAL];
+    }
     if os == "macos" || wgpu_backend {
         return vec![Backends::default()];
     }
@@ -758,14 +761,28 @@ async fn open_dxc(
 const NO_GPU_DRIVER: &str = "No graphics driver with Vulkan, DirectX 12 or OpenGL found: Horizon needs \
      a GPU driver with one of them. Install the latest driver for your NVIDIA, AMD or Intel GPU and \
      start the game again";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const NO_GPU_DRIVER: &str = "No Metal graphics device found";
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
 const NO_GPU_DRIVER: &str = "No Vulkan or OpenGL graphics driver found: Horizon needs the Vulkan loader \
      (libvulkan.so.1) and a Vulkan driver for your GPU (Mesa's, or NVIDIA's), or OpenGL through EGL";
 #[cfg(test)]
 mod tests {
-    use super::{AdapterFailure, gives_way};
+    use super::{AdapterFailure, GraphicsApi, backend_order, gives_way};
+    #[test]
+    fn ios_opens_metal_for_every_saved_graphics_preference() {
+        for api in [
+            GraphicsApi::Auto,
+            GraphicsApi::Dx12,
+            GraphicsApi::Vulkan,
+            GraphicsApi::OpenGl,
+        ] {
+            assert_eq!(
+                backend_order(api, "ios", "aarch64", false),
+                vec![wgpu::Backends::METAL]
+            );
+        }
+    }
     /// #18291: on DirectX 12's software-allowed last try a GPU whose device fails to open gives way
     /// to another adapter (WARP); on the GPU tries it ends the backend as before. One that can't
     /// present always gives way (#13493).
