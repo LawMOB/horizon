@@ -3,11 +3,9 @@
 // Starling contributors. Copyright (c) 2026 Ludovic Marie and the Horizon contributors, under the
 // same MIT license as Horizon (LICENSE at the repository root).
 
-//! Drawing the touch controls on the HUD, in GUI pixels. Buttons use the
-//! resource pack's own button sprite (`widget/button`, highlighted while held)
-//! with a short label; the joystick, the D-pad and the tap marker are plain
-//! shapes. No art of its own ships with the game. Custom buttons draw
-//! the same way (see `custom.rs`).
+//! Drawing the touch controls on the HUD, in GUI pixels. Built-in controls and custom plates use
+//! embedded Bedrock textures when present; labels and geometric controls remain available as
+//! fallbacks. Artwork attribution and terms are in `bedrock/NOTICE.txt`.
 use super::{Control, Mode, Placement, Role, TouchControls, layout};
 use crate::gamepad::{Button, PadState};
 use crate::hud::{HudAtlas, HudBatch, rgba};
@@ -37,7 +35,24 @@ impl TouchControls {
                     .fingers
                     .values()
                     .any(|(_, point)| layout::contains(rect, *point));
-            button(b, a, bounds, &self.label(control), pressed, color);
+            let sprite = super::style::button_sprite(control, pressed)
+                .filter(|sprite| a.sprites.contains_key(*sprite));
+            if let Some(sprite) = sprite {
+                let [x, y, w, h] = bounds;
+                let inset = w.min(h) * 0.06;
+                crate::ui::blit_sprite(
+                    b,
+                    a,
+                    sprite,
+                    x + inset,
+                    y + inset,
+                    (w - inset * 2.0).max(1.0),
+                    (h - inset * 2.0).max(1.0),
+                    color,
+                );
+            } else {
+                button(b, a, bounds, &self.label(control), pressed, color);
+            }
         }
         self.draw_custom(b, a);
         if let Some(point) = self.pointer() {
@@ -133,11 +148,27 @@ impl TouchControls {
         }
         let middle = [x + size / 2.0, y + size / 2.0];
         let [r, g, blue, opacity] = color.to_le_bytes();
-        ring(b, a, middle, size / 2.0, color);
-        disc(b, a, middle, size / 2.0, rgba(0, 0, 0, opacity / 3));
         let knob = knob(middle, state.left, size);
-        disc(b, a, knob, size * 0.17, rgba(r, g, blue, opacity / 2));
-        ring(b, a, knob, size * 0.17, color);
+        if a.sprites.contains_key(super::style::STICK)
+            && a.sprites.contains_key(super::style::STICK_KNOB)
+        {
+            b.sprite_scaled(a, super::style::STICK, x, y, size, size, color);
+            let knob_size = size * 0.42;
+            b.sprite_scaled(
+                a,
+                super::style::STICK_KNOB,
+                knob[0] - knob_size / 2.0,
+                knob[1] - knob_size / 2.0,
+                knob_size,
+                knob_size,
+                color,
+            );
+        } else {
+            ring(b, a, middle, size / 2.0, color);
+            disc(b, a, middle, size / 2.0, rgba(0, 0, 0, opacity / 3));
+            disc(b, a, knob, size * 0.17, rgba(r, g, blue, opacity / 2));
+            ring(b, a, knob, size * 0.17, color);
+        }
     }
 }
 
@@ -241,6 +272,48 @@ pub(super) fn button(
     b.scale_since(start, x + w / 2.0, y + h / 2.0 + drop, scale, scale);
 }
 
+/// A custom button with the Bedrock plate, preserving the chosen binding label.
+pub(super) fn plate_button(
+    b: &mut HudBatch,
+    a: &HudAtlas,
+    bounds: [f32; 4],
+    sprite: &str,
+    label: &str,
+    pressed: bool,
+    color: u32,
+) {
+    if !a.sprites.contains_key(sprite) {
+        button(b, a, bounds, label, pressed, color);
+        return;
+    }
+    let [x, y, w, h] = bounds;
+    crate::ui::blit_sprite(b, a, sprite, x, y, w, h, color);
+    if label.is_empty() {
+        return;
+    }
+    let [r, g, blue, opacity] = color.to_le_bytes();
+    let text = if pressed {
+        rgba(r / 2 + 127, g / 2 + 127, blue / 2, opacity)
+    } else {
+        color
+    };
+    let drop = if pressed { (h / 18.0).min(2.0) } else { 0.0 };
+    let width = HudBatch::text_width(a, label);
+    let start = b.vertices.len();
+    b.text(
+        a,
+        label,
+        x + (w - width) / 2.0,
+        y + (h - 8.0) / 2.0 + drop,
+        text,
+        true,
+    );
+    let fit_width = (w - 6.0).max(1.0) / width.max(1.0);
+    let height_cap = ((h - 6.0).max(1.0) / 8.0).min(1.0);
+    let scale = fit_width.min(height_cap);
+    b.scale_since(start, x + w / 2.0, y + h / 2.0 + drop, scale, scale);
+}
+
 /// How far the mining disc reaches inside a marker of `radius`, by progress.
 fn mining_radius(radius: f32, progress: f32) -> f32 {
     if progress.is_finite() {
@@ -308,6 +381,18 @@ mod tests {
         );
         t.draw(&mut b, a);
         b.vertices.len()
+    }
+
+    #[test]
+    fn embedded_bedrock_touch_art_is_packed_in_the_gui_atlas() {
+        let a = atlas();
+        for (name, _) in crate::touch::style::SPRITES {
+            assert!(a.sprites.contains_key(*name), "missing touch image {name}");
+        }
+        assert!(crate::touch::style::button_sprite(Control::Jump, false)
+            .is_some_and(|name| a.sprites.contains_key(name)));
+        assert!(crate::touch::style::button_sprite(Control::Jump, true)
+            .is_some_and(|name| a.sprites.contains_key(name)));
     }
 
     #[test]
