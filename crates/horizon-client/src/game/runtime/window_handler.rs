@@ -125,6 +125,7 @@ fn is_input(event: &WindowEvent) -> bool {
             | WindowEvent::ModifiersChanged(_)
             | WindowEvent::MouseInput { .. }
             | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
             | WindowEvent::CursorMoved { .. }
             | WindowEvent::Ime(_)
     )
@@ -261,6 +262,7 @@ impl Game<'_> {
             WindowEvent::KeyboardInput { .. }
                 | WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
+            | WindowEvent::Touch(_)
                 | WindowEvent::Ime(_)
         );
         self.with_user_input(input, |game| {
@@ -515,6 +517,7 @@ impl Game<'_> {
             return;
         }
         self.input_frame();
+        self.touch_frame();
         horizon_client::spans::time("pads", || self.poll_pads(event_loop));
         self.settle_after_run(event_loop);
         self.pause_if_inactive();
