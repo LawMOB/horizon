@@ -34,9 +34,14 @@ impl NoResources {
     /// The screen in the current language, with `get`'s page when a hook answered
     /// (`horizon_hooks::engine::get_the_game`).
     pub fn new(looked_in: &std::path::Path, get: Option<GetTheGame>) -> Self {
+        Self::for_platform(looked_in, get, cfg!(target_os = "ios"))
+    }
+
+    fn for_platform(looked_in: &std::path::Path, get: Option<GetTheGame>, ios: bool) -> Self {
         let shown = std::path::absolute(looked_in).unwrap_or_else(|_| looked_in.to_path_buf());
         let quit = (lang::get("horizon.no_resources.quit"), Action::Quit);
-        let (title, paragraphs, buttons) = match get {
+        // The desktop launcher cannot prepare files inside an iOS app container.
+        let (title, paragraphs, buttons) = match get.filter(|_| !ios) {
             Some(get) => {
                 let site = get
                     .address
@@ -53,7 +58,11 @@ impl NoResources {
             }
             None => (
                 lang::get("horizon.no_resources.title"),
-                vec![lang::get("horizon.no_resources.prepare")],
+                vec![lang::get(if ios {
+                    "horizon.no_resources.ios"
+                } else {
+                    "horizon.no_resources.prepare"
+                })],
                 vec![quit],
             ),
         };
@@ -290,10 +299,28 @@ mod tests {
     /// The screen in English, every key it asks for there.
     fn screen(get: Option<GetTheGame>) -> NoResources {
         let (screen, missed) = lang::scoped(lang::Language::load(&[], "en_us"), || {
-            NoResources::new(std::path::Path::new(".local/horizon-client/26.3"), get)
+            NoResources::for_platform(
+                std::path::Path::new(".local/horizon-client/26.3"),
+                get,
+                false,
+            )
         });
         assert_eq!(missed, Vec::<String>::new());
         screen
+    }
+
+    #[test]
+    fn ios_explains_the_files_import_instead_of_a_desktop_launcher() {
+        let (screen, missed) = lang::scoped(lang::Language::load(&[], "en_us"), || {
+            NoResources::for_platform(std::path::Path::new("resources"), Some(GET), true)
+        });
+        assert!(missed.is_empty(), "{missed:?}");
+        assert_eq!(screen.title, "No prepared game files");
+        let instructions = &screen.paragraphs[0];
+        assert!(instructions.contains("iOS resources"));
+        assert!(instructions.contains("On My iPhone > Horizon > resources"));
+        assert!(!instructions.contains("launcher"));
+        assert_eq!(screen.buttons, [("Quit".to_owned(), Action::Quit)]);
     }
 
     #[test]
