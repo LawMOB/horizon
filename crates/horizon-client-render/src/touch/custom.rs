@@ -195,7 +195,15 @@ impl TouchControls {
             let pressed = self.custom_fingers.values().any(|k| *k == button.key);
             let color = rgba(255, 255, 255, draw::alpha(p.opacity));
             let bounds = draw::square(b, p.center, p.size);
-            draw::button(b, a, bounds, &button.label(), pressed, color);
+            draw::plate_button(
+                b,
+                a,
+                bounds,
+                super::style::plate_sprite(pressed),
+                &button.label(),
+                pressed,
+                color,
+            );
         }
     }
 }
