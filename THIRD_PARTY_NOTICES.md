@@ -34,7 +34,7 @@ DEALINGS IN THE SOFTWARE.
 ## horizon-mixins
 
 The raw injection schema in `crates/horizon-mod-package/src/manifest.rs` is adapted from
-[horizon-mixins](https://gitlab.com/horizon-rust/horizon-mixins/-/tree/ddd9700b21997c95d95ac6ee5ecafe3830cf622a),
+[horizon-mixins](https://github.com/horizon-rust/horizon-mixins/tree/ddd9700b21997c95d95ac6ee5ecafe3830cf622a),
 Copyright (c) 2026 levzzz, under the MIT license
 (`crates/horizon-mod-package/HORIZON_MIXINS_LICENSE`).
 
@@ -48,7 +48,7 @@ license.
 - **Shader packs written from Iris's source.** `crates/horizon-shaderpack` and the render stages that used it were
   written from the source of [Iris](https://github.com/IrisShaders/Iris) (LGPL-3.0, copyright the Iris contributors).
   They were added from 15 October 2026 (`b22583d057`), shipped in the game releases `v2026.10.16.02` to `v0.2.46`,
-  and were removed on 24 October 2026 ([#1561](https://gitlab.com/horizon-rust/horizon/-/merge_requests/1561)) after a developer
+  and were removed on 24 October 2026 ([#1561](https://github.com/horizon-rust/horizon/pull/1561)) after a developer
   of Iris showed us. Shader packs came back in `crates/horizon-shaders`, first written from a description of the
   pack format.
 - **Math functions translated from OpenJDK.** In `crates/horizon-core/src/jmath.rs`, `fdlibm::{log, log10, cbrt,
@@ -57,17 +57,17 @@ license.
   (GPL-2.0); copyright Oracle and/or its affiliates, and Cavium for that file. The `fdlibm` and `aarch64` functions
   were added on 13 October 2026 (`558d140fca`, first released in `v2026.10.13`). `round_f32` was added on 14 October
   2026 as `java_round` in `crates/horizon-client/src/mipmap.rs` (`95db0fce9d`) and moved into `jmath.rs` on 3
-  November ([#7770](https://gitlab.com/horizon-rust/horizon/-/merge_requests/7770)). All of them were replaced in
-  [#11944](https://gitlab.com/horizon-rust/horizon/-/merge_requests/11944) by code written without OpenJDK's sources, from Sun's
+  November ([#7770](https://github.com/horizon-rust/horizon/pull/7770)). All of them were replaced in
+  [#11944](https://github.com/horizon-rust/horizon/pull/11944) by code written without OpenJDK's sources, from Sun's
   fdlibm C sources, the Java SE API documentation and a description of the behaviour, and checked against a JVM
-  ([#6741](https://gitlab.com/horizon-rust/horizon/-/issues/6741)).
+  ([#6741](https://github.com/horizon-rust/horizon/issues/6741)).
 - **Java's `HashMap` translated from OpenJDK.** `crates/horizon-world/src/java_hash_map.rs`, which reproduces the
   iteration order of `java.util.HashMap`, was translated from OpenJDK's `java/util/HashMap.java` (GPL-2.0 with the
   Classpath Exception; copyright Oracle and/or its affiliates). It was added on 7 October 2026 (`118e93ea51` and
   `194db0dbb4`, first released in `v2026.10.12`). It was replaced in
-  [#12043](https://gitlab.com/horizon-rust/horizon/-/merge_requests/12043) by code written without OpenJDK's sources, from a
+  [#12043](https://github.com/horizon-rust/horizon/pull/12043) by code written without OpenJDK's sources, from a
   description of the behaviour, the Java SE API documentation and the textbook red-black tree, and checked against a
-  JVM ([#6741](https://gitlab.com/horizon-rust/horizon/-/issues/6741)).
+  JVM ([#6741](https://github.com/horizon-rust/horizon/issues/6741)).
 
 ## Catnip / Ponder
 
@@ -131,7 +131,7 @@ The Windows x64 game folder holds `dxcompiler.dll`, Microsoft's DirectX Shader C
 it and checks both checksums (`tools/ci/fetch_dxc.py`); it is not in this repository. DirectX 12 loads it on
 integrated GPUs, and on a discrete GPU only when ray tracing or mesh shaders ask for Shader Model 6.5
 (`crates/horizon-client-render/src/gfx/dx12_compiler.rs`,
-[#8513](https://gitlab.com/horizon-rust/horizon/-/issues/8513)); otherwise the GPU compiles with FXC, part of Windows.
+[#8513](https://github.com/horizon-rust/horizon/issues/8513)); otherwise the GPU compiles with FXC, part of Windows.
 
 Copyright (c) Microsoft Corporation. It is not covered by Horizon's MIT license. It is distributed under the
 "Microsoft Software License Terms, Microsoft DirectX Shader Compiler" (`LICENSE-MS.txt` of that release). Its
@@ -432,3 +432,26 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FO
 OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## Patched winit for iOS
+
+`third_party/winit` vendors winit 0.30.13 from the local iOS integration of
+[Horizon Pocket Edition iOS](https://github.com/vetcuongje-boop/horizon-pocket-edition-ios),
+revision `f18849350d337192a985d97c397d875d57787ffd`. It supplies UIKit input and render-view
+support. Winit's Apache-2.0 license and copyright notices remain in
+[third_party/winit/LICENSE](third_party/winit/LICENSE). The original registry archive checksum and
+fork changes are documented in `third_party/winit/IOS_PATCHES.md` and
+`third_party/winit/UPSTREAM_INTEGRATION.md`.
+
+The iOS SDK guard in `tools/ci/ios-toolchain.sh` is adapted from the same Pocket Edition
+integration and remains under its MIT terms; no Pocket Edition binaries or game assets are
+included.
+
+## Minecraft Bedrock touch artwork
+
+`crates/horizon-client-render/src/touch/bedrock/*.png` are touchscreen button and joystick
+textures from Mojang/bedrock-samples revision `15701fa9c13923f12662984c32c124327e40e3d3`.
+Mojang retains copyright. The supplied Minecraft EULA notice is in
+`crates/horizon-client-render/src/touch/bedrock/LICENSE-Mojang.txt`; attribution and pinned source
+hashes are in `NOTICE.txt` and `sources.json`. These image files are not relicensed under Horizon's
+project license.
