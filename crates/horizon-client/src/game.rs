@@ -884,6 +884,28 @@ fn portal_ticket_can_expire(
 /// from the keysym the keymap resolved instead. This includes function keys on
 /// remapped media rows; ordinary character bindings still use their physical key.
 fn follow_keymap(event: &mut WindowEvent) {
+    // UIKit emits the software keyboard Return as inserted newline text.
+    #[cfg(target_os = "ios")]
+    if let WindowEvent::KeyboardInput { event, .. } = event
+        && matches!(&event.logical_key, winit::keyboard::Key::Character(c) if matches!(c.as_str(), "\n" | "\r"))
+    {
+        event.logical_key = winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter);
+        event.physical_key = PhysicalKey::Code(KeyCode::Enter);
+        event.text = None;
+        return;
+    }
+    // UIKit emits deleteBackward with an unidentified physical key.
+    #[cfg(target_os = "ios")]
+    if let WindowEvent::KeyboardInput { event, .. } = event
+        && matches!(&event.physical_key, PhysicalKey::Unidentified(_))
+        && matches!(
+            &event.logical_key,
+            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Backspace)
+        )
+    {
+        event.physical_key = PhysicalKey::Code(KeyCode::Backspace);
+        return;
+    }
     if let WindowEvent::KeyboardInput { event, .. } = event {
         follow_named_keymap(&event.logical_key, &mut event.physical_key);
     }
