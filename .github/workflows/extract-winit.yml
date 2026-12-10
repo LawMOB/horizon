@@ -1,0 +1,57 @@
+name: Extract winit archive
+
+on:
+  push:
+    paths:
+      - 'third_party/winit.zip'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Extract, validate, and remove archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=third_party/winit.zip
+          extracted="$RUNNER_TEMP/winit-extracted"
+
+          test -s "$archive"
+          unzip -tqq "$archive"
+          while IFS= read -r entry; do
+            case "$entry" in
+              winit/*) ;;
+              *) echo "Unexpected archive entry: $entry" >&2; exit 1 ;;
+            esac
+            case "$entry" in
+              *'\'*|*'/../'*|*'/..'|/*)
+                echo "Unsafe archive entry: $entry" >&2
+                exit 1
+                ;;
+            esac
+          done < <(unzip -Z1 "$archive")
+
+          mkdir -p "$extracted"
+          unzip -q "$archive" -d "$extracted"
+          test -f "$extracted/winit/Cargo.toml"
+          test -f "$extracted/winit/LICENSE"
+
+          rm -rf third_party/winit
+          mv "$extracted/winit" third_party/winit
+          rm "$archive"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winit-vendor-${{ github.sha }}
+          path: third_party/winit/
+          if-no-files-found: error
+          retention-days: 7
