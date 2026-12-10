@@ -1,4 +1,5 @@
 {
+  "horizon.no_resources.ios": "Download the prepared game data from the \"iOS resources\" workflow for the same Horizon build. Extract the ZIP and copy its resources folder to On My iPhone > Horizon > resources in Files. Keep horizon-resources.json directly inside that folder, then close and reopen Horizon.",
   "horizon.no_resources.title": "No prepared game files",
   "horizon.no_resources.prepare": "Prepare them with horizon-prepare --prepare, or pass --resources <folder>.",
   "horizon.no_resources.looked_in": "No prepared game files in %s",
