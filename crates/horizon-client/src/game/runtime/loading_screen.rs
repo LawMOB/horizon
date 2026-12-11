@@ -208,6 +208,11 @@ impl Loading {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
+        if matches!(event, WindowEvent::Focused(false))
+            && let Some(released) = self.touch_mouse.cancel(DeviceId::dummy())
+        {
+            self.window_event(event_loop, id, released);
+        }
         // The preparation console has no invisible title buttons underneath it.
         if self.show_startup_console()
             && !matches!(
@@ -499,6 +504,16 @@ impl ApplicationHandler for App {
         match self {
             App::Loading(loading) => loading.resumed(event_loop),
             App::Ready(game) => game.resumed(event_loop),
+        }
+    }
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        match self {
+            App::Loading(loading) => {
+                if let Some(id) = loading.window.as_ref().map(|window| window.id()) {
+                    loading.window_event(event_loop, id, WindowEvent::Focused(false));
+                }
+            }
+            App::Ready(game) => game.suspended(event_loop),
         }
     }
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
