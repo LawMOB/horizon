@@ -73,7 +73,10 @@ pub(super) struct Pads {
     injected: PadState,
     /// On-screen touch controls. They feed gameplay state without making a
     /// hardware controller active in menus.
-    pub(super) touch: horizon_client_render::touch::TouchControls,
+    pub(super) touch: horizon_client_input::touch::TouchControls,
+    pub(super) touch_sneak: bool,
+    pub(super) touch_keys: Vec<KeyCode>,
+    pub(super) touch_layout: Option<(horizon_client_input::touch::Layout, f32)>,
     pub(super) touch_state: PadState,
     pub(super) touch_mouse: horizon_client_input::touch::TouchMouse,
     pub(super) touch_loaded: bool,
@@ -353,7 +356,7 @@ impl Pads {
     /// radial menu swallowed holds nothing, while a sneak held since before the menu opened is
     /// still held through it.
     pub(super) fn holds_action(&self, action: &str) -> bool {
-        Button::ALL.into_iter().any(|button| {
+        (action == "key.sneak" && self.touch_sneak) || Button::ALL.into_iter().any(|button| {
             self.actions[button as usize].contains(&action)
                 && (self.edges.is_held(button) || self.late_releases.contains(&button))
         })
@@ -402,7 +405,6 @@ impl Game<'_> {
 
     /// Once per loop iteration: read the pads and act on button changes.
     pub(super) fn poll_pads(&mut self, event_loop: &dyn EventLoopCtl) {
-        self.pad.touch_state = self.pad.touch.poll_state();
         let touch_live = self.pad.touch_state != PadState::default();
         let pad_on = self.settings.controller.enabled;
         self.pad.virtual_input = self.pad.injected != PadState::default() || touch_live;
