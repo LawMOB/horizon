@@ -1,0 +1,9 @@
+# Source mods linked into the iOS executable with horizon-extras.
+# Pins describe the upstream API baseline, not the fork's Git HEAD.
+[compatibility]
+horizon_revision = "4129c246b6875d84ecdffd05a834060f99688ffe"
+
+[[mod]]
+path = "waypoints"
+id = "horizon_waypoints"
+version = "0.1.3"
