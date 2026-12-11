@@ -1,21 +1,8 @@
 name: Build Horizon for iOS
-run-name: iOS ${{ inputs.profile || 'standard' }} (${{ inputs.runner || 'auto' }})
+run-name: iOS ${{ inputs.profile }} (macOS Intel)
 
+# This fork builds only when Run workflow is selected in GitHub Actions.
 on:
-  push:
-    branches: [main, 'ios-port-*']
-    paths:
-      - '.github/workflows/ios-build.yml'
-      - 'crates/**'
-      - 'third_party/winit/**'
-      - '.cargo/**'
-      - 'tools/ci/rust-version'
-      - 'tools/ci/rustup_install.sh'
-      - 'tools/ci/ios-toolchain.sh'
-      - 'tools/ci/ios_runner_fallback.cjs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'packaging/ios/**'
   workflow_dispatch:
     inputs:
       profile:
@@ -26,22 +13,7 @@ on:
         options:
           - standard
           - jailbreak
-      runner:
-        description: Auto tries Apple Silicon, then Intel after 5 minutes in the queue
-        required: true
-        default: auto
-        type: choice
-        options:
-          - auto
-          - apple-silicon
-          - intel
-      source_sha:
-        description: Leave empty; automatic retries use this to preserve the source commit
-        required: false
-        default: ''
-        type: string
 
-# An automatic Intel retry replaces the waiting Silicon run for this same ref.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -51,61 +23,80 @@ permissions:
 
 env:
   IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  # The Intel runner has four CPUs. Avoid eight front-end threads per crate.
+  CARGO_BUILD_JOBS: '3'
+  RUSTFLAGS: '-Zthreads=2'
 
 jobs:
-  runner-fallback:
-    name: Watch Apple Silicon queue
-    if: ${{ inputs.runner == '' || inputs.runner == 'auto' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    # If API dispatch is unavailable, keep the original build waiting for Silicon.
-    continue-on-error: true
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - name: Check out workflow tools
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Retry on Intel if Silicon has no runner
-        env:
-          GH_TOKEN: ${{ github.token }}
-          IOS_PROFILE: ${{ inputs.profile || 'standard' }}
-          IOS_SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
-        run: node tools/ci/ios_runner_fallback.cjs
-
   ipa:
-    name: Build IPA (${{ inputs.runner == 'intel' && 'macos-15-intel' || 'macos-15' }})
-    runs-on: ${{ inputs.runner == 'intel' && 'macos-15-intel' || 'macos-15' }}
-    timeout-minutes: ${{ inputs.runner == 'intel' && 180 || 120 }}
+    name: Build IPA (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
-      - name: Check the Apple toolchain
-        run: bash tools/ci/ios-toolchain.sh
-      - name: Install pinned Rust and iOS standard library
+      - name: Check the Apple toolchain and read Rust pin
+        id: versions
         run: |
           set -euo pipefail
-          bash tools/ci/rustup_install.sh --profile minimal --target aarch64-apple-ios
-          rustc --version
-          cargo --version
-      - name: Cache Rust build
+          test "$(uname -m)" = x86_64
+          bash tools/ci/ios-toolchain.sh
+          echo "rust=$(tr -d '[:space:]' < tools/ci/rust-version)" >> "$GITHUB_OUTPUT"
+      - name: Install pinned Rust and iOS standard library
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: ${{ steps.versions.outputs.rust }}
+          targets: aarch64-apple-ios
+      - name: Identify the compiler and SDK for cache reuse
+        id: build-env
+        run: |
+          set -euo pipefail
+          fingerprint=$(
+            {
+              rustc -vV
+              cargo --version
+              xcodebuild -version
+              xcrun --sdk iphoneos --show-sdk-build-version
+              xcrun --sdk iphoneos --show-sdk-path
+              xcrun --sdk iphoneos clang --version
+              printf '%s\n' "$IPHONEOS_DEPLOYMENT_TARGET" "$RUSTFLAGS" "$CARGO_BUILD_JOBS" "$CARGO_INCREMENTAL"
+            } | shasum -a 256 | cut -d ' ' -f 1
+          )
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+      - name: Cache downloaded Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ios-release-${{ runner.arch }}
+          key: ios-intel-registry
+          cache-targets: 'false'
+          cache-bin: 'false'
+      # Keep workspace libraries too. A source-specific key lets every successful
+      # commit save a fresh build, while the prefix reuses the last compatible one.
+      - name: Restore compiled iOS and host crates
+        id: target-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: target
+          key: ios-intel-release-v1-${{ steps.build-env.outputs.fingerprint }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml', 'tools/ci/rust-version', 'tools/ci/source_mtimes.py') }}-${{ github.sha }}
+          restore-keys: |
+            ios-intel-release-v1-${{ steps.build-env.outputs.fingerprint }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml', 'tools/ci/rust-version', 'tools/ci/source_mtimes.py') }}-
+      - name: Preserve dates only for unchanged source inputs
+        run: python3 tools/ci/source_mtimes.py target/ios-source-mtimes-v1.json
       - name: Build Horizon iOS
         run: |
           set -euo pipefail
-          cargo build --locked --release --target aarch64-apple-ios \
+          cargo build --locked --release --timings --target aarch64-apple-ios \
             -p horizon-official --bin horizon-official \
             --no-default-features --features audio,horizon-extras
-      - name: Package ${{ inputs.profile || 'standard' }} IPA
+      - name: Package ${{ inputs.profile }} IPA
         env:
-          IOS_PROFILE: ${{ inputs.profile || 'standard' }}
+          IOS_PROFILE: ${{ inputs.profile }}
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/horizon-official/Cargo.toml | head -1)
@@ -114,7 +105,23 @@ jobs:
       - name: Upload selected IPA
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Horizon-${{ inputs.profile || 'standard' }}
+          name: Horizon-${{ inputs.profile }}
           path: dist/*.ipa
           if-no-files-found: error
           retention-days: 3
+          # An IPA is already compressed.
+          compression-level: 0
+      - name: Upload compile timings
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Horizon-ios-build-timings
+          path: target/cargo-timings/
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Save compiled crates for the next manual build
+        if: ${{ success() && steps.target-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: target
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
