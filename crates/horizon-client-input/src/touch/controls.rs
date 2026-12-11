@@ -151,6 +151,8 @@ pub enum Control {
     Hotbar,
     /// The inventory close button, shown here for placement and in inventory for use.
     Close,
+    /// A separate close button while chat is open.
+    ChatClose,
 }
 
 impl Control {
@@ -160,7 +162,7 @@ impl Control {
         TouchButton::PLACED
             .into_iter()
             .map(Control::Button)
-            .chain([Control::Stick, Control::Hotbar, Control::Close])
+            .chain([Control::Stick, Control::Hotbar, Control::Close, Control::ChatClose])
     }
 
     fn key(self) -> &'static str {
@@ -170,6 +172,7 @@ impl Control {
             Self::Stick => "stick",
             Self::Hotbar => "hotbar",
             Self::Close => "close",
+            Self::ChatClose => "chat-close",
         }
     }
 
@@ -191,17 +194,18 @@ impl Control {
             Self::Stick => "horizon.touch.stick",
             Self::Hotbar => "horizon.touch.hotbar",
             Self::Close => "horizon.touch.close",
+            Self::ChatClose => "horizon.touch.chat_close",
         }
     }
 
-    /// The hotbar and inventory close button keep their sizes.
+    /// The hotbar keeps vanilla's dimensions; close buttons can be resized.
     pub fn resizable(self) -> bool {
-        !matches!(self, Self::Hotbar | Self::Close)
+        !matches!(self, Self::Hotbar)
     }
 
-    /// The hotbar and inventory close button must stay reachable.
+    /// The hotbar and both close buttons must stay reachable.
     pub fn hideable(self) -> bool {
-        !matches!(self, Self::Hotbar | Self::Close)
+        !matches!(self, Self::Hotbar | Self::Close | Self::ChatClose)
     }
 }
 
@@ -250,7 +254,18 @@ impl TouchSettings {
         let placement = self.placement(Control::Close);
         Item {
             control: Control::Close,
-            area: close_area(safe, placement),
+            area: close_area(safe, placement, false),
+            opacity: placement.opacity,
+            hidden: false,
+        }
+    }
+
+    /// Chat has its own position and size, independent of the inventory's Esc.
+    pub fn chat_close_button(&self, safe: Area) -> Item {
+        let placement = self.placement(Control::ChatClose);
+        Item {
+            control: Control::ChatClose,
+            area: close_area(safe, placement, true),
             opacity: placement.opacity,
             hidden: false,
         }
@@ -457,8 +472,11 @@ pub const HOTBAR_HEIGHT: f32 = 22.0;
 /// How far the stick's knob travels from where the finger came down, at size 1.
 pub const STICK_RADIUS: f32 = 26.0;
 /// A big button's side and a small one's, at size 1.
-const BIG: f32 = 30.0;
-const SMALL: f32 = 22.0;
+/// The default side of every ordinary touch button, at size 1.
+///
+/// Keeping one base size makes the editor and the runtime agree about hit
+/// targets. The saved `Placement::size` still lets players resize controls.
+const BUTTON_SIDE: f32 = 30.0;
 const GAP: f32 = 4.0;
 /// A finger that moved less than this is still a tap or a hold.
 const STILL: f32 = 6.0;
@@ -478,11 +496,13 @@ const PULSE: Duration = Duration::from_millis(60);
 const SPRINT_ON: f32 = 0.8;
 const SPRINT_OFF: f32 = 0.3;
 
-/// The inventory close button keeps its size and stays reachable within the safe area.
-fn close_area(safe: Area, placement: Placement) -> Area {
-    let (w, h) = (28.0, 20.0);
+/// Close buttons use their saved size and stay inside the safe area.
+fn close_area(safe: Area, placement: Placement, chat: bool) -> Area {
+    let size = placement.size.clamp(SIZES.0, SIZES.1);
+    let (w, h) = (BUTTON_SIDE * size, BUTTON_SIDE * size);
+    let x = safe.x + GAP + w / 2.0 + if chat { BUTTON_SIDE + GAP } else { 0.0 };
     let centre = placement.centre.map_or(
-        (safe.x + GAP + w / 2.0, safe.y + GAP + h / 2.0),
+        (x, safe.y + GAP + h / 2.0),
         |(x, y)| (safe.x + x * safe.w, safe.y + y * safe.h),
     );
     Area::around(centre, w, h).kept_in(safe)
@@ -522,7 +542,7 @@ impl Layout {
         for c in settings.customs() {
             layout.items.push(Item {
                 control: Control::Custom(c.id),
-                area: Area::around(middle, BIG, BIG),
+                area: Area::around(middle, BUTTON_SIDE, BUTTON_SIDE),
                 opacity: 1.0,
                 hidden: false,
             });
@@ -534,8 +554,12 @@ impl Layout {
             h: height,
         };
         for item in &mut layout.items {
-            if item.control == Control::Close {
-                *item = settings.close_button(safe);
+            if matches!(item.control, Control::Close | Control::ChatClose) {
+                *item = if item.control == Control::ChatClose {
+                    settings.chat_close_button(safe)
+                } else {
+                    settings.close_button(safe)
+                };
                 continue;
             }
             let p = settings.placement(item.control);
@@ -556,7 +580,8 @@ impl Layout {
                 }
                 _ => (item.area.w * size, item.area.h * size),
             };
-            item.area = Area::around(centre, w, h).kept_in(screen);
+            let bounds = if item.control == Control::Stick { screen } else { safe };
+            item.area = Area::around(centre, w, h).kept_in(bounds);
             item.opacity = p.opacity;
             item.hidden = p.hidden;
             if item.control == Control::Stick {
@@ -573,19 +598,19 @@ impl Layout {
     fn defaults(width: f32, height: f32, safe: Area) -> Self {
         let right = safe.x + safe.w;
         let bottom = safe.y + safe.h;
-        let col = |i: f32| right - GAP - BIG - i * (BIG + GAP);
-        let row = |i: f32| bottom - GAP - BIG - i * (BIG + GAP);
+        let col = |i: f32| right - GAP - BUTTON_SIDE - i * (BUTTON_SIDE + GAP);
+        let row = |i: f32| bottom - GAP - BUTTON_SIDE - i * (BUTTON_SIDE + GAP);
         let big = |x, y| Area {
             x,
             y,
-            w: BIG,
-            h: BIG,
+            w: BUTTON_SIDE,
+            h: BUTTON_SIDE,
         };
         let top = |i: f32| Area {
-            x: right - GAP - SMALL - i * (SMALL + GAP),
+            x: right - GAP - BUTTON_SIDE - i * (BUTTON_SIDE + GAP),
             y: safe.y + GAP,
-            w: SMALL,
-            h: SMALL,
+            w: BUTTON_SIDE,
+            h: BUTTON_SIDE,
         };
         let hotbar = Area {
             x: ((width - HOTBAR_WIDTH) / 2.0).floor(),
@@ -611,12 +636,13 @@ impl Layout {
             Control::Button(TouchButton::Inventory | TouchButton::Sprint) => Area {
                 x: hotbar.x + hotbar.w + GAP,
                 y: hotbar.y,
-                w: SMALL,
-                h: SMALL,
+                w: BUTTON_SIDE,
+                h: BUTTON_SIDE,
             },
             Control::Stick => stick,
             Control::Hotbar => hotbar,
-            Control::Close => close_area(safe, Placement::default()),
+            Control::Close => close_area(safe, Placement::default(), false),
+            Control::ChatClose => close_area(safe, Placement::default(), true),
             // The player's own buttons are laid out by `Layout::new`.
             Control::Custom(_) => big(safe.x, safe.y),
         };
@@ -699,7 +725,7 @@ impl Layout {
     pub fn control_at(&self, at: (f32, f32)) -> Option<Control> {
         let rank = |c: Control| match c {
             Control::Custom(_) => 0,
-            Control::Button(_) | Control::Close => 1,
+            Control::Button(_) | Control::Close | Control::ChatClose => 1,
             Control::Hotbar => 2,
             Control::Stick => 3,
         };
@@ -755,8 +781,22 @@ impl EditorButton {
 
     /// The toolbar below the top row; wrap on narrow screens without allocating.
     pub fn toolbar(layout: &Layout) -> [(EditorButton, Area); 8] {
+        Self::toolbar_for(layout, None)
+    }
+
+    /// Dock away from the selected control; drawing and touch use identical bounds.
+    pub fn toolbar_for(layout: &Layout, selected: Option<Control>) -> [(EditorButton, Area); 8] {
         let (w, h) = (56.0_f32.min(layout.safe.w.max(0.0)), 18.0);
         let columns = (((layout.safe.w + GAP) / (w + GAP)) as usize).clamp(1, Self::ALL.len());
+        let rows = Self::ALL.len().div_ceil(columns);
+        let panel_height = rows as f32 * (h + GAP) + 16.0;
+        let top = layout.safe.y + GAP + BUTTON_SIDE + GAP * 2.0;
+        let bottom = (layout.safe.y + layout.safe.h - panel_height).max(layout.safe.y);
+        let dock_bottom = selected.is_some_and(|control| {
+            let area = layout.rendered_area(layout.item(control));
+            area.y < top + panel_height && area.y + area.h > top
+        });
+        let y = if dock_bottom { bottom } else { top };
         std::array::from_fn(|i| {
             let row = i / columns;
             let count = (Self::ALL.len() - row * columns).min(columns);
@@ -764,7 +804,7 @@ impl EditorButton {
             let area = Area {
                 x: layout.safe.x + (layout.safe.w - total).max(0.0) / 2.0
                     + (i % columns) as f32 * (w + GAP),
-                y: layout.safe.y + GAP + SMALL + GAP * 2.0 + row as f32 * (h + GAP),
+                y: y + row as f32 * (h + GAP),
                 w,
                 h,
             };
@@ -1099,6 +1139,8 @@ pub struct EditorView {
     /// The key picker, while it is open.
     pub picker: Option<Picker>,
     pub snap_enabled: bool,
+    /// Hide editor chrome during a drag so every control remains visible.
+    pub dragging: bool,
     pub guides: SnapGuides,
 }
 
@@ -1183,6 +1225,7 @@ impl TouchControls {
             menu: e.menu,
             picker: e.picker,
             snap_enabled: self.snapping.enabled,
+            dragging: e.drag.is_some() && e.press.is_some_and(|p| p.moved),
             guides: if self.snapping.enabled {
                 e.drag.map_or(SnapGuides::default(), |drag| drag.guides)
             } else {
@@ -1348,7 +1391,8 @@ impl TouchControls {
                     self.use_menu(layout, menu, at);
                     return;
                 }
-                if let Some((button, _)) = EditorButton::toolbar(layout)
+                if !(editor.drag.is_some() && editor.press.is_some_and(|press| press.moved))
+                    && let Some((button, _)) = EditorButton::toolbar_for(layout, editor.selected)
                     .into_iter()
                     .find(|(_, area)| area.contains(at))
                 {
