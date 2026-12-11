@@ -6,6 +6,10 @@
 mod native_libraries;
 pub use native_libraries::{GAME_BUILD_ID, RUSTC_VERSION, main};
 
+#[cfg(feature = "horizon-extras")]
+#[path = "../../../native-mods/mod.rs"]
+mod builtin_mods;
+
 mod loading;
 pub use loading::main_with;
 
