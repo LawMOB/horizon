@@ -28,6 +28,9 @@ impl Game<'_> {
         }
         match self.screen {
             Screen::Chat | Screen::CommandBlock | Screen::Social => true,
+            // Native mod widgets report focus as they draw, just as they do for
+            // the controller keyboard. Let UIKit and desktop IMEs type into them too.
+            Screen::Mod => self.pad_mod_field_focused(),
             Screen::DebugOptions => self
                 .debug_options
                 .as_ref()
