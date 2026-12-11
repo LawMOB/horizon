@@ -249,7 +249,13 @@ impl Game<'_> {
 
     fn touch_close_button(&self, batch: &HudBatch) -> Option<Area> {
         let control = self.touch_close_control()?;
-        let safe = self.touch_safe(batch.width, batch.height, batch.scale);
+        let mut safe = self.touch_safe(batch.width, batch.height, batch.scale);
+        if control == Control::ChatClose {
+            // The same area drives drawing and hit-testing, including saved
+            // placements near the bottom while the software keyboard is up.
+            let bottom = self.chat_height(batch.height, batch.scale);
+            safe.h = safe.h.min((bottom - safe.y).max(1.0));
+        }
         Some(if control == Control::ChatClose {
             self.pad.touch.settings.chat_close_button(safe).area
         } else {
