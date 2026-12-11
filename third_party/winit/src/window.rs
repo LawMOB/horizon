@@ -748,11 +748,11 @@ impl Window {
     ///
     /// ## Platform-specific
     ///
-    /// - **iOS:** Can only be called on the main thread. Returns the `PhysicalSize` of the window's
-    ///   [safe area] in screen space coordinates.
+    /// - **iOS:** Can only be called on the main thread. Returns the `PhysicalSize` of the full
+    ///   render view bounds (the drawable and touch coordinate space), including UIKit's safe-area
+    ///   insets. Use `WindowExtIOS::safe_area_insets()` when laying out controls around the notch
+    ///   or home indicator.
     /// - **Web:** Returns the size of the canvas element. Doesn't account for CSS [`transform`].
-    ///
-    /// [safe area]: https://developer.apple.com/documentation/uikit/uiview/2891103-safeareainsets?language=objc
     /// [`transform`]: https://developer.mozilla.org/en-US/docs/Web/CSS/transform
     #[inline]
     pub fn inner_size(&self) -> PhysicalSize<u32> {
