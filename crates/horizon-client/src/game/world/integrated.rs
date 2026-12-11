@@ -2046,6 +2046,37 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn profiler_memory_census_returns_before_the_server_services_its_request() {
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let (tasks, waiting_server) = channel();
+            game.integrated = Some(Integrated {
+                emergency_save: None,
+                flags: Arc::new(Flags::default()),
+                thread: None,
+                tasks,
+                world_name: "memory-census".into(),
+                save_folder: "memory-census".into(),
+                rule_registry: Arc::new(horizon_client::gamerules::RuleRegistry::vanilla()),
+            });
+            // No server task can run yet. A synchronous call would wait for its
+            // timeout here and could never deliver this census to the window.
+            let pending = game.request_server_memory().unwrap();
+            assert!(matches!(
+                pending.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+            waiting_server.try_recv().unwrap()(game);
+            let census = pending.try_recv().expect("the server sent its census");
+            let report = serde_json::to_value(game.memory_report_with_server(Some(census))).unwrap();
+            assert!(report["server_columns"]["columns"].is_number());
+            assert!(report["entities"]["count"].is_number());
+            assert!(report["client_columns"]["columns"].is_number());
+            assert!(waiting_server.try_recv().is_err(), "one census was queued");
+        });
+    }
+
+    #[test]
     fn pregen_toggle_back_is_queued_while_server_is_busy() {
         let (tasks, waiting_server) = channel();
         let server = Integrated {
