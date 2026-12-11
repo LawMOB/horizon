@@ -5094,6 +5094,7 @@ impl Game<'_> {
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
         self.draw_touch_controls(batch);
+        self.draw_touch_close(batch);
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
@@ -5292,6 +5293,7 @@ impl Game<'_> {
                     }
                 });
             }
+            let touch_hotbar_from = batch.vertices.len();
             self.gui_layer("minecraft:hotbar", batch, |g, batch| {
                 if spectator {
                     g.draw_spectator_hotbar(batch);
@@ -5338,6 +5340,7 @@ impl Game<'_> {
                 }
             });
             batch.stock_hotbar_origin = None;
+            self.touch_follow_hotbar(batch, touch_hotbar_from);
             self.gui_layer("minecraft:effects", batch, |g, batch| {
                 // The PvP & HUD effects widget takes the icons' place.
                 if !g.pvp_effects_shown() {
@@ -5420,6 +5423,7 @@ impl Game<'_> {
                 self.keep_status_rows(health_draws, wi, hi);
                 // The rows draw in one pass here, so a mod's `player_health`
                 // layer stands for the armor, food and air rows too.
+                let touch_health_from = batch.vertices.len();
                 self.gui_layer("minecraft:player_health", batch, |g, batch| {
                     hud_layout::paint_with_scratch(
                         batch,
@@ -5428,6 +5432,7 @@ impl Game<'_> {
                         &mut glyph_scratch,
                     );
                 });
+                self.touch_follow_hotbar(batch, touch_health_from);
                 // Hud.playAirBubblePoppedSound: Player.playSound (PLAYERS), heard
                 // by this client only.
                 if let Some((volume, pitch)) = self.health_hud.bubble_pop_sound.take() {
@@ -5442,6 +5447,7 @@ impl Game<'_> {
                 }
             }
             // After the health rows (Hud.extractHotbarAndDecorations): jump, locator or XP bar.
+            let touch_context_from = batch.vertices.len();
             self.gui_layer("minecraft:contextual_info_bar", batch, |g, batch| {
                 if contextual == ContextualBar::JumpableVehicle {
                     g.draw_jump_bar(batch, wi, hi);
@@ -5480,6 +5486,7 @@ impl Game<'_> {
                     hud_layout::paint_with_scratch(batch, &g.gui.atlas, &draws, &mut glyph_scratch);
                 }
             });
+            self.touch_follow_hotbar(batch, touch_context_from);
             // Hud.extractHotbarAndDecorations, after the contextual bar: the held item's name,
             // or SpectatorGui.extractAction for a spectator (NeoForge's `spectator_tooltip`).
             if spectator {
@@ -12268,7 +12275,11 @@ pub(crate) fn run_with(
     let audio = if !options.execution_role.is_client() || options.headless {
         Audio::silent(&loaded.pack.source)
     } else {
-        Audio::with_device(&loaded.pack.source, &early_settings.sound_device)
+        Audio::with_registry_device(
+            &loaded.pack.source,
+            loaded.sound_registry,
+            &early_settings.sound_device,
+        )
     };
     let resources = loaded.resources;
     let game = start_game(
