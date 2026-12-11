@@ -17,7 +17,7 @@ pub fn button_sprite(control: Control, pressed: bool) -> Option<&'static str> {
         Control::Chat => "chat",
         Control::Pause => "pause",
         Control::Inventory => "inventory",
-        Control::Debug => "debug",
+        Control::Debug => return None,
         Control::Perspective => "camera",
         Control::Move | Control::Settings | Control::Offhand | Control::Shield => return None,
     };
@@ -38,8 +38,6 @@ pub fn button_sprite(control: Control, pressed: bool) -> Option<&'static str> {
         ("pause", true) => "horizon:gui/sprites/touch/pause_pressed",
         ("inventory", false) => "horizon:gui/sprites/touch/inventory",
         ("inventory", true) => "horizon:gui/sprites/touch/inventory_pressed",
-        ("debug", false) => "horizon:gui/sprites/touch/debug",
-        ("debug", true) => "horizon:gui/sprites/touch/debug_pressed",
         ("camera", false) => "horizon:gui/sprites/touch/camera",
         ("camera", true) => "horizon:gui/sprites/touch/camera_pressed",
         _ => unreachable!(),
@@ -85,10 +83,45 @@ pub(crate) const SPRITES: &[(&str, &[u8])] = sprites![
     "camera_pressed",
     "drop",
     "drop_pressed",
-    "debug",
-    "debug_pressed",
     "custom_blank",
     "custom_blank_pressed",
+    "custom_cross",
+    "custom_cross_pressed",
     "stick",
     "stick_knob",
 ];
+
+/// Artwork shared with the editable controls in horizon-client-input.
+pub fn input_button_sprite(
+    button: horizon_client_input::touch::TouchButton,
+    pressed: bool,
+) -> &'static str {
+    use horizon_client_input::touch::TouchButton;
+    let control = match button {
+        TouchButton::Jump => Control::Jump,
+        TouchButton::Sneak => Control::Sneak,
+        TouchButton::Attack => Control::Attack,
+        TouchButton::Use => Control::Use,
+        TouchButton::Inventory => Control::Inventory,
+        TouchButton::Chat => Control::Chat,
+        TouchButton::Perspective => Control::Perspective,
+        TouchButton::Pause => Control::Pause,
+        TouchButton::Sprint => Control::Sprint,
+        TouchButton::Debug => return plate_sprite(pressed),
+        TouchButton::Drop => return if pressed {
+            "horizon:gui/sprites/touch/drop_pressed"
+        } else {
+            "horizon:gui/sprites/touch/drop"
+        },
+    };
+    button_sprite(control, pressed).unwrap_or_else(|| plate_sprite(pressed))
+}
+
+/// The Bedrock cross used by both editable Escape buttons.
+pub fn escape_sprite(pressed: bool) -> &'static str {
+    if pressed {
+        "horizon:gui/sprites/touch/custom_cross_pressed"
+    } else {
+        "horizon:gui/sprites/touch/custom_cross"
+    }
+}
