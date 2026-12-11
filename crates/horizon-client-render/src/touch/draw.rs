@@ -35,6 +35,18 @@ impl TouchControls {
                     .fingers
                     .values()
                     .any(|(_, point)| layout::contains(rect, *point));
+            if control == Control::Debug {
+                plate_button(
+                    b,
+                    a,
+                    bounds,
+                    super::style::plate_sprite(pressed),
+                    "F3",
+                    pressed,
+                    color,
+                );
+                continue;
+            }
             let sprite = super::style::button_sprite(control, pressed)
                 .filter(|sprite| a.sprites.contains_key(*sprite));
             if let Some(sprite) = sprite {
