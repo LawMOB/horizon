@@ -282,11 +282,28 @@ impl Game<'_> {
 
     /// These overlays take input before the underlying screen or world.
     fn touch_input_blocked(&self) -> bool {
-        self.pending_entry.is_some()
+        !self.focused
+            || self.scripted_run()
+            || self.pending_entry.is_some()
             || self.integrated_starting.is_some()
             || self.pack_reload.is_some()
             || self.pending_save.is_some()
             || self.loading_overlay_preview_active()
+    }
+
+    /// Drop held controls before focus or loading takes the touch surface.
+    /// A menu pointer also emits its release through the normal window path.
+    pub(super) fn cancel_touch_input(&mut self) -> Option<WindowEvent> {
+        self.release_touch_controls();
+        self.pad.touch_mouse.cancel(DeviceId::dummy())
+    }
+
+    fn release_touch_controls(&mut self) {
+        self.pad.touch.release_all();
+        self.pad.touch_layout = None;
+        self.pad.touch_state = PadState::default();
+        self.touch_sneak(false);
+        self.touch_keys(&[]);
     }
 
     /// The mouse events `touch` stands for: a finger over a menu, or one that
@@ -295,11 +312,32 @@ impl Game<'_> {
         if self.touch_input_blocked() {
             // Do not start a new click behind loading, but always relinquish
             // the finger that opened it, even if UIKit cancels its touch.
-            self.pad.touch.release_all();
-            return self.pad.touch_mouse.cancel(touch.device_id).into_iter().collect();
+            let upgrade_can_cancel = self.focused
+                && !self.scripted_run()
+                && self.pack_reload.is_none()
+                && self.pending_save.is_none()
+                && !self.loading_overlay_preview_active()
+                && self.integrated_starting.as_ref().is_some_and(|starting| {
+                    starting.handle.upgrade().is_file_fixing()
+                });
+            if upgrade_can_cancel {
+                // FileFixerProgressScreen explicitly accepts its Cancel button.
+                // Only its pointer is live; gameplay controls remain released.
+                self.release_touch_controls();
+                return self.pad.touch_mouse.translate(WindowEvent::Touch(touch));
+            }
+            return self.cancel_touch_input().into_iter().collect();
         }
         self.touch_load();
         let mouse = self.pad.touch_mouse.finger() == Some(touch.id);
+        if !mouse && matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            // The finger belongs to its original controls, even if a menu
+            // opened or the drawable/layout vanished before UIKit ended it.
+            let cancelled = touch.phase == TouchPhase::Cancelled
+                || (!self.pad.touch.editing() && !self.touch_playing());
+            self.pad.touch.end_touch(touch.id, cancelled, Instant::now());
+            return Vec::new();
+        }
         // The layout editor takes every finger, over whatever screen it was
         // opened from.
         if !mouse
@@ -388,9 +426,9 @@ impl Game<'_> {
                 layout
             });
         let Some(layout) = layout else {
-            if self.pad.touch.active() {
-                self.pad.touch.release_all();
-            }
+            // A quick tap can leave a pulse after its last finger lifted.
+            // Discard those too, so closing a menu cannot replay an old tap.
+            self.pad.touch.release_all();
             self.pad.touch_layout = None;
             self.pad.touch_state = PadState::default();
             self.touch_sneak(false);
