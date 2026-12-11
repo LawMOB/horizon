@@ -428,6 +428,17 @@ impl Game<'_> {
                 .observe(None, std::time::Instant::now());
             self.pad.state = PadState::default();
             self.pad.in_use = false;
+            if !pad_on && !touch_live && self.input_source.is_none() {
+                // With hardware disabled, no touch means the whole input is
+                // neutral. Observe that release even on this early-return path,
+                // so cancelled touch buttons and sticks can be pressed again.
+                let _ = self.pad.edges.update(
+                    &PadState::default(),
+                    self.settings.controller.trigger_threshold,
+                );
+                self.pad.blocked_sticks = [false; 2];
+                self.pad.peaks = [[0.0; 2]; 2];
+            }
             // The keyboard's menu focus follows its widget all the same.
             if !self.loading_overlay_preview_active() {
                 self.pad_menu_frame(event_loop);
