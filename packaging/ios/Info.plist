@@ -46,8 +46,9 @@
 		<integer>1</integer>
 		<integer>2</integer>
 	</array>
-	<key>UILaunchStoryboardName</key>
-	<string>LaunchScreen</string>
+	<!-- UIKit's native launch placeholder only; the game draws its live boot console. -->
+	<key>UILaunchScreen</key>
+	<dict/>
 	<!-- Same refresh capability declaration as horizon-ios-source/ios/Info.plist. -->
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
