@@ -195,6 +195,16 @@ impl Inner {
         self.window.setBounds(bounds);
     }
 
+    pub fn safe_area_insets(&self) -> [f64; 4] {
+        let insets = self.view.safeAreaInsets();
+        [
+            insets.top as f64,
+            insets.right as f64,
+            insets.bottom as f64,
+            insets.left as f64,
+        ]
+    }
+
     pub fn inner_size(&self) -> PhysicalSize<u32> {
         let scale_factor = self.scale_factor();
         // The Metal layer and input events use the entire render view. Safe-area
