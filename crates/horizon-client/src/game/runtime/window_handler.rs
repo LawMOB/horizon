@@ -262,7 +262,7 @@ impl Game<'_> {
             WindowEvent::KeyboardInput { .. }
                 | WindowEvent::MouseInput { .. }
                 | WindowEvent::MouseWheel { .. }
-            | WindowEvent::Touch(_)
+                | WindowEvent::Touch(_)
                 | WindowEvent::Ime(_)
         );
         self.with_user_input(input, |game| {
@@ -305,6 +305,15 @@ impl Game<'_> {
                 Unclaimed::Dropped => return,
                 Unclaimed::Passes => {}
             }
+        }
+        // Normalize touches before any screen/loading gate can discard the
+        // matching release. Otherwise a tap that starts loading leaves the
+        // menu pointer owned by a finger that is no longer on the screen.
+        if let WindowEvent::Touch(touch) = event {
+            for translated in self.touch_event(touch) {
+                self.handle_window_event(event_loop, id, translated, origin);
+            }
+            return;
         }
         follow_keymap(&mut event);
         // MacosUtil.setCtrlClickEmulatesRightClick: Control + left click is a right click.
@@ -394,7 +403,7 @@ impl Game<'_> {
             self.mod_mappings_button(*button, *state == ElementState::Pressed);
         }
         let resized = matches!(event, WindowEvent::Resized(_));
-        self.handle_window_event_inner_as(event_loop, event, origin);
+        self.handle_window_event_inner(event_loop, event);
         if resized {
             self.notify_window_resize();
         }
