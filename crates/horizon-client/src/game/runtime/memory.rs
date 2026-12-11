@@ -12,7 +12,11 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{Receiver, TryRecvError, channel},
+};
 
 const MB: f64 = 1048576.0;
 /// Entity types and players listed apart; the rest only count in the totals.
@@ -258,7 +262,7 @@ struct Renderer {
 }
 
 /// A serving game's own parts: the columns it holds, its generation, entities, players, chunk send caches and queues.
-struct ServerSide {
+pub(super) struct ServerSide {
     columns: Columns,
     addresses: FxHashSet<usize>,
     generation: Generation,
@@ -279,6 +283,25 @@ impl ServerSide {
             + self.players.bytes
             + self.chunk_send.bytes
             + self.queue_bytes
+    }
+}
+
+/// One census requested from the integrated server. Dropping it cancels queued work;
+/// the render thread only polls the reply and never waits for the next server tick.
+pub(super) struct MemoryReply {
+    answer: Receiver<ServerSide>,
+    active: Arc<AtomicBool>,
+}
+
+impl MemoryReply {
+    pub(super) fn try_recv(&self) -> Result<ServerSide, TryRecvError> {
+        self.answer.try_recv()
+    }
+}
+
+impl Drop for MemoryReply {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
     }
 }
 
@@ -559,20 +582,43 @@ impl Game<'_> {
         }
     }
 
+    /// Queue a server census without waiting for the server's next tick. At most
+    /// one request is retained by the capture; canceled queued work skips the census.
+    pub(super) fn request_server_memory(&self) -> Option<MemoryReply> {
+        let integrated = self.integrated.as_ref()?;
+        let (send, answer) = channel();
+        let active = Arc::new(AtomicBool::new(true));
+        let pending = active.clone();
+        if !integrated.post(move |game| {
+            if pending.load(Ordering::Acquire) {
+                let _ = send.send(game.server_side());
+            }
+        }) {
+            return None;
+        }
+        Some(MemoryReply { answer, active })
+    }
+
     pub(super) fn memory_report(&self) -> MemoryReport {
-        let (commit, peak_commit) = horizon_threads::allocator_commit();
-        let live = horizon_threads::allocator_stats::live_bytes();
-        let resident = horizon_threads::process_memory::resident_bytes();
-        let dedicated = self.options.dedicated.is_some();
-        // The single-player server thread's own levels: a second copy of the
-        // columns both hold, unless they share sections.
-        let server = if dedicated {
+        // Explicit control-socket reports still wait for a complete server census.
+        // Periodic profiler snapshots instead use request_server_memory.
+        let server = if self.options.dedicated.is_some() {
             Some(self.server_side())
         } else {
             self.integrated
                 .as_ref()
                 .and_then(|i| i.call(|g| g.server_side()))
         };
+        self.memory_report_with_server(server)
+    }
+
+    /// Assemble the window's current census with an already received server census.
+    /// None intentionally omits server fields rather than waiting or reusing stale data.
+    pub(super) fn memory_report_with_server(&self, server: Option<ServerSide>) -> MemoryReport {
+        let (commit, peak_commit) = horizon_threads::allocator_commit();
+        let live = horizon_threads::allocator_stats::live_bytes();
+        let resident = horizon_threads::process_memory::resident_bytes();
+        let dedicated = self.options.dedicated.is_some();
         let window = (!dedicated).then(|| self.level_census());
         // The window's sections the server thread holds too (lan/handoff.rs).
         let shared = server.as_ref().filter(|_| !dedicated).map(|s| {
