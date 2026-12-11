@@ -15,6 +15,7 @@ use mod_api::{
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
+mod animation;
 mod gui;
 mod deaths;
 use gui::{Action, WaypointScreen};
@@ -92,8 +93,8 @@ struct State {
     editor: Option<gui::Draft>,
     confirm_delete: Option<u64>,
     deaths: deaths::DeathTracker,
-    close_requested: bool,
-    gui_scale: f32,
+    animation: animation::WindowAnimation,
+    gui_transform: animation::Transform,
     page: usize,
 }
 
@@ -195,6 +196,7 @@ impl WaypointsMod {
 
     fn apply(&self, host: &dyn ClientHost, action: Action) {
         let mut state = self.state.lock().unwrap();
+        if state.animation.is_closing() { return; }
         if let Some(draft) = state.screen.as_ref().and_then(WaypointScreen::draft) {
             state.editor = Some(draft);
         }
@@ -231,9 +233,12 @@ impl WaypointsMod {
                 state.page = (state.page + 1).min(pages - 1);
             }
             Action::Close => {
-                state.close_requested = true;
-                state.editor = None;
-                state.screen = None;
+                // Keep the current page alive until the closing frame has faded out.
+                // Dropping focus also dismisses the native keyboard while it animates.
+                state.animation.request_close(host.millis());
+                if let Some(screen) = state.screen.as_mut() {
+                    screen.widgets.set_focus(host, None);
+                }
                 return;
             }
             Action::Here => {
@@ -368,6 +373,7 @@ impl WaypointsMod {
         if host.mod_screen() != Some(SCREEN_ID) { return Flow::Continue; }
         let (outcome, action) = {
             let mut state = self.state.lock().unwrap();
+            if state.animation.is_closing() { return Flow::Cancel; }
             let Some(screen) = state.screen.as_mut() else { return Flow::Cancel };
             let outcome = input(&mut screen.widgets);
             let action = match outcome {
@@ -511,14 +517,26 @@ impl Hooks for WaypointsMod {
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
-        let close_requested = {
+        let now = host.millis();
+        let close_ready = self.state.lock().unwrap().animation.close_ready(now);
+        if close_ready && host.mod_screen() == Some(MOD_ID) {
+            host.mod_screen_close(MOD_ID);
+        }
+        if host.mod_screen() != Some(MOD_ID) {
+            // A death screen, disconnect or another screen may interrupt the animation.
+            // Never keep a stale close request that could affect the next opening.
             let mut state = self.state.lock().unwrap();
-            std::mem::take(&mut state.close_requested)
-        };
-        if close_requested { host.mod_screen_close(MOD_ID); }
+            state.animation.reset();
+            state.gui_transform = animation::Transform::default();
+            state.screen = None;
+            state.editor = None;
+            state.selected_id = None;
+            state.confirm_delete = None;
+        }
         // playing() is false on the death screen and in mod GUIs. Observe the
         // connected player's health there too, including immediate respawns.
         let Some(scope) = Self::scope(host) else {
+            if host.mod_screen() == Some(MOD_ID) { host.mod_screen_close(MOD_ID); }
             *self.state.lock().unwrap() = State::default();
             return;
         };
@@ -537,8 +555,10 @@ impl Hooks for WaypointsMod {
             state.player_pos = host.local_player().and_then(|player| player.entity().position(host));
             deaths::tick(host, &mut state);
         }
-        if host.playing() && host.mod_screen().is_none() && host.consume_click(MOD_ID, OPEN_KEY) {
-            host.mod_screen_open(MOD_ID);
+        if host.playing() && host.mod_screen().is_none() && host.consume_click(MOD_ID, OPEN_KEY)
+            && host.mod_screen_open(MOD_ID)
+        {
+            self.state.lock().unwrap().animation.open(now);
         }
     }
 
@@ -548,6 +568,8 @@ impl Hooks for WaypointsMod {
         let mut state = self.state.lock().unwrap();
         state.screen = None;
         state.player_pos = None;
+        state.animation.reset();
+        state.gui_transform = animation::Transform::default();
     }
 
     fn gui_render_post(&self, host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
@@ -607,10 +629,14 @@ impl Hooks for WaypointsMod {
         if host.mod_screen() != Some(MOD_ID) { return; }
         let [width, height] = event.draw.size();
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 { return; }
+        let viewport = [width, height];
         let scale = (width / 240.0).min(height / 180.0).min(1.0);
         let (width, height) = (width / scale, height / scale);
         let mut state = self.state.lock().unwrap();
-        state.gui_scale = scale;
+        state.animation.ensure_open(host.millis());
+        let frame = state.animation.frame(host.millis());
+        let transform = animation::Transform::window(scale, viewport, frame);
+        state.gui_transform = transform;
         let page_size = gui::page_size(height);
         state.page = state.page.min(state.waypoints.len().div_ceil(page_size).max(1) - 1);
         if state.screen.as_ref().is_none_or(|screen| {
@@ -625,16 +651,26 @@ impl Hooks for WaypointsMod {
             ));
         }
         let status = state.status.clone();
+        let closing = state.animation.is_closing();
+        // The backdrop fades independently of the panel's centre-based zoom.
+        event.draw.fill(
+            [0.0, 0.0, viewport[0], viewport[1]],
+            animation::fade(0x8c00_0000, frame.alpha),
+        );
         if let Some(screen) = state.screen.as_mut() {
-            let mouse = event.screen.mouse.map(|n| n / scale);
-            let mut draw = gui::ScaledDraw { draw: event.draw, scale };
+            let mouse = if closing {
+                screen.widgets.set_focus(host, None);
+                [-1.0e6, -1.0e6]
+            } else {
+                transform.inverse(event.screen.mouse)
+            };
+            let mut draw = gui::ScaledDraw { draw: event.draw, transform };
             screen.draw(&mut draw, host, mouse, &status);
         }
     }
 
     fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
-        let scale = self.state.lock().unwrap().gui_scale.max(f32::MIN_POSITIVE);
-        let at = event.screen.mouse.map(|n| n / scale);
+        let at = self.state.lock().unwrap().gui_transform.inverse(event.screen.mouse);
         self.input(host, |widgets| widgets.mouse_pressed(host, at, event.button, event.modifiers))
     }
 
@@ -643,14 +679,16 @@ impl Hooks for WaypointsMod {
     }
 
     fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
-        let scale = self.state.lock().unwrap().gui_scale.max(f32::MIN_POSITIVE);
-        let at = event.screen.mouse.map(|n| n / scale);
+        let at = self.state.lock().unwrap().gui_transform.inverse(event.screen.mouse);
         self.input(host, |widgets| widgets.mouse_dragged(host, at, event.button))
     }
 
     fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
         if host.mod_screen() == Some(MOD_ID) && event.key == "key.keyboard.escape" {
-            let editing = self.state.lock().unwrap().editor.is_some();
+            let state = self.state.lock().unwrap();
+            if state.animation.is_closing() { return Flow::Cancel; }
+            let editing = state.editor.is_some();
+            drop(state);
             self.apply(host, if editing { Action::Cancel } else { Action::Close });
             return Flow::Cancel;
         }
