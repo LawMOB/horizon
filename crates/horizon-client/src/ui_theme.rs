@@ -780,7 +780,11 @@ fn wordmark(atlas: &HudAtlas, batch: &mut HudBatch) {
         ui.w / 2.0,
         top + size * 1.45 + small * 0.6,
         BOOT_LOG,
-        "Rust based minecraft client",
+        if cfg!(target_os = "ios") {
+            "Horizon Rust"
+        } else {
+            "Rust based minecraft client"
+        },
     );
     ui.finish();
 }
