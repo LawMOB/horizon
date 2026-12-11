@@ -216,10 +216,10 @@ fn horizon_entity_own(in: horizon_entity_out) -> horizon_vanilla_Out {
     let kind = (in.flags >> 3u) & 7u;
     if kind == 0u {
         let own = horizon_entity_own(in);
-        let color = horizon_vanilla_entity_color(own, front);
+        let surface = horizon_vanilla_entity_surface(own, front);
         // As `fs_entity_unmarked`, the retained block entities' own, or as `fs_entity`.
-        if (in.flags & 64u) != 0u { return horizon_vanilla_frame_stored(color); }
-        return horizon_vanilla_entity_written_color(own, color);
+        if (in.flags & 64u) != 0u { return horizon_vanilla_frame_stored(surface.color); }
+        return horizon_vanilla_entity_written_surface(own, surface);
     }
     let o = in.overlay;
     let albedo = textureSample(horizon_vanilla_atlas, horizon_vanilla_atlas_sampler, in.uv);
