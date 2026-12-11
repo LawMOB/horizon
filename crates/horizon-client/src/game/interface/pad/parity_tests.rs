@@ -296,3 +296,45 @@ fn keyboard_handoff_keeps_the_attack_the_pad_holds() {
         assert!(game.left);
     });
 }
+
+/// Disabling hardware controllers must leave independent touch gestures usable.
+#[test]
+#[ignore = "daily"]
+fn touch_controls_can_press_again_after_lifting_with_hardware_disabled() {
+    playing(|game| {
+        with_player(game);
+        game.settings.controller.enabled = false;
+        game.settings.toggle_attack = false;
+        game.settings.toggle_use = false;
+        let mut held = PadState {
+            left: [0.0, 1.0],
+            triggers: [1.0; 2],
+            ..PadState::default()
+        };
+        held.set(Button::South, true);
+        for gesture in 0..3 {
+            game.pad.touch_state = held;
+            game.poll_pads(&NoEventLoop);
+            assert!(game.left, "gesture {gesture}: the finger holds attack");
+            assert!(game.right, "gesture {gesture}: the finger holds use");
+            assert!(
+                game.keys.held(Action::Jump),
+                "gesture {gesture}: jump presses again",
+            );
+            assert_eq!(
+                game.input_move(),
+                Some([0.0, 1.0]),
+                "gesture {gesture}: the stick can move again",
+            );
+
+            game.pad.touch_state = PadState::default();
+            game.poll_pads(&NoEventLoop);
+            assert!(
+                !game.left && !game.right,
+                "lifting releases attack and use",
+            );
+            assert!(!game.keys.held(Action::Jump), "lifting releases jump");
+            assert_eq!(game.input_move(), None, "lifting centres the stick");
+        }
+    });
+}
