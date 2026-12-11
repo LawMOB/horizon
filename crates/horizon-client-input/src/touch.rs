@@ -5,7 +5,7 @@
 mod controls;
 
 pub use controls::*;
-use winit::event::{ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
+use winit::event::{DeviceId, ElementState, MouseButton, Touch, TouchPhase, WindowEvent};
 
 /// A touch screen as a mouse: the first finger down moves the cursor and
 /// holds the left button until it lifts; other fingers are ignored. This is
@@ -20,6 +20,16 @@ impl TouchMouse {
     pub fn finger(&self) -> Option<u64> {
         self.finger
     }
+    /// Cancel the held menu pointer when loading or another overlay takes it.
+    /// The release still clears the normal mouse state before screen gates run.
+    pub fn cancel(&mut self, device_id: DeviceId) -> Option<WindowEvent> {
+        self.finger.take().map(|_| WindowEvent::MouseInput {
+            device_id,
+            state: ElementState::Released,
+            button: MouseButton::Left,
+        })
+    }
+
     /// The mouse events `event` stands for. A touch by another finger gives
     /// none; any other event passes through unchanged.
     pub fn translate(&mut self, event: WindowEvent) -> Vec<WindowEvent> {
@@ -143,6 +153,36 @@ mod tests {
         assert_eq!(
             outs(t.translate(touch(2, TouchPhase::Started, 3.0, 4.0))),
             [Out::Move(3.0, 4.0), Out::Button(ElementState::Pressed)]
+        );
+    }
+
+    /// A screen transition may take ownership before UIKit sends the old
+    /// finger's release. Cancelling it must let the next menu tap click.
+    #[test]
+    fn an_overlay_cancels_the_old_finger_and_the_next_tap_clicks() {
+        let mut mouse = TouchMouse::default();
+        assert_eq!(
+            outs(mouse.translate(touch(1, TouchPhase::Started, 10.0, 20.0))),
+            [Out::Move(10.0, 20.0), Out::Button(ElementState::Pressed)]
+        );
+        assert_eq!(
+            outs(mouse.cancel(DeviceId::dummy()).into_iter().collect()),
+            [Out::Button(ElementState::Released)]
+        );
+        assert!(mouse.cancel(DeviceId::dummy()).is_none());
+        // UIKit can still send a delayed lift for the touch taken by loading.
+        assert!(
+            mouse
+                .translate(touch(1, TouchPhase::Ended, 10.0, 20.0))
+                .is_empty()
+        );
+        assert_eq!(
+            outs(mouse.translate(touch(2, TouchPhase::Started, 30.0, 40.0))),
+            [Out::Move(30.0, 40.0), Out::Button(ElementState::Pressed)]
+        );
+        assert_eq!(
+            outs(mouse.translate(touch(2, TouchPhase::Ended, 30.0, 40.0))),
+            [Out::Move(30.0, 40.0), Out::Button(ElementState::Released)]
         );
     }
 
