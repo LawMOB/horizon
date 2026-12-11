@@ -55,6 +55,7 @@ fn the_default_buttons_stay_in_the_safe_area_and_apart() {
             .iter()
             .filter(|i| matches!(i.control, Control::Button(_)))
             .collect();
+        assert!(buttons.iter().all(|i| i.area.w == 30.0 && i.area.h == 30.0));
         for (i, a) in buttons.iter().enumerate() {
             let r = a.area;
             assert!(
@@ -299,8 +300,8 @@ fn open_editor(t: &mut TouchControls, _l: &Layout, _now: Instant) {
     assert!(t.editing());
 }
 
-fn toolbar(l: &Layout, button: EditorButton) -> (f32, f32) {
-    EditorButton::toolbar(l)
+fn toolbar(t: &TouchControls, l: &Layout, button: EditorButton) -> (f32, f32) {
+    EditorButton::toolbar_for(l, t.editor().and_then(|view| view.selected))
         .into_iter()
         .find(|(b, _)| *b == button)
         .unwrap()
@@ -340,7 +341,7 @@ fn the_editor_moves_a_button_where_it_is_dragged_and_done_keeps_it() {
         &moved_layout,
         2,
         Started,
-        toolbar(&moved_layout, EditorButton::Done),
+        toolbar(&t, &moved_layout, EditorButton::Done),
         now,
     );
     assert!(!t.editing());
@@ -372,8 +373,8 @@ fn the_editor_resizes_fades_and_hides_the_selected_control() {
         EditorButton::Hide,
     ] {
         let l = t.layout(W, H, safe());
-        t.touch(&l, 2, Started, toolbar(&l, button), now);
-        t.touch(&l, 2, Ended, toolbar(&l, button), now);
+        t.touch(&l, 2, Started, toolbar(&t, &l, button), now);
+        t.touch(&l, 2, Ended, toolbar(&t, &l, button), now);
     }
     let view = t.editor().unwrap();
     assert_eq!(view.selected, Some(sneak));
@@ -386,7 +387,7 @@ fn the_editor_resizes_fades_and_hides_the_selected_control() {
     // Resizing keeps its centre.
     assert_eq!(item.area.centre(), layout().item(sneak).area.centre());
     // A hidden button can't be pressed (once the editor is closed).
-    t.touch(&l, 3, Started, toolbar(&l, EditorButton::Done), now);
+    t.touch(&l, 3, Started, toolbar(&t, &l, EditorButton::Done), now);
     let l = t.layout(W, H, safe());
     assert_eq!(l.button_at(l.item(sneak).area.centre()), None);
 }
@@ -400,8 +401,8 @@ fn sizes_and_opacities_stop_at_their_limits() {
     t.touch(&l, 1, Started, centre(&l, TouchButton::Use), now);
     for _ in 0..30 {
         let l = t.layout(W, H, safe());
-        t.touch(&l, 2, Started, toolbar(&l, EditorButton::Bigger), now);
-        t.touch(&l, 2, Started, toolbar(&l, EditorButton::Fainter), now);
+        t.touch(&l, 2, Started, toolbar(&t, &l, EditorButton::Bigger), now);
+        t.touch(&l, 2, Started, toolbar(&t, &l, EditorButton::Fainter), now);
     }
     let p = t.editor().unwrap().placement;
     assert_eq!((p.size, p.opacity), (SIZES.1, OPACITIES.0));
@@ -422,7 +423,7 @@ fn with_nothing_selected_reset_puts_everything_back() {
     let l = t.layout(W, H, safe());
     t.touch(&l, 2, Started, (300.0, 60.0), now);
     assert_eq!(t.editor().unwrap().selected, None);
-    t.touch(&l, 3, Started, toolbar(&l, EditorButton::Reset), now);
+    t.touch(&l, 3, Started, toolbar(&t, &l, EditorButton::Reset), now);
     assert_eq!(t.layout(W, H, safe()), layout());
 }
 
@@ -432,11 +433,11 @@ fn the_hotbar_and_inventory_close_button_cant_be_hidden() {
     let now = Instant::now();
     let l = t.layout(W, H, safe());
     open_editor(&mut t, &l, now);
-    for control in [Control::Hotbar, Control::Close] {
+    for control in [Control::Hotbar, Control::Close, Control::ChatClose] {
         let l = t.layout(W, H, safe());
         t.touch(&l, 1, Started, l.item(control).area.centre(), now);
         t.touch(&l, 1, Ended, l.item(control).area.centre(), now);
-        t.touch(&l, 2, Started, toolbar(&l, EditorButton::Hide), now);
+        t.touch(&l, 2, Started, toolbar(&t, &l, EditorButton::Hide), now);
         assert!(!t.editor().unwrap().placement.hidden, "{control:?}");
     }
 }
@@ -667,7 +668,7 @@ fn a_long_press_opens_the_menu_and_copy_copies_the_button_under_the_finger() {
     };
     // Done keeps it, and it holds Jump like the original.
     let l = t.layout(W, H, safe());
-    t.touch(&l, 3, Started, toolbar(&l, EditorButton::Done), after(now, 800));
+    t.touch(&l, 3, Started, toolbar(&t, &l, EditorButton::Done), after(now, 800));
     assert!(!t.editing());
     assert_eq!(
         t.settings.custom(id).map(|c| c.bind.clone()),
@@ -726,7 +727,7 @@ fn keybind_on_empty_ground_adds_a_button_and_the_picker_binds_a_key_to_it() {
         .1;
     t.touch(&l, 3, Started, f7.centre(), after(now, 800));
     assert!(t.editor().unwrap().picker.is_none());
-    t.touch(&l, 4, Started, toolbar(&l, EditorButton::Done), after(now, 900));
+    t.touch(&l, 4, Started, toolbar(&t, &l, EditorButton::Done), after(now, 900));
     assert_eq!(
         t.settings.custom(picker.id).map(|c| c.bind.clone()),
         Some(Bind::Key("key.keyboard.f7".to_owned()))
@@ -783,7 +784,7 @@ fn keybind_on_one_of_the_players_buttons_rebinds_it_and_delete_removes_it() {
         .unwrap();
     assert!(delete.2);
     t.touch(&l, 5, Started, delete.1.centre(), after(now, 1700));
-    t.touch(&l, 6, Started, toolbar(&l, EditorButton::Done), after(now, 1800));
+    t.touch(&l, 6, Started, toolbar(&t, &l, EditorButton::Done), after(now, 1800));
     assert!(t.settings.customs().is_empty());
 }
 
@@ -906,6 +907,7 @@ fn no_more_than_the_most_can_be_added() {
 #[test]
 fn editor_snapping_detaches_from_raw_motion_and_guides_end_with_the_gesture() {
     let mut t = TouchControls::default();
+    t.snapping.snap_threshold = 6.0; // Exercise detachment independently of the default magnet range.
     let now = Instant::now();
     for control in Control::all() {
         t.settings.set(control, Placement {
@@ -970,10 +972,10 @@ fn editor_snapping_detaches_from_raw_motion_and_guides_end_with_the_gesture() {
     // Snap is an editor preference: toggling it changes no saved placement fields.
     let draft = t.editor.as_ref().unwrap().draft.clone();
     let l = t.layout(W, H, safe());
-    t.touch(&l, 3, Started, toolbar(&l, EditorButton::Snap), now);
+    t.touch(&l, 3, Started, toolbar(&t, &l, EditorButton::Snap), now);
     assert!(!t.editor().unwrap().snap_enabled);
     assert_eq!(t.editor.as_ref().unwrap().draft, draft);
-    t.touch(&l, 3, Ended, toolbar(&l, EditorButton::Snap), now);
+    t.touch(&l, 3, Ended, toolbar(&t, &l, EditorButton::Snap), now);
     let start = l.item(moving).area.centre();
     t.touch(&l, 4, Started, start, now);
     t.touch(&l, 4, Moved, (388.0, 186.0), now);
@@ -981,7 +983,7 @@ fn editor_snapping_detaches_from_raw_motion_and_guides_end_with_the_gesture() {
     let l = t.layout(W, H, safe());
     assert!((l.item(moving).area.centre().0 - 388.0).abs() < 0.001);
     t.touch(&l, 4, Ended, (388.0, 186.0), now);
-    t.touch(&l, 5, Started, toolbar(&l, EditorButton::Done), now);
+    t.touch(&l, 5, Started, toolbar(&t, &l, EditorButton::Done), now);
     let saved = t.take_saved().unwrap();
     let text = saved.to_text();
     assert_eq!(TouchSettings::parse(&text).to_text(), text);
@@ -999,8 +1001,8 @@ fn inventory_close_can_be_dragged_saved_and_loaded_with_its_hit_area() {
     assert_eq!(close.area, Area {
         x: safe().x + GAP,
         y: safe().y + GAP,
-        w: 28.0,
-        h: 20.0,
+        w: 30.0,
+        h: 30.0,
     });
     t.open_editor();
     let l = t.layout(W, H, safe());
@@ -1017,7 +1019,7 @@ fn inventory_close_can_be_dragged_saved_and_loaded_with_its_hit_area() {
     assert_eq!(l.button_at(item.area.centre()), None);
     // Draft coordinates only become active after Done.
     assert_eq!(t.settings.close_button(safe()), close);
-    t.touch(&l, 2, Started, toolbar(&l, EditorButton::Done), now);
+    t.touch(&l, 2, Started, toolbar(&t, &l, EditorButton::Done), now);
     let saved = t.take_saved().unwrap();
     let text = saved.to_text();
     assert!(text.lines().any(|line| line.starts_with("close=")));
@@ -1038,4 +1040,41 @@ fn inventory_close_can_be_dragged_saved_and_loaded_with_its_hit_area() {
     let area = t.settings.close_button(safe()).area;
     assert_eq!(area.x + area.w, safe().x + safe().w);
     assert_eq!(area.y, safe().y);
+}
+
+#[test]
+fn close_buttons_resize_independently_and_keep_their_saved_hit_bounds() {
+    let mut settings = TouchSettings::default();
+    settings.set(Control::Close, Placement { size: 2.0, ..Placement::default() });
+    settings.set(Control::ChatClose, Placement {
+        centre: Some((0.75, 0.25)),
+        size: 0.5,
+        ..Placement::default()
+    });
+    let loaded = TouchSettings::parse(&settings.to_text());
+    let inventory = loaded.close_button(safe());
+    let chat = loaded.chat_close_button(safe());
+    assert_eq!((inventory.area.w, inventory.area.h), (60.0, 60.0));
+    assert_eq!((chat.area.w, chat.area.h), (15.0, 15.0));
+    assert_ne!(inventory.area.centre(), chat.area.centre());
+    let layout = Layout::new(W, H, safe(), &loaded);
+    assert_eq!(*layout.item(Control::Close), inventory);
+    assert_eq!(*layout.item(Control::ChatClose), chat);
+    assert!(chat.area.contains(chat.area.centre()));
+}
+
+#[test]
+fn editor_toolbar_moves_away_from_a_control_in_its_top_band() {
+    let mut settings = TouchSettings::default();
+    settings.set(Control::Button(TouchButton::Jump), Placement {
+        centre: Some((0.5, 0.17)),
+        ..Placement::default()
+    });
+    let layout = Layout::new(W, H, safe(), &settings);
+    let selected = Control::Button(TouchButton::Jump);
+    let control = layout.item(selected).area;
+    for (_, area) in EditorButton::toolbar_for(&layout, Some(selected)) {
+        assert!(area.y >= control.y + control.h);
+        assert!(area.y + area.h <= safe().y + safe().h);
+    }
 }
