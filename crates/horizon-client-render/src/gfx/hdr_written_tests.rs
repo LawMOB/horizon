@@ -52,6 +52,28 @@ override TEST_OVERLAY: u32 = 0u;
     o.fog_distance = vec2(globals.misc.x);
     return o;
 }
+// The former two-fetch HDR path: compute its mark from another atlas sample, independently
+// of EntitySurface.texel, to catch UV/cutout/coverage changes in the one-fetch path.
+@fragment fn test_entity_resampled(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let color = entity_surface(in, front).color;
+    if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 && in.overlay != 11u && in.overlay != 12u {
+        var uv = in.uv;
+        if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
+        let texel = textureSample(atlas, atlas_sampler, uv);
+        var mark = 1.0;
+        if texel.a >= 0.1 && in.tier != 0u {
+            let fogged = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
+                linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
+            let y = brightness(texel.rgb * in.color.rgb) * in.color.a * (1.0 - fogged);
+            mark = hdr_mark(in.tier, y);
+        }
+        return vec4(hdr_written(color.rgb, mark, globals.hdr_settings), color.a);
+    }
+    if FRAME_LINEAR && (in.overlay == 11u || in.overlay == 12u) {
+        return vec4(pow(2.0 * max(color.rgb, vec3(0.0)), vec3(2.2)) * 0.5, color.a);
+    }
+    return frame_stored(color);
+}
 "#;
 
 /// A quad the entity stage lights as an entity (kind 0), unshaded, at full light.
@@ -1582,4 +1604,52 @@ fn actual_oit_cloud_writes_its_own_light() {
 fn actual_oit_additive_adds_converted_light_without_coverage() {
     let _gpu = crate::gfx::test_gpu::lock();
     check_oit_writer(false, "lightning", 0, 4, &[180]);
+}
+
+/// Reusing the colour's atlas sample must preserve the former mark sample for ordinary,
+/// unlit, wrapped, glint and crack overlays, including transparent/discarded texels and fog.
+#[test]
+#[ignore = "daily"]
+fn entity_hdr_reuses_texel_without_changing_color_or_coverage() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::Pq, true, None);
+    let settings = hdr.draw_params(true);
+    for (alpha, distance, tier, overlay) in [
+        (255, 0.0, 0, 0),
+        (255, 0.0, 3, 0),
+        (128, 30.0, 4, 0),
+        (0, 0.0, 3, 0),
+        (255, 100.0, 2, 1),
+        (255, 50.0, 4, 4),
+        (255, 30.0, 3, 6),
+        (255, 0.0, 3, 7),
+        (255, 50.0, 2, 8),
+        (255, 30.0, 4, 11),
+        (255, 30.0, 4, 12),
+        (255, 30.0, 3, 36),
+        (128, 30.0, 3, 38),
+    ] {
+        let globals = super::super::Globals {
+            fog_color: [0.2, 0.3, 0.4, 0.75],
+            fog: [0.0, 100.0, 0.0, 100.0],
+            fog_ends: [100.0, 100.0, 0.0, 0.0],
+            misc: [distance, 0.0, 0.0, 0.0],
+            hdr_light: [0.0, 0.0, 1.0, 1.0],
+            hdr_settings: settings,
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let draw = Draw::new(&device, &queue, false, &globals, alpha);
+        for written in [false, true] {
+            let background = [0.0, 0.0, 0.25, 0.5];
+            let before = draw.render(written, "test_entity_resampled", tier, overlay, background);
+            let after = draw.render(written, "fs_entity", tier, overlay, background);
+            assert_eq!(
+                after, before,
+                "alpha {alpha}, distance {distance}, tier {tier}, overlay {overlay}, written {written}"
+            );
+        }
+    }
 }
