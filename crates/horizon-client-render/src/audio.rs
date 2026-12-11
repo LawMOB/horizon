@@ -1807,11 +1807,20 @@ impl Audio {
         Self::with_device(root, "")
     }
     pub fn with_device(root: &ResourceSource, device_name: &str) -> Self {
-        Self::with_output(root, true, device_name)
+        Self::with_registry_device(root, SoundRegistry::load(root), device_name)
+    }
+    /// The loader already parsed and validated these sound events on its worker.
+    /// Opening the output does not scan thousands of sound files on UIKit's thread.
+    pub fn with_registry_device(
+        root: &ResourceSource,
+        registry: SoundRegistry,
+        device_name: &str,
+    ) -> Self {
+        Self::with_output(root, registry, true, device_name)
     }
     /// No output device: the dedicated server.
     pub fn silent(root: &ResourceSource) -> Self {
-        Self::with_output(root, false, "")
+        Self::with_output(root, SoundRegistry::load(root), false, "")
     }
     /// The output device asked for (`soundDevice`), empty for the system's default; the
     /// default plays when that one can't be opened, as in vanilla.
@@ -1828,8 +1837,12 @@ impl Audio {
         self.engine.set_loop_context(context);
         self.engine.notify_loaded();
     }
-    fn with_output(root: &ResourceSource, output: bool, target_device: &str) -> Self {
-        let registry = SoundRegistry::load(root);
+    fn with_output(
+        root: &ResourceSource,
+        registry: SoundRegistry,
+        output: bool,
+        target_device: &str,
+    ) -> Self {
         if output && registry.is_empty() {
             // The game then plays nothing on a working output (#1035, #1076).
             log::warn!(
@@ -1918,6 +1931,10 @@ impl Audio {
     fn open_named(mixer: Arc<Mutex<Mixer>>, target: &str) -> Result<Stream> {
         if let Some(reason) = output_disabled(|name| std::env::var_os(name)) {
             return Err(reason.into());
+        }
+        #[cfg(target_os = "ios")]
+        if !horizon_threads::ios_audio::activate() {
+            log::warn!("Horizon: iOS refused to activate the audio session");
         }
         let host = cpal::default_host();
         if !target.is_empty()
