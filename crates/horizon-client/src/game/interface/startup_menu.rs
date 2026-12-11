@@ -15,6 +15,7 @@ pub(super) struct StartupMenu {
     title: Option<Title>,
     options: OptionsUi,
     options_open: bool,
+    edit_touch: bool,
     /// The credits from Credits & Attribution, and their last frame.
     win: Option<(horizon_client::win_screen::WinScreen, Instant)>,
     root: PathBuf,
@@ -182,6 +183,9 @@ impl StartupMenu {
             game.set_screen(Screen::Options);
             game.options_from_title = true;
             game.dragging = self.dragging;
+        }
+        if std::mem::take(&mut self.edit_touch) {
+            game.open_touch_editor();
         }
         if let Some(focus) = self.key_focus.take() {
             game.key_focus_adopt(focus, self.key_slider_edit);
@@ -549,7 +553,16 @@ impl Loading {
     fn menu_size(&self) -> [u32; 2] {
         self.renderer
             .as_ref()
-            .map_or([1280, 720], |r| [r.config.width, r.config.height])
+            .map(|r| [r.config.width, r.config.height])
+            .or_else(|| {
+                self.window
+                    .as_ref()
+                    .map(|window| {
+                        let size = window.inner_size();
+                        [size.width, size.height]
+                    })
+            })
+            .unwrap_or([1280, 720])
     }
 
     fn save_menu_address(&mut self) {
@@ -595,6 +608,7 @@ impl Loading {
             match event {
                 // No world debug list exists before Game construction.
                 Event::DebugEntriesChanged => {}
+                Event::EditTouchControls => self.menu.edit_touch = true,
                 Event::GraphicsBenchmark(action) => {
                     if super::graphics_tuning::action(action, &mut self.settings) {
                         self.save_menu_settings();
