@@ -4,7 +4,7 @@ use super::integrated::{
     NO_ANSWER,
     capture::{Live, ServerSide, Target},
 };
-use super::memory::{MEMORY_EVERY_S, flatten_report};
+use super::memory::{MEMORY_EVERY_S, MemoryReply, ServerSide as MemoryServer, flatten_report};
 use super::perf_remote::Served;
 use super::profile_lines::{self as lines, Notice};
 use crate::Result;
@@ -128,6 +128,8 @@ pub(super) struct Profile {
     started_by: Trigger,
     /// When the running capture takes its next memory snapshot, and how many it has taken.
     memory_due: Option<(f64, u32)>,
+    /// A single outstanding server census, discarded when its capture ends.
+    memory_pending: Option<(String, MemoryReply)>,
     /// Where the answer to a `/profiler` request that finishes later arrives.
     chat_answer: Option<Receiver<String>>,
     jobs: VecDeque<(PathBuf, Job)>,
@@ -135,6 +137,8 @@ pub(super) struct Profile {
     last_capture: Option<PathBuf>,
     /// How long the capture had run when its stop was asked, for the saved line.
     stopped_after: Option<f64>,
+    /// Window capture origin, retained without querying the file on every frame.
+    capture_began: Option<f64>,
     /// The action bar notice that stays up until the work it names is done.
     progress: Option<Progress>,
     /// `profile stop` waits for the file to be whole.
@@ -170,11 +174,13 @@ impl Profile {
             perf: ClientPerf::new(slow_ms),
             started_by: Trigger::Unspecified,
             memory_due: None,
+            memory_pending: None,
             chat_answer: None,
             jobs: VecDeque::new(),
             job: None,
             last_capture: None,
             stopped_after: None,
+            capture_began: None,
             progress: None,
             reply: None,
             spans_were_on: false,
@@ -564,6 +570,8 @@ impl Game<'_> {
         };
         self.profile.server_only = None;
         self.profile.stopped_after = None;
+        self.profile.memory_due = None;
+        self.profile.memory_pending = None;
         let mut start = client_perf::start_message(
             self.integrated.is_some(),
             horizon_client::telemetry::gpu_name().as_deref(),
@@ -574,6 +582,7 @@ impl Game<'_> {
             self.profile
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
+        self.profile.capture_began = Some(t);
         self.profile.started_by = trigger;
         self.profile.gpu = options.gpu;
         self.profile.trace_file = options.file.as_ref().map(|f| f.display().to_string());
@@ -668,8 +677,17 @@ impl Game<'_> {
 
     fn stop_profile_with(&mut self, reason: StopReason, bench: Vec<BenchResult>) -> Result<()> {
         if self.profile.perf.capturing() {
-            self.take_memory_snapshot("stop");
+            // Stopping must not introduce another server-tick wait. Include a
+            // finished reply if one is ready, otherwise keep the window census.
+            let server = self
+                .profile
+                .memory_pending
+                .take()
+                .and_then(|(_, pending)| pending.try_recv().ok());
+            self.take_memory_snapshot("stop", server);
         }
+        self.profile.memory_due = None;
+        self.profile.memory_pending = None;
         let t = self.profile.perf.now();
         if self.profile.stopped_after.is_none() {
             self.profile.stopped_after = self.profile.perf.status(t).map(|s| s.elapsed_s);
@@ -912,34 +930,59 @@ impl Game<'_> {
         }
     }
 
-    fn take_memory_snapshot(&mut self, label: &str) {
-        let rows = flatten_report(&self.memory_value());
+    fn take_memory_snapshot(&mut self, label: &str, server: Option<MemoryServer>) {
+        let report = serde_json::to_value(self.memory_report_with_server(server))
+            .unwrap_or(serde_json::Value::Null);
+        let rows = flatten_report(&report);
         let t = self.profile.perf.now();
         self.profile.perf.memory_snapshot(t, label, &rows);
+    }
+
+    fn request_memory_snapshot(&mut self, label: String) {
+        if let Some(pending) = self.request_server_memory() {
+            self.profile.memory_pending = Some((label, pending));
+        } else {
+            self.take_memory_snapshot(&label, None);
+        }
     }
 
     /// A capture's memory snapshots: one as it starts, then every `MEMORY_EVERY_S`.
     fn poll_memory_snapshot(&mut self) {
         if !self.profile.perf.capturing() {
             self.profile.memory_due = None;
+            self.profile.memory_pending = None;
             return;
         }
         if self.export_server_calls_blocked() {
             return;
         }
+        if let Some((_, pending)) = &self.profile.memory_pending {
+            let server = match pending.try_recv() {
+                Ok(server) => Some(server),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            let (label, _) = self.profile.memory_pending.take().unwrap();
+            self.take_memory_snapshot(&label, server);
+            return;
+        }
         let now = self.profile.perf.now();
         match self.profile.memory_due {
             None => {
-                self.take_memory_snapshot("start");
+                self.request_memory_snapshot("start".into());
                 self.profile.memory_due = Some((now + MEMORY_EVERY_S, 0));
             }
             Some((due, taken)) if now >= due => {
-                let taken = taken + 1;
-                self.take_memory_snapshot(&format!(
+                // Coalesce overdue snapshots after a suspended window or a busy
+                // server; do not enqueue a burst of old ten-second deadlines.
+                let skipped = (((now - due) / MEMORY_EVERY_S).floor() as u32).min(u32::MAX - 1);
+                let taken = taken.saturating_add(skipped).saturating_add(1);
+                self.request_memory_snapshot(format!(
                     "{}s",
                     u64::from(taken) * MEMORY_EVERY_S as u64
                 ));
-                self.profile.memory_due = Some((due + MEMORY_EVERY_S, taken));
+                self.profile.memory_due =
+                    Some((due + f64::from(skipped + 1) * MEMORY_EVERY_S, taken));
             }
             Some(_) => {}
         }
@@ -998,6 +1041,7 @@ impl Game<'_> {
         self.profile.perf.set_connection(connection);
         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
         let entities = self.perf_entity_count() as u32;
+        let capturing = self.profile.perf.capturing();
         self.profile.perf.frame_with_gpu(
             t,
             wall_ms,
@@ -1018,6 +1062,11 @@ impl Game<'_> {
             || gpu_readout(wanted, renderer),
         );
         if !self.profile.perf.capturing() {
+            if capturing && self.profile.stopped_after.is_none() {
+                self.profile.stopped_after = self.profile.capture_began.map(|began| t - began);
+            }
+            self.profile.memory_due = None;
+            self.profile.memory_pending = None;
             self.profile.gpu = GpuSwitch::Off;
         }
         if matches!(self.profile.link, ServerLink::Pending) {
@@ -1139,6 +1188,42 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "daily"]
+    fn an_automatically_stopped_capture_keeps_its_actual_chat_duration() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            let scratch = tempfile::tempdir().unwrap();
+            game.profile = Profile::new(50.0);
+            game.profile.hardware_warmed = true;
+            game.profile.env_tried = true;
+            let began = game.profile.perf.now() - 2.0;
+            let options = StartOptions {
+                seconds: Some(1),
+                samples: false,
+                ..StartOptions::default()
+            };
+            game.profile
+                .perf
+                .start(
+                    began,
+                    scratch.path(),
+                    Trigger::Command,
+                    &options,
+                    Default::default(),
+                    Vec::new(),
+                )
+                .unwrap();
+            game.profile.capture_began = Some(began);
+            game.record_perf_frame(16.67, 3.0, None, &[]);
+            assert!(!game.profile.perf.capturing());
+            assert!(game.profile.stopped_after.unwrap() >= 2.0);
+            assert!(game.profile.memory_pending.is_none());
+            let saved = game.profile.perf.take_saved(true);
+            assert_eq!(saved.len(), 1);
+            assert!(saved.into_iter().next().unwrap().is_ok());
+        });
+    }
 
     #[test]
     fn a_capture_under_the_home_is_shown_with_slashes() {
