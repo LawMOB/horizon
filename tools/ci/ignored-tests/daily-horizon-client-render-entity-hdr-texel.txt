@@ -1,0 +1,2 @@
+# HDR atlas sample reuse: compare the actual fragment against the prior resampled path.
+horizon-client-render gfx::hdr::written_tests::entity_hdr_reuses_texel_without_changing_color_or_coverage lib daily slow
