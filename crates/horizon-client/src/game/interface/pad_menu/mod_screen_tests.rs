@@ -261,14 +261,28 @@ fn a_controller_reaches_a_mod_screens_hooks_as_the_mouse_and_keyboard_do() {
                     game.pad_has_typing_screen(),
                     "{row}: the field is drawn focused"
                 );
+                widgets::end_frame(4);
+                game.sync_ime();
+                assert!(game.ime_allowed, "{row}: a mod field enables the native IME");
+                game.ime_commit("é");
                 game.pad.menu.osk = Some(Keyboard::new(false, false));
                 game.pad_osk_output(osk::Output::Text("a".into()));
                 game.pad_osk_output(osk::Output::Backspace);
                 assert!(game.pad.menu.osk.is_some(), "{row}: open while typing");
                 game.pad_osk_output(osk::Output::Done);
                 assert!(game.pad.menu.osk.is_none(), "{row}: Done closes it");
+                fields.set_focus(&*game, None);
+                let mut draws = Draws(game, HudBatch::scratch([320, 240]));
+                fields.draw(&mut draws, &*game, [0.0, 0.0]).unwrap();
+                widgets::end_frame(5);
+                game.sync_ime();
+                assert!(
+                    !game.ime_allowed,
+                    "{row}: leaving the field dismisses the native IME"
+                );
             },
             &[
+                "char é",
                 "char a",
                 "key key.keyboard.backspace",
                 "key key.keyboard.enter",
