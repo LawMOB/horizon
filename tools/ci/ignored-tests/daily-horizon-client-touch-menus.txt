@@ -1,0 +1,1 @@
+horizon-client game::touch_input_tests::touches_pick_up_inventory_items_and_drag_settings_with_mouse_hooks lib daily resources
