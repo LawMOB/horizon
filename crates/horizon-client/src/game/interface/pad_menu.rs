@@ -696,7 +696,7 @@ impl Game<'_> {
 
     /// A text field of the open mod's screen had the focus in the last drawn frame (or the one
     /// being drawn): the on-screen keyboard types into it.
-    fn pad_mod_field_focused(&self) -> bool {
+    pub(in crate::game) fn pad_mod_field_focused(&self) -> bool {
         let at = self.pad.menu.mod_field_drawn.get();
         self.mod_screen().is_some() && at != 0 && at >= widgets::generation()
     }
