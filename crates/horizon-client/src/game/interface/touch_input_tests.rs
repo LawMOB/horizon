@@ -5,7 +5,7 @@ use crate::game::{
     input_trace::InputOrigin,
     native_entity_refs::tests::{run_fresh_cases, with_client_game},
 };
-use horizon_client::{items::ItemStack, motion::PlayerMotion, widgets};
+use horizon_client::{held::Source, items::ItemStack, motion::PlayerMotion, widgets};
 use horizon_core::geometry::Vec3;
 use mod_api::{
     ClientHost, Flow, Hooks, ModEntry, MouseButtonPreEvent, ScreenMouseDraggedPreEvent,
@@ -13,7 +13,7 @@ use mod_api::{
 use std::sync::{Arc, Mutex};
 use winit::{
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{DeviceId, Touch, TouchPhase, WindowEvent},
+    event::{DeviceId, MouseButton, Touch, TouchPhase, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
     window::Window,
 };
@@ -95,6 +95,21 @@ fn finish_title_touch_while_loading(game: &mut Game<'_>, finger: u64, phase: Tou
     touch(game, finger + 1, TouchPhase::Started, (1.0, 1.0));
     touch(game, finger + 1, TouchPhase::Ended, (1.0, 1.0));
     game.pending_entry = None;
+    assert!(
+        game.physical_buttons.is_empty(),
+        "a title touch released during loading must not leave the mouse held",
+    );
+    // A stale title click also keeps a gameplay touch attack held: its release
+    // waits for the physical left button, which no finger is holding any more.
+    game.title = None;
+    game.screen = Screen::Playing;
+    let toggle_attack = game.settings.toggle_attack;
+    game.settings.toggle_attack = false;
+    game.mouse_mapping(MouseButton::Left, true, Source::Pad).unwrap();
+    assert!(game.left, "the gameplay touch starts an attack");
+    game.mouse_mapping(MouseButton::Left, false, Source::Pad).unwrap();
+    assert!(!game.left, "lifting the gameplay touch ends the attack");
+    game.settings.toggle_attack = toggle_attack;
     game.title = title;
     game.screen = screen;
 }
@@ -152,6 +167,21 @@ fn touches_pick_up_inventory_items_and_drag_settings_with_mouse_hooks() {
                 [true, false],
                 "loading releases the title tap and does not accept another press",
             );
+            trace.lock().unwrap().buttons.clear();
+            // The system can take a menu touch without ever sending its lift.
+            // Returning to the app must let a new finger pick up an item.
+            touch(game, 60, TouchPhase::Started, (1.0, 1.0));
+            let id = game.window.as_ref().unwrap().id();
+            for focused in [false, true] {
+                game.handle_window_event(
+                    &TestLoop,
+                    id,
+                    WindowEvent::Focused(focused),
+                    InputOrigin::Agent,
+                );
+            }
+            assert!(game.physical_buttons.is_empty());
+            assert_eq!(trace.lock().unwrap().buttons, [true, false]);
             trace.lock().unwrap().buttons.clear();
             game.inventory[0] = Some(ItemStack::new("minecraft:stone", 12));
             let batch = game.hud(SIZE);
