@@ -900,7 +900,17 @@ pub(super) fn load_resources(
             }
         }
     };
+    // SoundManager.Preparations traverses thousands of local files. Keep that
+    // work beside the pack loader, while the event loop can draw its loading UI.
+    let sound_registry = startup::time("handoff.sound_registry", || {
+        if headless {
+            horizon_client::sound_events::SoundRegistry::default()
+        } else {
+            horizon_client::sound_events::SoundRegistry::load(&pack.source)
+        }
+    });
     Ok(Loaded {
+        sound_registry,
         game_cpu,
         entity_models,
         renderer_cpu,
