@@ -295,6 +295,28 @@ impl FramerateLimiter {
             last_framerate_limit,
         }
     }
+    /// A successful FIFO acquisition already follows the display's clock. At or above its
+    /// refresh rate a second software deadline can miss the next refresh; let the display
+    /// pace that frame. Keep the timer's origin current so lowering the cap resumes from
+    /// this frame rather than an old deadline. Call only for a frame acquired from a real
+    /// display, without frame generation.
+    pub fn follow_display(
+        &mut self,
+        framerate_limit: i32,
+        refresh_hz: f64,
+        clock: &mut impl LimiterClock,
+    ) -> bool {
+        if !refresh_hz.is_finite()
+            || refresh_hz < 1.0
+            || f64::from(framerate_limit) < refresh_hz
+        {
+            return false;
+        }
+        self.last_frame_time = clock.nanos();
+        self.average_overshoot_ns = 0;
+        self.last_framerate_limit = framerate_limit;
+        true
+    }
     pub fn average_overshoot_ns(&self) -> i64 {
         self.average_overshoot_ns
     }
@@ -1042,6 +1064,32 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn fifo_frames_avoid_a_second_wait_and_a_lower_cap_resumes_pacing() {
+        let mut limiter = FramerateLimiter::new(0);
+        let mut clock = Virtual {
+            now: 1_000_000_000,
+            oversleep: 0,
+        };
+        for (cap, refresh) in [(60, 60.0), (120, 60.0), (120, 120.0), (260, 120.0)] {
+            let acquired = clock.now;
+            assert!(limiter.follow_display(cap, refresh, &mut clock));
+            assert_eq!(clock.now, acquired);
+            clock.now += 16_666_667;
+        }
+        // A 60 cap on a 120 Hz screen and a 30 cap on 60 Hz still need the timer.
+        assert!(!limiter.follow_display(60, 120.0, &mut clock));
+        for invalid in [0.0, f64::NAN, f64::INFINITY] {
+            assert!(!limiter.follow_display(60, invalid, &mut clock));
+        }
+        assert!(limiter.follow_display(60, 60.0, &mut clock));
+        let last = clock.now;
+        clock.now += 1_000_000;
+        assert!(!limiter.follow_display(30, 60.0, &mut clock));
+        end_frame(&mut limiter, 30, &mut clock);
+        assert!((last + 33_333_333..last + 33_334_333).contains(&clock.now));
+    }
+
     #[test]
     fn limiter_paces_frames_at_the_target() {
         let mut limiter = FramerateLimiter::new(0);
