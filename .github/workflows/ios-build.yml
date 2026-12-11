@@ -86,6 +86,11 @@ jobs:
           key: ios-intel-release-v1-${{ steps.build-env.outputs.fingerprint }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml', 'tools/ci/rust-version', 'tools/ci/source_mtimes.py') }}-${{ github.sha }}
           restore-keys: |
             ios-intel-release-v1-${{ steps.build-env.outputs.fingerprint }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml', 'tools/ci/rust-version', 'tools/ci/source_mtimes.py') }}-
+      - name: Validate source native mods
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s native-mods/tools -p 'test_*.py' -v
+          python3 native-mods/tools/install.py --check
       - name: Preserve dates only for unchanged source inputs
         run: python3 tools/ci/source_mtimes.py target/ios-source-mtimes-v1.json
       - name: Build Horizon iOS
