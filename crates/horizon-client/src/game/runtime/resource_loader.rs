@@ -172,6 +172,8 @@ pub(super) struct Loaded {
     /// itself on the synchronous launch.
     pub(super) entity_models: Option<Arc<horizon_client::mobs::EntityModelDocument>>,
     pub(super) renderer_cpu: Option<horizon_client::gfx::PreparedTextures>,
+    /// Prepared on the resource worker, never by the renderer's handoff callback.
+    pub(super) sound_registry: horizon_client::sound_events::SoundRegistry,
     pub(super) root: PathBuf,
     pub(super) pack_error: Option<String>,
     pub(super) resources: Arc<Resources>,
