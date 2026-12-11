@@ -1199,9 +1199,9 @@ pub struct TouchControls {
     /// the game.
     pub sneak_taps: bool,
     /// Buttons tapped and held for a pulse, until then.
-    pulses: Vec<(TouchButton, Instant)>,
+    pulses: Vec<(u64, TouchButton, Instant)>,
     /// The same for the player's buttons.
-    custom_pulses: Vec<(u32, Instant)>,
+    custom_pulses: Vec<(u64, u32, Instant)>,
     look: (f32, f32),
     slot: Option<usize>,
 }
@@ -1304,11 +1304,11 @@ impl TouchControls {
         use TouchPhase::*;
         match phase {
             Started => {
-                let role = if let Some(id) = layout.custom_at(at) {
-                    self.custom_pulses.push((id, now + PULSE));
-                    Role::Custom(id)
+                let role = if let Some(custom) = layout.custom_at(at) {
+                    self.custom_pulses.push((id, custom, now + PULSE));
+                    Role::Custom(custom)
                 } else if let Some(button) = layout.button_at(at) {
-                    self.pulse(button, now);
+                    self.pulse(id, button, now);
                     Role::Button(button)
                 } else if let Some(slot) = layout.slot_at(at) {
                     self.slot = Some(slot);
@@ -1349,21 +1349,7 @@ impl TouchControls {
                 }
                 _ => {}
             },
-            Ended | Cancelled => {
-                if let Some(Role::Look {
-                    since,
-                    moved,
-                    attacking,
-                    ..
-                }) = self.fingers.remove(&id)
-                    && phase == Ended
-                    && !moved
-                    && !attacking
-                    && now.duration_since(since) < TAP
-                {
-                    self.pulse(TouchButton::Use, now);
-                }
-            }
+            Ended | Cancelled => self.end_touch(id, phase == Cancelled, now),
         }
     }
 
@@ -1619,8 +1605,38 @@ impl TouchControls {
         }
     }
 
-    fn pulse(&mut self, button: TouchButton, now: Instant) {
-        self.pulses.push((button, now + PULSE));
+    /// Release a finger even when its old layout or screen is no longer available.
+    /// A system cancellation must not leave a tap queued behind another screen.
+    pub fn end_touch(&mut self, id: u64, cancelled: bool, now: Instant) {
+        if let Some(editor) = &mut self.editor {
+            if editor.drag.is_some_and(|drag| drag.finger == id) {
+                editor.drag = None;
+            }
+            if editor.press.is_some_and(|press| press.finger == id) {
+                editor.press = None;
+            }
+        }
+        if cancelled {
+            self.pulses.retain(|(finger, _, _)| *finger != id);
+            self.custom_pulses.retain(|(finger, _, _)| *finger != id);
+        }
+        if let Some(Role::Look {
+            since,
+            moved,
+            attacking,
+            ..
+        }) = self.fingers.remove(&id)
+            && !cancelled
+            && !moved
+            && !attacking
+            && now.duration_since(since) < TAP
+        {
+            self.pulse(id, TouchButton::Use, now);
+        }
+    }
+
+    fn pulse(&mut self, finger: u64, button: TouchButton, now: Instant) {
+        self.pulses.push((finger, button, now + PULSE));
     }
 
     /// Lets go of everything (a menu opened, the app went to the background).
@@ -1665,10 +1681,10 @@ impl TouchControls {
             self.editor_tick(now);
             return TouchFrame::default();
         }
-        self.pulses.retain(|(_, until)| *until > now);
-        self.custom_pulses.retain(|(_, until)| *until > now);
-        let mut held: Vec<TouchButton> = self.pulses.iter().map(|(b, _)| *b).collect();
-        let mut down: Vec<u32> = self.custom_pulses.iter().map(|(id, _)| *id).collect();
+        self.pulses.retain(|(_, _, until)| *until > now);
+        self.custom_pulses.retain(|(_, _, until)| *until > now);
+        let mut held: Vec<TouchButton> = self.pulses.iter().map(|(_, b, _)| *b).collect();
+        let mut down: Vec<u32> = self.custom_pulses.iter().map(|(_, id, _)| *id).collect();
         let mut stick = [0.0; 2];
         let mut stick_down = false;
         let radius = layout.stick_radius;
