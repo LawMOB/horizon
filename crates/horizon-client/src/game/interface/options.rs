@@ -829,10 +829,34 @@ impl Game<'_> {
     /// below 260 frames per second, sleeping then spin-waiting until the
     /// frame's slot ends (not in scripted frame-count runs).
     pub(super) fn limit_frame(&mut self) {
+        let _span = horizon_client::spans::guard("frame_limit");
         if self.options.frames.is_some() || self.options.paced_by_split {
             return;
         }
         let limit = self.framerate_limit();
+        #[cfg(target_os = "ios")]
+        if self
+            .renderer
+            .as_mut()
+            .and_then(|renderer| renderer.acquired_at.take())
+            .is_some()
+        {
+            // Only successful FIFO surface acquisitions set acquired_at. In particular,
+            // offscreen, refused and frame-generated frames keep the ordinary limiter.
+            // A 120 FPS preference on a 60 Hz iPhone follows 60 Hz without another timer.
+            let refresh = self
+                .window
+                .as_deref()
+                .and_then(horizon_client::window::monitor)
+                .and_then(|monitor| monitor.refresh_rate_millihertz())
+                .map_or(60.0, |rate| f64::from(rate) / 1000.0);
+            if self
+                .limiter
+                .follow_display(limit, refresh, &mut self.frame_clock)
+            {
+                return;
+            }
+        }
         match self.settings.horizon.pacing {
             horizon_client::graphics::Pacing::Precise => {
                 horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.frame_clock)
