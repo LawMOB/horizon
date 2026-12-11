@@ -1515,7 +1515,19 @@ impl Game<'_> {
             );
         }
     }
+    /// Keyboard frame notifications do not resize the Metal drawable. Apply
+    /// their overlap before drawing or hit-testing the chat's existing fields.
+    fn sync_chat_keyboard_layout(&mut self, height: f32, scale: f32) -> f32 {
+        let visible = self.chat_height(height, scale).max(14.0).min(height);
+        if let Some(screen) = self.ui.chat_screen.as_mut() {
+            screen.set_bottom_inset((height - visible).round() as i32);
+        }
+        visible
+    }
     pub(super) fn chat_scroll(&mut self, amount: f32) {
+        if let Some(batch) = self.gui_batch() {
+            self.sync_chat_keyboard_layout(batch.height, batch.scale);
+        }
         let cursor = self.cursor;
         let mouse = (cursor.0.floor() as i32, cursor.1.floor() as i32);
         if let Some(screen) = self.ui.chat_screen.as_mut()
@@ -1530,13 +1542,10 @@ impl Game<'_> {
     }
     pub(super) fn chat_click(&mut self) {
         let cursor = self.cursor;
-        let height = self.renderer.as_ref().map_or(720.0, |r| {
-            HudBatch::new(
-                [r.config.width, r.config.height],
-                self.settings.gui_scale_inputs(),
-            )
-            .height
+        let b = self.gui_batch().unwrap_or_else(|| {
+            HudBatch::new([1280, 720], self.settings.gui_scale_inputs())
         });
+        let height = self.sync_chat_keyboard_layout(b.height, b.scale);
         let m = Measure(&self.gui.atlas.font);
         let c = Commands {
             dispatcher: chat_tree(&self.remote),
@@ -1811,7 +1820,8 @@ impl Game<'_> {
         let (home_x, home_y) = (0, height - 40);
         let (mut x, mut y) = (home_x, home_y);
         self.native_customize_chat_overlay(width, height, focused, &mut x, &mut y);
-        let offset = [(x - home_x) as f32, (y - home_y) as f32];
+        let keyboard_shift = self.chat_height(batch.height, batch.scale) - batch.height;
+        let offset = [(x - home_x) as f32, (y - home_y) as f32 + keyboard_shift];
         self.ui
             .chat
             .draw_at(batch, &self.gui.atlas, now, focused, offset);
@@ -1852,6 +1862,7 @@ impl Game<'_> {
         Some(horizon_protocol::crypto::uuid_string(bits))
     }
     pub(super) fn draw_chat_screen(&mut self, batch: &mut HudBatch) {
+        self.sync_chat_keyboard_layout(batch.height, batch.scale);
         // A change no key was pressed after (a click, a paste, the chat opening
         // on a draft) reaches mods by the next frame.
         self.ask_chat_suggestions();
@@ -1889,7 +1900,7 @@ impl Game<'_> {
         self.ui.chat_screen = Some(screen);
         let tooltip = horizon_client::screen_draw::paint(batch, &self.gui.atlas, &draws);
         if in_bed {
-            let (w, h) = (batch.width, batch.height);
+            let (w, h) = (batch.width, self.chat_height(batch.height, batch.scale));
             let rect = self
                 .built_chat(w, h)
                 .map_or_else(|| Self::leave_bed_button(w, h), |l| l.leave_bed);
@@ -1900,7 +1911,7 @@ impl Game<'_> {
         horizon_client::screen_draw::paint_tooltip(batch, &self.gui.atlas, &draws, tooltip);
         // The hovered message part's tooltip (`renderComponentHoverEffect`),
         // or the text of the message tag under the cursor.
-        let height = batch.height as i32;
+        let height = self.chat_height(batch.height, batch.scale) as i32;
         let (cx, cy) = (f64::from(self.cursor.0), f64::from(self.cursor.1));
         // handleTagIcon: the chat-modified icons over the cursor or its message.
         let (tag_tooltip, tag_icons) =
