@@ -86,11 +86,18 @@ pub(super) struct Loading {
 /// world renderer anyway (a hidden window may never be asked to redraw).
 pub(super) const TITLE_FRAME_WAIT: Duration = Duration::from_secs(1);
 impl Loading {
+    fn show_startup_console(&self) -> bool {
+        cfg!(target_os = "ios")
+            && self.menu.pending.is_none()
+            && self.options.as_ref().is_some_and(|options| !options.offscreen)
+    }
+
     /// The world renderer is built on the main thread, so building it before
     /// the title is on the screen holds the title back by that build. Wait for
     /// one title frame first, unless a world is waiting to open.
     pub(super) fn ready_for_handoff(&self) -> bool {
         self.title_drawn
+            || (self.show_startup_console() && self.shown)
             || self.menu.pending.is_some()
             || self.ui_at.is_none_or(|at| at.elapsed() >= TITLE_FRAME_WAIT)
     }
@@ -117,8 +124,7 @@ impl Loading {
         // `--offscreen` renders into a texture: its window would only show white.
         let window_step = startup::step("window.create");
         let window = match event_loop.create_window(
-            attributes
-                .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+            window_size(attributes, size)
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
                 .with_visible(!self.options.as_ref().is_some_and(|o| o.offscreen)),
         ) {
@@ -200,6 +206,18 @@ impl Loading {
         mut event: WindowEvent,
     ) {
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
+            return;
+        }
+        // The preparation console has no invisible title buttons underneath it.
+        if self.show_startup_console()
+            && !matches!(
+                &event,
+                WindowEvent::Resized(_)
+                    | WindowEvent::RedrawRequested
+                    | WindowEvent::CloseRequested
+                    | WindowEvent::Focused(_)
+            )
+        {
             return;
         }
         if matches!(&event, WindowEvent::Touch(_)) {
@@ -306,6 +324,7 @@ impl Loading {
         event_loop.set_control_flow(ControlFlow::Poll);
     }
     pub(super) fn draw(&mut self) {
+        follow_window_size(self.window.as_deref(), self.renderer.as_mut());
         let Some(size) = self
             .renderer
             .as_ref()
@@ -314,7 +333,14 @@ impl Loading {
             return;
         };
         let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        self.draw_menu(&mut batch);
+        let console = self.show_startup_console();
+        if console {
+            let atlas = self.gui.as_ref().map_or(&self.boot, |gui| &gui.atlas);
+            let logs = horizon_client::logging::recent_lines();
+            horizon_client::ui_theme::draw_boot(atlas, &mut batch, &logs);
+        } else {
+            self.draw_menu(&mut batch);
+        }
         self.menu.frame_drawn((batch.width, batch.height));
         let mut frame = loading_frame(&batch);
         frame.yaw = self.panorama_rotation.update(
@@ -323,7 +349,7 @@ impl Loading {
         );
         if let Some(renderer) = &mut self.renderer {
             match renderer.render(&frame) {
-                Ok(true) if self.gui.is_some() && self.menu.pending.is_none() => {
+                Ok(true) if !console && self.gui.is_some() && self.menu.pending.is_none() => {
                     self.title_drawn = true;
                 }
                 Ok(_) => {}
@@ -390,11 +416,16 @@ impl Loading {
             self.started.elapsed().as_millis()
         );
         let renderer_ms = renderer_at.elapsed().as_millis();
-        // Audio is created on the main thread, after the core is ready.
+        // The worker prepared the sound registry. Only opening the output remains
+        // on the main thread: no sounds directory scan or preparation can hold the UI.
         let audio = if !options.execution_role.is_client() {
             Audio::silent(&loaded.pack.source)
         } else {
-            Audio::with_device(&loaded.pack.source, &self.settings.sound_device)
+            Audio::with_registry_device(
+                &loaded.pack.source,
+                loaded.sound_registry,
+                &self.settings.sound_device,
+            )
         };
         // The menu read its language from the prepared root alone (`set_root`) and
         // `load_resources` skips it on this path: read it again with the mods' layers, in the
@@ -588,6 +619,36 @@ impl<A: ApplicationHandler + ?Sized> ApplicationHandler for BigStack<'_, A> {
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
         self.run(|app| app.memory_warning(event_loop));
     }
+}
+
+/// UIKit owns the full-screen size; a desktop size would extend past the display.
+pub(super) fn window_size(
+    attributes: winit::window::WindowAttributes,
+    size: [f64; 2],
+) -> winit::window::WindowAttributes {
+    if cfg!(target_os = "ios") {
+        attributes
+    } else {
+        attributes.with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+    }
+}
+
+/// UIKit can settle the render view's bounds after creating its surface without
+/// a Resized event. Keep rendering, input and HUD layout in the same coordinates.
+pub(super) fn follow_window_size(window: Option<&Window>, renderer: Option<&mut Renderer>) {
+    #[cfg(target_os = "ios")]
+    if let (Some(window), Some(renderer)) = (window, renderer) {
+        let size = window.inner_size();
+        if size.width > 0
+            && size.height > 0
+            && (size.width, size.height) != (renderer.config.width, renderer.config.height)
+        {
+            renderer.resize(size.width, size.height);
+            window.request_redraw();
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = (window, renderer);
 }
 
 /// Every launch reads the prepared game files (`horizon-prepare`'s output, whose
