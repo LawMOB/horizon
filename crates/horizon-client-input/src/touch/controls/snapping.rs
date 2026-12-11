@@ -2,7 +2,8 @@
 //! the caller supplies the layout's existing, scaled rectangles.
 use super::{Area, Control, Layout};
 
-const SNAP_GAP: f32 = 4.0;
+// Neighbouring artwork meets edge to edge; no invisible spacer in the editor.
+const SNAP_GAP: f32 = 0.0;
 
 /// Editor preferences, independent of the saved HUD placement schema.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -16,7 +17,7 @@ impl Default for SnapSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            snap_threshold: 6.0,
+            snap_threshold: 8.0,
         }
     }
 }
@@ -239,8 +240,8 @@ mod tests {
             (100.0, 80.0, 0.0),
             (130.0, 110.0, 30.0),
             (115.0, 95.0, 15.0),
-            (164.0, 144.0, 0.0),
-            (66.0, 46.0, 30.0),
+            (160.0, 140.0, 0.0),
+            (70.0, 50.0, 30.0),
         ] {
             let raw = Area {
                 x: left + 1.0,
@@ -261,19 +262,20 @@ mod tests {
             assert!(horizontal.start <= area.x && horizontal.start <= target.x);
             assert!(horizontal.end >= area.x + area.w && horizontal.end >= target.x + target.w);
         }
-        // Exactly six units still catches; just beyond six is free on both axes.
+        // A narrow threshold catches its boundary and leaves a drag just beyond free.
+        let settings = SnapSettings { snap_threshold: 2.0, ..SnapSettings::default() };
         let raw = Area {
-            x: 106.0,
-            y: 74.0,
+            x: 102.0,
+            y: 78.0,
             w: 30.0,
             h: 30.0,
         };
-        let (area, _) = snap(&layout, MOVING, raw, SnapSettings::default());
+        let (area, _) = snap(&layout, MOVING, raw, settings);
         close(area.x, 100.0);
         close(area.y, 80.0);
-        let raw = Area { x: 106.1, y: 73.9, ..raw };
+        let raw = Area { x: 102.1, y: 77.9, ..raw };
         assert_eq!(
-            snap(&layout, MOVING, raw, SnapSettings::default()),
+            snap(&layout, MOVING, raw, settings),
             (raw, SnapGuides::default()),
         );
     }
