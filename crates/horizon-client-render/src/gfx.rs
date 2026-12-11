@@ -1759,6 +1759,9 @@ pub struct Renderer {
     /// (acquiring, presenting, offscreen pacing, the submit thread holding the queue),
     /// excluded from CPU time.
     pub last_wait: std::time::Duration,
+    /// The successful Fifo window acquire that paces this iOS frame; consumed by the FPS limiter.
+    #[cfg(target_os = "ios")]
+    pub acquired_at: Option<Instant>,
     /// CPU time of the last `render`, waits excluded.
     pub last_encode: std::time::Duration,
     /// What this renderer's display last reported (`DisplayWatch`), its own: another
@@ -5137,6 +5140,8 @@ impl Renderer {
             gpu_times: Vec::new(),
             lightmap_pixels: [0; 16 * 16 * 4],
             last_wait: std::time::Duration::ZERO,
+            #[cfg(target_os = "ios")]
+            acquired_at: None,
             last_encode: std::time::Duration::ZERO,
             window,
             ray_scene: rt::scene::RayScene::forced(&device, settings.ray_tracing),
@@ -8528,6 +8533,10 @@ impl Renderer {
     }
     #[horizon_mod_api_macros::replaceable]
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
+        #[cfg(target_os = "ios")]
+        {
+            self.acquired_at = None;
+        }
         // A lost device cannot accept uploads either. Leave recovery to the
         // owner instead of submitting atlas patches to the invalid device.
         if self.device_lost() {
@@ -8558,6 +8567,10 @@ impl Renderer {
             Some(size) => self.draw_scaled_frame(frame, size),
             None => self.draw_frame(frame, None, self.output),
         };
+        #[cfg(target_os = "ios")]
+        if !matches!(rendered, Ok(true)) {
+            self.acquired_at = None;
+        }
         // As `render` answers the game below: a scaled screenshot's frame never reached the window.
         let refusal = self.refusal.take();
         self.not_drawn = NotDrawn::settle(self.not_drawn, refusal, &rendered, scaled.is_some());
@@ -8941,7 +8954,9 @@ impl Renderer {
         let acquired = if fg {
             None
         } else {
-            self.surface.as_ref().map(|s| s.get_current_texture())
+            self.surface
+                .as_ref()
+                .map(|s| crate::spans::time("surface_acquire", || s.get_current_texture()))
         };
         self.last_wait = landed + queued + acquire.elapsed();
         // Inside the acquire's time already.
@@ -8982,6 +8997,11 @@ impl Renderer {
             }
         };
         if surface_frame.is_some() {
+            #[cfg(target_os = "ios")]
+            {
+                self.acquired_at = (self.config.present_mode == wgpu::PresentMode::Fifo)
+                    .then(Instant::now);
+            }
             self.acquire_validation_failures = 0;
             self.frame_gen.paused = false;
         }
@@ -13854,7 +13874,7 @@ impl Renderer {
             if first_frame {
                 startup_step(format_args!("presenting the first frame"));
             }
-            self.queue.present(surface_frame);
+            crate::spans::time("present", || self.queue.present(surface_frame));
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {
