@@ -9628,17 +9628,7 @@ impl Game<'_> {
     /// shortcut, a special case) never reaches a controller. If a player could want it on one, give
     /// it a handler both can call and a `gamepad::Route` (screenshot and fullscreen do this). A
     /// screen's own raw keys, text and mods' key hooks stay raw on purpose.
-    #[cfg(test)]
-    fn handle_window_event_inner(&mut self, event_loop: &dyn EventLoopCtl, event: WindowEvent) {
-        self.handle_window_event_inner_as(event_loop, event, input_trace::InputOrigin::Game);
-    }
-
-    fn handle_window_event_inner_as(
-        &mut self,
-        event_loop: &dyn EventLoopCtl,
-        mut event: WindowEvent,
-        origin: input_trace::InputOrigin,
-    ) {
+    fn handle_window_event_inner(&mut self, event_loop: &dyn EventLoopCtl, mut event: WindowEvent) {
         let pressed = match &event {
             WindowEvent::KeyboardInput { event, .. } => {
                 event.state == ElementState::Pressed && !event.repeat
@@ -10088,20 +10078,6 @@ impl Game<'_> {
                 }
                 WindowEvent::Ime(winit::event::Ime::Disabled) => {
                     horizon_client::preedit::set_preedit(None)
-                }
-                WindowEvent::Touch(touch) => {
-                    let events = self.touch_event(touch);
-                    // A menu touch stands in for a real mouse click. Send its
-                    // translated events through the normal window handler so
-                    // menu hit-testing, pointer state, and mouse hooks all see
-                    // the same sequence as a mouse or trackpad click.
-                    let id = self
-                        .window
-                        .as_ref()
-                        .map_or_else(WindowId::dummy, |window| window.id());
-                    for event in events {
-                        self.handle_window_event(event_loop, id, event, origin);
-                    }
                 }
                 WindowEvent::Resized(size) => {
                     if let Some(r) = &mut self.renderer {
