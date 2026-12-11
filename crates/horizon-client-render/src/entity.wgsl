@@ -126,13 +126,16 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.clip = globals.view_proj * vec4(position, 1.0);
     out.proj = vec4(out.clip.xy * 0.5 + out.clip.w * 0.5, out.clip.zw);
     out.uv = uv;
-    let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
-    let lm = textureSampleLevel(lightmap, lightmap_sampler,
-        clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
     // Celestial bodies, clouds, beacon beams, End portals and breaking cracks are unlit.
+    // Do not fetch the lightmap or walk the dynamic lights for vertices that ignore them.
     let unlit = overlay == 2u || overlay == 4u || overlay == 6u || overlay == 9u || overlay == 10u
         || overlay == 11u || overlay == 12u;
-    out.light_color = select(lm, vec4(1.0), unlit);
+    out.light_color = vec4(1.0);
+    if !unlit {
+        let l = vec2(max(f32(light.y), dynamic_block_light(position)), f32(light.x));
+        out.light_color = textureSampleLevel(lightmap, lightmap_sampler,
+            clamp(l / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)), 0.0);
+    }
     if globals.colored_count.x > 0u && !unlit {
         out.light_color = vec4(min(out.light_color.rgb + native_colored_light(position), vec3(1.0)), out.light_color.a);
     }
@@ -274,14 +277,19 @@ fn crumbling_uv(uv: vec2<f32>, packed_origin: vec2<f32>, sprite_size: vec2<f32>,
 }
 // CRUMBLING_UV_END
 @fragment fn fs_entity(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return entity_written_color(in, entity_color(in, front));
+    return entity_written_surface(in, entity_surface(in, front));
 }
-// Takes entity_color's result rather than calling it: FXC (DX12) fails with "argument pulled into
-// unrelated predicate" when entity_color's discards sit a function call below the entry point.
-fn entity_written_color(in: Out, color: vec4<f32>) -> vec4<f32> {
+// The ordinary entity path already sampled this texel for its cutout and colour. Reuse it
+// for HDR's light mark instead of reading the same atlas pixel a second time.
+// Takes the surface as an argument: FXC (DX12) cannot handle its discards another call below.
+fn entity_written_surface(in: Out, surface: EntitySurface) -> vec4<f32> {
+    let color = surface.color;
     if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 && in.overlay != 11u && in.overlay != 12u {
-        return vec4(hdr_written(color.rgb, hdr_entity_mark(in), globals.hdr_settings), color.a);
+        return vec4(hdr_written(color.rgb, hdr_entity_mark_texel(in, surface.texel), globals.hdr_settings), color.a);
     }
+    return entity_stored_color(in, color);
+}
+fn entity_stored_color(in: Out, color: vec4<f32>) -> vec4<f32> {
     if FRAME_LINEAR && (in.overlay == 11u || in.overlay == 12u) {
         // The cracks scale what is under them by twice their colour (CRUMBLING_BLEND). Vanilla's
         // product is in gamma, so under light it is (2c)^2.2: they give half of that.
@@ -297,13 +305,18 @@ struct ClippedEntity {
     @builtin(frag_depth) depth: f32,
 }
 @fragment fn fs_entity_clipped(in: Out, @builtin(front_facing) front: bool) -> ClippedEntity {
-    let color = entity_written_color(in, entity_color(in, front));
+    let color = entity_written_surface(in, entity_surface(in, front));
     return ClippedEntity(color, min(in.clip.z + globals.world_view.y / in.proj.w, 1.0));
 }
 @fragment fn fs_entity_unmarked(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return frame_stored(entity_color(in, front));
+    return frame_stored(entity_surface(in, front).color);
 }
-fn entity_color(in: Out, front: bool) -> vec4<f32> {
+// Logical fragment values only: this struct does not add vertex interpolants.
+struct EntitySurface {
+    color: vec4<f32>,
+    texel: vec4<f32>,
+}
+fn entity_surface(in: Out, front: bool) -> EntitySurface {
     var uv = in.uv;
     if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
     if in.overlay == 11u || in.overlay == 12u {
@@ -330,7 +343,7 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
         color = vec4(c, 1.0);
     } else if in.overlay == 4u {
         // clouds.fsh: alpha fades out towards the cloud fog end.
-        return vec4(color.rgb, color.a * (1.0 - linear_fog(in.fog_distance.x, 0.0, globals.fog_ends.y)));
+        return EntitySurface(vec4(color.rgb, color.a * (1.0 - linear_fog(in.fog_distance.x, 0.0, globals.fog_ends.y))), texel);
     }
     if color.a < 0.1 || (in.cull != 0u && !front) { discard; }
     // entity.fsh calculateFinalColor: the overlay (hurt red, TNT white) over the
@@ -351,7 +364,7 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
     }
     let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
                 linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
-    return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+    return EntitySurface(vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a), texel);
 }
 
 // rendertype_outline.fsh: the vertex colour (the team colour; outline vertices carry no
@@ -379,7 +392,14 @@ fn shadow_color(in: Out) -> vec4<f32> {
 fn hdr_entity_mark(in: Out) -> f32 {
     var uv = in.uv;
     if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
-    let texel = textureSample(atlas, atlas_sampler, uv);
+    // Gradients are evaluated before the flat per-primitive tier branch, so skipping
+    // non-emissive primitives never makes an implicit texture derivative divergent.
+    let du = dpdx(uv);
+    let dv = dpdy(uv);
+    if in.tier == 0u { return 1.0; }
+    return hdr_entity_mark_texel(in, textureSampleGrad(atlas, atlas_sampler, uv, du, dv));
+}
+fn hdr_entity_mark_texel(in: Out, texel: vec4<f32>) -> f32 {
     // What gives no light stays unmarked.
     if texel.a < 0.1 || in.tier == 0u { return 1.0; }
     // Fog hides a light source as it hides everything else.
