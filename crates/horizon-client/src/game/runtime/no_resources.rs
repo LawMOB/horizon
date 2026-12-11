@@ -50,6 +50,12 @@ pub(super) fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<(
 }
 
 impl Missing {
+    fn cancel_touch_pointer(&mut self) {
+        // This screen activates links on release. Cancelling ownership must not
+        // dispatch a click when iOS takes the finger or backgrounds the app.
+        let _ = self.touch_mouse.cancel(DeviceId::dummy());
+    }
+
     fn size(&self) -> [u32; 2] {
         self.renderer
             .as_ref()
@@ -142,10 +148,25 @@ impl ApplicationHandler for Missing {
         }
     }
 
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        self.cancel_touch_pointer();
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let Some(window) = self.window.clone().filter(|w| w.id() == id) else {
             return;
         };
+        if matches!(event, WindowEvent::Focused(false)) {
+            self.cancel_touch_pointer();
+        }
+        if let WindowEvent::Touch(touch) = &event
+            && touch.phase == winit::event::TouchPhase::Cancelled
+        {
+            if self.touch_mouse.finger() == Some(touch.id) {
+                self.cancel_touch_pointer();
+            }
+            return;
+        }
         if matches!(&event, WindowEvent::Touch(_)) {
             for translated in self.touch_mouse.translate(event) {
                 self.window_event(event_loop, id, translated);
