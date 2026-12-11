@@ -823,6 +823,9 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
     // out without it.
     var emissive = 1.0;
     var lit = color.rgb;
+    // The same fog factor fades both the HDR mark and the final surface colour.
+    let fogged = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
+        linear_fog(in.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
     if HDR_LIGHTING && HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 && in.emission > 0u {
         let whole = in.emission > 4u;
         let tier = select(in.emission, in.emission - 4u, whole);
@@ -832,8 +835,6 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
         // All over means all over: the sprite's range is one frame's, and an animated sprite's
         // other frames dip below it. Fog hides a light source as it hides everything else.
         if whole || y >= t.r {
-            let fogged = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
-                linear_fog(in.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
             emissive = hdr_mark(tier, y * (1.0 - fogged));
             if globals.hdr_settings.z > 0.5 {
                 // Where the world shows lifted (hdr_written): the pixel's light
@@ -856,9 +857,10 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
         if HDR_WRITE_LIGHT {
             emissive_mark = hdr_mark(3u, 1.0);
         }
-        return apply_fog(vec4(mix(lit, mask.rgb, mask.a), mix(emissive, emissive_mark, mask.a)), in.spherical, in.cylindrical);
+        return vec4(mix(mix(lit, mask.rgb, mask.a), globals.fog_color.rgb, fogged),
+            mix(emissive, emissive_mark, mask.a));
     }
-    return apply_fog(vec4(lit, emissive), in.spherical, in.cylindrical);
+    return vec4(mix(lit, globals.fog_color.rgb, fogged), emissive);
 }
 // Water, glass and other see-through faces draw whole as they fade in, the
 // layer drawn first in front (gfx.rs's water tiers): dithered, the faded-out
