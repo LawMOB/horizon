@@ -74,6 +74,31 @@ fn touch(game: &mut Game<'_>, finger: u64, phase: TouchPhase, at: (f32, f32)) {
     assert!(game.error.is_none());
 }
 
+/// A title tap starts world loading before its finger lifts. Loading ignores new
+/// taps, but must still cancel the title's held pointer for the next screen.
+fn finish_title_touch_while_loading(game: &mut Game<'_>, finger: u64, phase: TouchPhase) {
+    let title = game.title.take();
+    let screen = game.screen;
+    game.title = Some(game.new_title(game.save.root.clone()));
+    game.screen = Screen::Playing;
+    touch(game, finger, TouchPhase::Started, (1.0, 1.0));
+    game.pending_entry = Some(crate::game::resource_loader::PendingWorldEntry::Local {
+        folder: "touch-loading-fixture".into(),
+        name: None,
+        seed: None,
+        creative: false,
+        create: None,
+        existing_only: true,
+    });
+    touch(game, finger, phase, (1.0, 1.0));
+    // A different finger cannot press a new title control during loading.
+    touch(game, finger + 1, TouchPhase::Started, (1.0, 1.0));
+    touch(game, finger + 1, TouchPhase::Ended, (1.0, 1.0));
+    game.pending_entry = None;
+    game.title = title;
+    game.screen = screen;
+}
+
 /// Use the rendered slot and slider rectangles, not a parallel hit-test implementation.
 /// The raw hooks and drag hook must also receive the touches: updating only the screen's
 /// inner click dispatcher loses both the raw hook and the held-button state for a drag.
@@ -121,6 +146,13 @@ fn touches_pick_up_inventory_items_and_drag_settings_with_mouse_hooks() {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
 
             game.screen = Screen::Inventory;
+            finish_title_touch_while_loading(game, 40, TouchPhase::Ended);
+            assert_eq!(
+                trace.lock().unwrap().buttons,
+                [true, false],
+                "loading releases the title tap and does not accept another press",
+            );
+            trace.lock().unwrap().buttons.clear();
             game.inventory[0] = Some(ItemStack::new("minecraft:stone", 12));
             let batch = game.hud(SIZE);
             let (ox, oy) = game.inventory_origin(&batch);
@@ -134,6 +166,13 @@ fn touches_pick_up_inventory_items_and_drag_settings_with_mouse_hooks() {
             assert_eq!(trace.lock().unwrap().buttons, [true, false]);
 
             game.open_options(false);
+            trace.lock().unwrap().buttons.clear();
+            finish_title_touch_while_loading(game, 50, TouchPhase::Cancelled);
+            assert_eq!(
+                trace.lock().unwrap().buttons,
+                [true, false],
+                "a system-cancelled title tap also releases through loading",
+            );
             let _ = widgets::take();
             let _ = game.hud(SIZE);
             widgets::end_frame(1);
