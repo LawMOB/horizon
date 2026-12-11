@@ -1399,6 +1399,8 @@ pub struct ChatScreen {
     is_draft: bool,
     width: i32,
     height: i32,
+    /// Native keyboard overlap in GUI units; it never changes the window size.
+    bottom_inset: i32,
     history_buffer: String,
     history_pos: usize,
     parse: Option<ParseResults>,
@@ -1545,6 +1547,7 @@ impl ChatScreen {
             is_draft,
             width,
             height,
+            bottom_inset: 0,
             history_buffer: String::new(),
             history_pos: history_len,
             parse: None,
@@ -1585,6 +1588,7 @@ impl ChatScreen {
             is_draft: false,
             width,
             height,
+            bottom_inset: 0,
             history_buffer: String::new(),
             history_pos: 0,
             parse: None,
@@ -1620,6 +1624,24 @@ impl ChatScreen {
         self.input.set_value(m, command);
         self.edited(m, c);
     }
+    /// Keep the input and completions above a native keyboard without recreating
+    /// the text field, its selection, history position, or pending server query.
+    pub fn set_bottom_inset(&mut self, inset: i32) {
+        if !self.layout.anchor_to_bottom {
+            return;
+        }
+        let inset = inset.clamp(0, (self.height - 14).max(0));
+        let shift = self.bottom_inset - inset;
+        if shift == 0 {
+            return;
+        }
+        self.bottom_inset = inset;
+        self.input.y += shift;
+        if let Some(list) = self.suggestions.as_mut() {
+            list.rect[1] += shift;
+            list.last_mouse = (i32::MIN, i32::MIN);
+        }
+    }
     /// `ChatScreen.resize`: a new screen with the current text, still a draft
     /// while it has not been edited (`ChatScreen.resize` keeps the field).
     pub fn resize(&mut self, m: &Measure, c: &Commands, width: i32, height: i32) {
@@ -1627,6 +1649,7 @@ impl ChatScreen {
             let value = self.input.value.clone();
             let auto = self.auto_suggestions;
             let abilities = self.abilities;
+            let bottom_inset = self.bottom_inset;
             let message = std::mem::take(&mut self.input.message);
             *self = if self.layout == SuggestLayout::CHAT {
                 Self::new(
@@ -1644,6 +1667,7 @@ impl ChatScreen {
             };
             self.auto_suggestions = auto;
             self.input.message = message;
+            self.set_bottom_inset(bottom_inset);
         }
     }
     /// `ChatScreen.onEdited`.
@@ -1939,7 +1963,7 @@ impl ChatScreen {
             self.input.screen_x(m, 0) + self.input.inner_width() - width,
         );
         let y = if self.layout.anchor_to_bottom {
-            self.height - 12
+            self.height - self.bottom_inset - 12
         } else {
             72
         };
@@ -2274,7 +2298,7 @@ impl ChatScreen {
         blink_ms: u64,
         background: i32,
     ) -> Vec<Draw> {
-        let (w, h) = (self.width, self.height);
+        let (w, h) = (self.width, self.height - self.bottom_inset);
         let mut out = Vec::new();
         if self.layout.anchor_to_bottom {
             d::fill(&mut out, 2, h - 14, w - 2, h - 2, background);
