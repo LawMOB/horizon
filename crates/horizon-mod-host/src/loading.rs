@@ -28,6 +28,11 @@ pub fn main_with(
         eprintln!("Horizon: {error}");
         std::process::exit(1);
     }
+    #[cfg(feature = "horizon-extras")]
+    let (mods, built) = crate::builtin_mods::with_builtins(mods, built).unwrap_or_else(|error| {
+        eprintln!("Horizon: refusing source native mods: {error}");
+        std::process::exit(1);
+    });
     let exe = std::env::current_exe();
     let native: Result<_, Box<dyn std::error::Error + Send + Sync>> = exe
         .as_ref()
