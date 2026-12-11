@@ -274,12 +274,30 @@ impl Game<'_> {
 
     /// The world is being played, with no screen over it: the controls are up.
     fn touch_playing(&self) -> bool {
-        !self.pad_in_menu() && self.player.is_some() && !self.ui.hide_gui
+        !self.touch_input_blocked()
+            && !self.pad_in_menu()
+            && self.player.is_some()
+            && !self.ui.hide_gui
+    }
+
+    /// These overlays take input before the underlying screen or world.
+    fn touch_input_blocked(&self) -> bool {
+        self.pending_entry.is_some()
+            || self.integrated_starting.is_some()
+            || self.pack_reload.is_some()
+            || self.pending_save.is_some()
+            || self.loading_overlay_preview_active()
     }
 
     /// The mouse events `touch` stands for: a finger over a menu, or one that
     /// came down while a menu was open. A finger on the controls gives none.
     pub(super) fn touch_event(&mut self, touch: Touch) -> Vec<WindowEvent> {
+        if self.touch_input_blocked() {
+            // Do not start a new click behind loading, but always relinquish
+            // the finger that opened it, even if UIKit cancels its touch.
+            self.pad.touch.release_all();
+            return self.pad.touch_mouse.cancel(touch.device_id).into_iter().collect();
+        }
         self.touch_load();
         let mouse = self.pad.touch_mouse.finger() == Some(touch.id);
         // The layout editor takes every finger, over whatever screen it was
