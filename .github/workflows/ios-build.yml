@@ -1,5 +1,5 @@
 name: Build Horizon for iOS
-run-name: iOS ${{ inputs.profile }} (macOS Intel)
+run-name: iOS ${{ inputs.profile }}
 
 # This fork builds only when Run workflow is selected in GitHub Actions.
 on:
