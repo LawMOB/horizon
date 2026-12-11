@@ -118,6 +118,51 @@ fn a_quick_button_tap_still_lasts_a_game_tick() {
 }
 
 #[test]
+fn cancelling_a_finger_discards_only_its_queued_button_or_key() {
+    let now = Instant::now();
+    let mut settings = TouchSettings::default();
+    let custom = custom_key(&mut settings, "key.keyboard.f7", (0.5, 0.5));
+    let l = Layout::new(W, H, safe(), &settings);
+    for control in [Control::Button(TouchButton::Attack), Control::Custom(custom)] {
+        let mut t = TouchControls {
+            settings: settings.clone(),
+            ..TouchControls::default()
+        };
+        let at = l.item(control).area.centre();
+        t.touch(&l, 1, Started, at, now);
+        t.touch(&l, 2, Started, at, now);
+        t.touch(&l, 1, Cancelled, at, after(now, 1));
+        let frame = t.frame(&l, after(now, 2));
+        match control {
+            Control::Custom(_) => assert_eq!(frame.keys, ["key.keyboard.f7"]),
+            _ => assert_eq!(frame.held, [TouchButton::Attack]),
+        }
+        t.end_touch(2, true, after(now, 3));
+        let frame = t.frame(&l, after(now, 4));
+        assert!(frame.held.is_empty() && frame.keys.is_empty());
+    }
+}
+
+#[test]
+fn losing_the_layout_still_releases_a_held_attack_and_discards_old_taps() {
+    let l = layout();
+    let now = Instant::now();
+    let mut t = TouchControls::default();
+    t.touch(&l, 1, Started, (400.0, 100.0), now);
+    assert_eq!(t.frame(&l, after(now, 400)).held, [TouchButton::Attack]);
+    // No layout is needed to finish the finger that began in the world.
+    t.end_touch(1, false, after(now, 401));
+    assert!(t.frame(&l, after(now, 402)).held.is_empty());
+
+    let at = centre(&l, TouchButton::Attack);
+    t.touch(&l, 2, Started, at, after(now, 500));
+    t.touch(&l, 2, Ended, at, after(now, 501));
+    assert!(!t.active(), "the quick tap has lifted but its pulse remains");
+    t.release_all();
+    assert!(t.frame(&l, after(now, 502)).held.is_empty());
+}
+
+#[test]
 fn sneak_is_down_while_the_finger_is_and_the_game_decides_toggle_or_hold() {
     // The touch button only reports the finger: with the game's Hold option
     // sneaking lasts as long as the finger, with Toggle the game flips it on
