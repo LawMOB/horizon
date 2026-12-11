@@ -135,6 +135,10 @@ fn input_release(event: &WindowEvent) -> bool {
     match event {
         WindowEvent::KeyboardInput { event, .. } => event.state == ElementState::Released,
         WindowEvent::MouseInput { state, .. } => *state == ElementState::Released,
+        WindowEvent::Touch(touch) => matches!(
+            touch.phase,
+            winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+        ),
         _ => false,
     }
 }
@@ -304,6 +308,13 @@ impl Game<'_> {
                 Unclaimed::Claims => self.claim_window(event_loop),
                 Unclaimed::Dropped => return,
                 Unclaimed::Passes => {}
+            }
+        }
+        if matches!(event, WindowEvent::Focused(false)) {
+            // UIKit may suspend without sending each finger's terminal event.
+            // Clear touch ownership before loading or screen gates can return.
+            if let Some(released) = self.cancel_touch_input() {
+                self.handle_window_event(event_loop, id, released, origin);
             }
         }
         // Normalize touches before any screen/loading gate can discard the
@@ -596,6 +607,19 @@ impl Game<'_> {
 impl ApplicationHandler for Game<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
+            #[cfg(target_os = "ios")]
+            if (!self.focused || self.focus_after_run == Some(false))
+                && let Some(id) = self.window.as_ref().map(|window| window.id())
+            {
+                // Legacy UIKit delivers Resumed without a matching window-focus event.
+                // Restore the focus paired with suspended's cleanup for that path too.
+                self.handle_window_event(
+                    event_loop,
+                    id,
+                    WindowEvent::Focused(true),
+                    input_trace::InputOrigin::User,
+                );
+            }
             return;
         }
         debug_keys::warm_debug_cpu();
@@ -654,6 +678,22 @@ impl ApplicationHandler for Game<'_> {
         self.apply_settings();
         self.previous = Instant::now();
     }
+    #[cfg(target_os = "ios")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        // A system interruption may suspend before UIKit cancels every finger.
+        // Use the window's normal focus-loss cleanup even on the legacy lifecycle.
+        if self.focused
+            && let Some(id) = self.window.as_ref().map(|window| window.id())
+        {
+            self.handle_window_event(
+                event_loop,
+                id,
+                WindowEvent::Focused(false),
+                input_trace::InputOrigin::User,
+            );
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let key = if self.window.as_ref().is_some_and(|w| w.id() == id)
             && !self.scripted_run()
