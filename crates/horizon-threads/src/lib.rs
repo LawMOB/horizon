@@ -17,6 +17,9 @@ pub mod heap_census;
 #[cfg(target_os = "linux")]
 pub mod heap_sample;
 pub mod jobs;
+/// The audio output's session category and activation on iPhone and iPad.
+#[cfg(target_os = "ios")]
+pub mod ios_audio;
 #[cfg(windows)]
 pub mod process_job;
 pub mod process_memory;
