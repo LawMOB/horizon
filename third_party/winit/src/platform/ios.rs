@@ -106,6 +106,10 @@ pub trait WindowExtIOS {
     /// [`contentScaleFactor`]: https://developer.apple.com/documentation/uikit/uiview/1622657-contentscalefactor?language=objc
     fn set_scale_factor(&self, scale_factor: f64);
 
+    /// Returns UIKit safe-area insets in logical points, ordered top, right,
+    /// bottom, left. The drawable and touch coordinates still use full bounds.
+    fn safe_area_insets(&self) -> [f64; 4];
+
     /// Sets the valid orientations for the [`Window`].
     ///
     /// The default value is [`ValidOrientations::LandscapeAndPortrait`].
@@ -195,6 +199,11 @@ pub trait WindowExtIOS {
 }
 
 impl WindowExtIOS for Window {
+    #[inline]
+    fn safe_area_insets(&self) -> [f64; 4] {
+        self.window.maybe_wait_on_main(|window| window.safe_area_insets())
+    }
+
     #[inline]
     fn set_scale_factor(&self, scale_factor: f64) {
         self.window.maybe_queue_on_main(move |w| w.set_scale_factor(scale_factor))
