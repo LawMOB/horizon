@@ -14,7 +14,7 @@
 # horizon-i<digits>://, so it installs beside Horizon and other instances; IOS_NAME names it on the
 # home screen.
 #
-# Needs macOS with Xcode (actool, ibtool, plutil, ditto). Horizon ships none of Mojang's
+# Needs macOS with Xcode (actool, plutil, ditto). Horizon ships none of Mojang's
 # files: the player copies the prepared resources into Documents (packaging/ios/README.md).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -70,10 +70,6 @@ for icons_key in CFBundleIcons 'CFBundleIcons~ipad'; do
 done
 [[ -s "$app/Assets.car" ]] || { echo "Missing compiled icon assets" >&2; exit 1; }
 
-cp "$here/../../crates/horizon-theme/icons/horizon-64.png" "$app/BootLogo.png"
-xcrun ibtool --compile "$app/LaunchScreen.storyboardc" "$here/LaunchScreen.storyboard" \
-  --target-device iphone --target-device ipad --minimum-deployment-target 16.0 \
-  --module Horizon
 printf 'APPL????' > "$app/PkgInfo"
 
 if [[ "$profile" == jailbreak ]]; then
