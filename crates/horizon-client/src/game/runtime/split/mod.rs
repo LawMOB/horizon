@@ -621,9 +621,30 @@ pub(crate) fn register() {
 impl ApplicationHandler for Split<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.host.resumed(event_loop);
+        #[cfg(target_os = "ios")]
+        {
+            for i in 1..self.players() {
+                if let Some((player, _)) = self.player(i) {
+                    player.resumed(event_loop);
+                }
+            }
+            self.turn(0);
+        }
         if !self.surfaces.is_empty() {
             self.relayout(event_loop);
         }
+    }
+
+    #[cfg(target_os = "ios")]
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        // This wrapper owns even a single-player game; pass UIKit's interruption
+        // through so every player's held input is released by its own game.
+        for i in 0..self.players() {
+            if let Some((player, _)) = self.player(i) {
+                player.suspended(event_loop);
+            }
+        }
+        self.turn(0);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
