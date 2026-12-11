@@ -73,6 +73,7 @@ impl Missing {
     }
 
     fn draw(&mut self) {
+        super::loading_screen::follow_window_size(self.window.as_deref(), self.renderer.as_mut());
         let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
         self.with_ui(&mut batch, |ui| self.screen.draw(ui));
         let Some(renderer) = &mut self.renderer else {
