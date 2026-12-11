@@ -1,0 +1,2 @@
+horizon-client game::integrated::tests::profiler_memory_census_returns_before_the_server_services_its_request lib daily resources
+horizon-client game::profile_capture::tests::an_automatically_stopped_capture_keeps_its_actual_chat_duration lib daily resources
