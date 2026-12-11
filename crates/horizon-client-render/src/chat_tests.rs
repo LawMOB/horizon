@@ -1616,3 +1616,52 @@ fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
     assert!(over_100, "one message must wrap into more than 100 lines");
     assert!((2..100).contains(&few_lines), "got {few_lines}");
 }
+
+#[test]
+fn native_keyboard_moves_chat_and_completions_without_losing_selection() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        players: vec!["Steve".into(), "Steven".into()],
+        ..Registries::default()
+    };
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "hi st");
+    screen.key(
+        &m,
+        &c,
+        &VecDeque::new(),
+        winit::keyboard::KeyCode::Tab,
+        false,
+        false,
+    );
+    screen.input.cursor = 2;
+    screen.input.highlight = 4;
+    screen.set_bottom_inset(120);
+    screen.set_bottom_inset(120);
+    assert_eq!(screen.value(), "hi st");
+    assert_eq!((screen.input.cursor, screen.input.highlight), (2, 4));
+    assert_eq!(screen.input.y, 228);
+    let list = screen.suggestions.as_ref().expect("player completions");
+    assert_eq!(list.rect[1], 201);
+    let click_x = f64::from(list.rect[0] + 1);
+    let draws = screen.draw(&m, (0, 0), 0, i32::MIN);
+    assert!(draws.iter().any(|draw| matches!(
+        draw,
+        Draw::Fill {
+            x0: 2,
+            y0: 226,
+            x1: 638,
+            y1: 238,
+            ..
+        }
+    )));
+    assert!(screen.click_event(&m, &c, click_x, 205.0, false));
+    assert_eq!(screen.value(), "hi Steve");
+    screen.set_bottom_inset(0);
+    assert_eq!(screen.input.y, 348);
+}
