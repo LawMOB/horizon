@@ -41,6 +41,10 @@ app=$stage/Payload/Horizon.app
 mkdir -p "$app"
 cp "$binary" "$app/horizon-client"
 chmod 755 "$app/horizon-client"
+# The executable includes the registered source mods (horizon-extras). Their
+# checked package inventory and assets must be beside it before signing.
+python3 "$here/../../native-mods/tools/install.py" \
+  --destination "$app/horizon-native-mods"
 instance=${IOS_INSTANCE:-}
 [[ -z "$instance" || "$instance" =~ ^[0-9]{4,12}$ ]] || { echo "IOS_INSTANCE must be 4-12 digits" >&2; exit 1; }
 if [[ -n "$instance" ]]; then
