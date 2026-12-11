@@ -434,6 +434,9 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        super::loading_screen::follow_window_size(self.window.as_deref(), self.renderer.as_mut());
+        #[cfg(target_os = "ios")]
+        self.notify_window_resize();
         // A splitscreen player's game has nothing to save: P1's shuts the process down.
         let client_quit = self.client_quit.get();
         if !self.options.split_guest
@@ -606,8 +609,7 @@ impl ApplicationHandler for Game<'_> {
         // `--offscreen` renders into a texture: its window would only show white.
         let window_step = startup::step("window.create");
         let window = match event_loop.create_window(
-            attributes
-                .with_inner_size(winit::dpi::LogicalSize::new(size[0], size[1]))
+            super::loading_screen::window_size(attributes, size)
                 .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
                 .with_visible(!self.options.offscreen)
                 .with_active(!agent_started),
