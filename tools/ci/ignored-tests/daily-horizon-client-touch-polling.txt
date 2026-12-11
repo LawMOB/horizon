@@ -1,0 +1,1 @@
+horizon-client game::pad::parity_tests::touch_controls_can_press_again_after_lifting_with_hardware_disabled lib daily resources
