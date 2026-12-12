@@ -48,6 +48,13 @@ impl Game<'_> {
     }
 
     pub(super) fn save_game_metadata(&mut self) -> Result<()> {
+        self.save_game_metadata_with(true)
+    }
+
+    fn save_game_metadata_with(&mut self, wait: bool) -> Result<()> {
+        // Drain older player/JSON snapshots before any synchronous record or player writes.
+        // This also protects a newer explicit save from an autosave still in flight.
+        let _ = span("autosave_player_barrier", || self.finish_player_autosaves(true));
         self.save_maps();
         self.save_random_sequences();
         self.save_fight();
@@ -62,8 +69,6 @@ impl Game<'_> {
         self.save_schedule();
         self.save_warden_tracker();
         self.sync_level();
-        // Level::write can synchronously replace the integrated owner file.
-        let _ = self.finish_player_autosaves(true);
         // A stop's player phase saved the owner before the world, or could not
         // (`save_leaving_guests`): level.dat keeps that, and no player file follows it. An
         // owner a panic displaced is unplaced, which `store_owner` skips, and `keep_owner_files`
@@ -76,19 +81,27 @@ impl Game<'_> {
         let stored_owner = if owner_saved {
             None
         } else {
-            self.store_owner()
+            span("autosave_owner_records", || {
+                if wait {
+                    self.store_owner()
+                } else {
+                    self.store_owner_with_records(false)
+                }
+            })
         };
-        if self.keep_owner_files || owner_saved {
-            // Crash teardown: `sync_level` filled the player from whatever is in place, not
-            // from the owner's last consistent state.
-            self.level.write_keeping_player(&self.world_root)?;
-        } else {
-            write_level_for_role(
-                &mut self.level,
-                &self.world_root,
-                self.options.execution_role,
-            )?;
-        }
+        span("autosave_level_dat", || {
+            if self.keep_owner_files || owner_saved {
+                // Crash teardown: `sync_level` filled the player from whatever is in place, not
+                // from the owner's last consistent state.
+                self.level.write_keeping_player(&self.world_root)
+            } else {
+                write_level_for_role(
+                    &mut self.level,
+                    &self.world_root,
+                    self.options.execution_role,
+                )
+            }
+        })?;
         // PlayerEvent.SaveToFile for the owner, once level.dat is written.
         if let Some((uuid, name)) = stored_owner {
             let directory = horizon_client::lan::playerdata::directory(&self.world_root);
@@ -157,9 +170,9 @@ impl Game<'_> {
         if dedicated {
             dedicated::events::record_server("saving", serde_json::json!({}));
         }
-        self.save_level(wait)?;
-        self.save_parked_levels(wait)?;
-        self.save_game_metadata()?;
+        span("autosave_level", || self.save_level(wait))?;
+        span("autosave_parked", || self.save_parked_levels(wait))?;
+        span("autosave_metadata", || self.save_game_metadata_with(wait))?;
         let _ = self.finish_player_autosaves(wait);
         self.native_world_saved(wait);
         if dedicated {
