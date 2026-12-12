@@ -1787,6 +1787,7 @@ pub struct Renderer {
     /// `solid` split in two passes for the world pass (terrain.wgsl's `opaque_quad`).
     solid_opaque: SolidPipeline,
     solid_cutout: SolidPipeline,
+    solid_cutout_still: SolidPipeline,
     translucent: wgpu::RenderPipeline,
     /// Flat section draws (`flat`), where multi-draw is emulated.
     flat: Option<flat::Flat>,
@@ -3335,6 +3336,14 @@ impl Renderer {
             "Terrain solid cutout",
             "vs_terrain_cutout",
             "fs_solid",
+            &terrain_buffers,
+            wgpu::Face::Back,
+        );
+        let solid_cutout_still = solid_in(
+            &layout,
+            "Terrain cutout without dither",
+            "vs_terrain_cutout_still",
+            "fs_cutout_still",
             &terrain_buffers,
             wgpu::Face::Back,
         );
@@ -4916,7 +4925,8 @@ impl Renderer {
         // With flat draws' page groups the per-section solid draws read their vertices from
         // the page too (`Flat::page_group`), in either layout of the solid quads
         // (`mesher::packed`): only the origins stay a vertex buffer, at slot 1.
-        let (solid, solid_opaque, solid_cutout, solid_mirror, flipped) = match &flat {
+        let (solid, solid_opaque, solid_cutout, solid_cutout_still, solid_mirror, flipped) =
+            match &flat {
             Some(f) => {
                 let pulled_layout = kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                     label: Some("Horizon terrain layout (pulled)"),
@@ -4942,6 +4952,12 @@ impl Renderer {
                         "fs_solid",
                         back,
                     ),
+                    solid(
+                        "Terrain cutout without dither",
+                        "vs_section_cutout_still",
+                        "fs_cutout_still",
+                        back,
+                    ),
                     pipeline_in(
                         &pulled_layout,
                         "Terrain solid (mirrored)",
@@ -4957,7 +4973,14 @@ impl Renderer {
                     solid("Terrain solid (flipped)", "vs_section", "fs_solid", front),
                 )
             }
-            None => (solid, solid_opaque, solid_cutout, solid_mirror, flipped),
+            None => (
+                solid,
+                solid_opaque,
+                solid_cutout,
+                solid_cutout_still,
+                solid_mirror,
+                flipped,
+            ),
         };
         // The solid quads in the compact layout where every pass reads it; the first world
         // frames settle it for the picked pack (`follow_packed_layout`).
@@ -5176,6 +5199,7 @@ impl Renderer {
             solid,
             solid_opaque,
             solid_cutout,
+            solid_cutout_still,
             translucent,
             flat_on: flat.is_some(),
             packed_quads,
@@ -9895,6 +9919,7 @@ impl Renderer {
             }
         };
         let (mut opaque_draws, mut phase2_opaque) = (0, 0);
+        let mut terrain_dithering = false;
         debug_assert!(
             !(split_solid && gpu_frame),
             "GPU culling is never offered on Metal"
@@ -9918,10 +9943,12 @@ impl Renderer {
                 gpu_solid += 1;
                 continue;
             }
+            let dithering = fade_code(s, &v.key) != 0;
+            terrain_dithering |= s.solid > 0 && dithering;
             let first_phase = cull.as_ref().is_none_or(|c| c.first(v.slot));
             if mesh_frame && first_phase {
                 if s.solid > 0 {
-                    let fading = fade_code(s, &v.key) != 0;
+                    let fading = dithering;
                     self.mesh_visible_scratch
                         .push((s.page, s.solid_base(), fading));
                     if let Some(c) = &mut cull {
@@ -9942,7 +9969,7 @@ impl Renderer {
             };
             let instances = u32::from(first_phase);
             let mut indices = 0;
-            let parts = parts(fade_code(s, &v.key) != 0);
+            let parts = parts(dithering);
             // Each part's (group, first draw, draws).
             let mut runs = [(0, 0, 0); 2];
             for (run, &(group, part)) in runs.iter_mut().zip(parts) {
@@ -10009,6 +10036,7 @@ impl Renderer {
             };
             let instances = u32::from(first_phase);
             let mut indices = 0;
+            terrain_dithering |= s.solid > 0 && v.fade != 0;
             let parts = parts(v.fade != 0);
             let mut runs = [(0, 0, 0); 2];
             for (run, &(group, part)) in runs.iter_mut().zip(parts) {
@@ -11683,6 +11711,11 @@ impl Renderer {
         let msaa = self.msaa.passes();
         // Without HDR output, the solid shaders without its lighting (`SolidPipeline`).
         let hdr = self.hdr.is_some();
+        let cutout_pipeline = if terrain_dithering {
+            self.solid_cutout.get(hdr)
+        } else {
+            self.solid_cutout_still.get(hdr)
+        };
         let solid_pipeline = material.map_or(self.solid.antialiased(hdr, msaa.is_some()), |m| {
             let multisampled = m.msaa.filter(|_| msaa.is_some());
             multisampled.map_or(m.solid, |(solid, _)| solid)
@@ -12055,7 +12088,7 @@ impl Renderer {
                                 phase2_cutout - phase1_draws,
                                 true,
                             );
-                            pass.set_pipeline(self.solid_cutout.get(hdr));
+                            pass.set_pipeline(cutout_pipeline);
                             self.draw_sections_from(
                                 &mut pass,
                                 &cull.phase2,
@@ -12124,7 +12157,7 @@ impl Renderer {
                                     phase2_cutout - phase1_draws,
                                     true,
                                 );
-                                pass.set_pipeline(self.solid_cutout.get(hdr));
+                                pass.set_pipeline(cutout_pipeline);
                                 self.draw_sections_from(
                                     &mut pass,
                                     &cull.phase2,
@@ -12151,6 +12184,11 @@ impl Renderer {
                 }
                 Some(flat) => {
                     let vertices = flat_vertices(&self.arena, self.translucent_arena.as_ref());
+                    let flat_cutout_pipeline = if terrain_dithering {
+                        flat.solid_cutout.get(hdr)
+                    } else {
+                        flat.solid_cutout_still.get(hdr)
+                    };
                     // Without a pack, on Metal, the opaque pass, then the cutout one
                     // (terrain.wgsl's `opaque_quad`), each over phase 1's and phase 2's
                     // calls with quads for it (phase 2's counted from its first).
@@ -12177,7 +12215,7 @@ impl Renderer {
                         None if split_solid => &[
                             (flat.solid_opaque.get(hdr), 0..opaque, 0..phase2_split),
                             (
-                                flat.solid_cutout.get(hdr),
+                                flat_cutout_pipeline,
                                 cutout..flat.phase1_calls,
                                 phase2_split..phase2_calls,
                             ),
@@ -12252,7 +12290,7 @@ impl Renderer {
                                 phase1_draws..phase2_cutout,
                             ),
                             (
-                                self.solid_cutout.get(hdr),
+                                cutout_pipeline,
                                 cutout..phase1_draws,
                                 phase2_cutout..solid_draws,
                             ),
@@ -13616,8 +13654,19 @@ impl Renderer {
             }
             None => (target_texture, view_target, self.output.frame.format),
         };
-        let readback =
+        let (readback, tone_mapped) =
             self.draw_overlay(&mut encoder, frame, &view_target, &target_texture, &overlay);
+        let (target_texture, view_target) = if tone_mapped {
+            let target = self
+                .hdr
+                .as_mut()
+                .expect("tone-mapped frame has HDR targets")
+                .frame(&self.device, [self.config.width, self.config.height]);
+            let view = target.create_view(&Default::default());
+            (target, view)
+        } else {
+            (target_texture, view_target)
+        };
         if let Some(world) = &world {
             if world.culling
                 && let Some(cull) = &mut self.cull
@@ -13972,7 +14021,7 @@ impl Renderer {
         view_target: &wgpu::TextureView,
         target_texture: &wgpu::Texture,
         overlay: &Overlay,
-    ) -> Option<(ScreenshotRequest, wgpu::Buffer)> {
+    ) -> (Option<(ScreenshotRequest, wgpu::Buffer)>, bool) {
         // Horizon's own pass timings (#5887) time the real frame's overlay only: a made frame's
         // would count the same passes twice.
         let mut timing = if overlay.real {
@@ -14095,11 +14144,18 @@ impl Renderer {
         // The layered frame's light eases into the peak, before the camera overlays draw on it,
         // unless a 0.2 pack's own `[tonemap]` did.
         let pack_tonemap = self.executor.is_some_and(|c| c.tone_curve);
-        if horizon_tone_curve(layered, world, pack_tonemap)
-            && let Some(hdr) = &self.hdr
-        {
-            hdr.tonemap(encoder, timing.as_mut());
-        }
+        let tone_mapped = if horizon_tone_curve(layered, world, pack_tonemap) {
+            self.hdr
+                .as_mut()
+                .and_then(|hdr| hdr.tonemap(encoder, timing.as_mut()))
+        } else {
+            None
+        };
+        let mapped_view = tone_mapped
+            .as_ref()
+            .map(|texture| texture.create_view(&Default::default()));
+        let view_target = mapped_view.as_ref().unwrap_or(view_target);
+        let target_texture = tone_mapped.as_ref().unwrap_or(target_texture);
         if !frame.screen.is_empty() {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: view_target,
@@ -14269,7 +14325,7 @@ impl Renderer {
         if overlay.real {
             self.own_timing = timing;
         }
-        readback
+        (readback, tone_mapped.is_some())
     }
 }
 /// Window frames are drawn only once their depth is made (`remake_depth`).
@@ -15716,7 +15772,7 @@ mod tests {
         .unwrap();
         let stage = naga::ShaderStage::Fragment;
         let constants = [("HDR_LIGHTING".to_owned(), 0.0)].into_iter().collect();
-        for entry in ["fs_solid", "fs_opaque"] {
+        for entry in ["fs_solid", "fs_opaque", "fs_cutout_still"] {
             let (module, info) = naga::back::pipeline_constants::process_overrides(
                 &module,
                 &info,
