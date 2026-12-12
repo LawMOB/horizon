@@ -82,6 +82,11 @@ pub const WORLD_TEXT_OVERLAY: u32 = 39;
 /// The front of its eight-offset outlined text, using POLYGON_OFFSET.
 pub const WORLD_TEXT_POLYGON_OFFSET_OVERLAY: u32 = 40;
 
+/// The ordinary overlays whose pixels need no portal, glint or wrapping inputs.
+pub(super) fn model_overlay(layer: u32) -> bool {
+    matches!(layer & 0xffff, 0 | 1 | 5 | 16..=31)
+}
+
 /// Ordinary vertices before every prepared cut, in one walk of the pre-batch stream.
 ///
 /// `EntityBatch::update` packs ordinary material first and draws the rest in later
@@ -176,6 +181,8 @@ pub(super) struct EntityBatch {
     // without moving 176-byte quads or allocating inside `slice::sort_by`.
     sort_keys: Vec<(f32, u32)>,
     pub(super) combined: Vec<Vertex>,
+    /// Every CPU vertex in the ordinary material can use the reduced model shader.
+    pub(super) model_only: bool,
     /// Additive quads tagged `OIT_ENTITY` that the last `update` moved into the
     /// last material (improved transparency on): the dragon's eyes, which share
     /// the additive buffer with its rays.
@@ -268,6 +275,11 @@ impl EntityBatch {
             self.runs[kind].push((run_start, len));
             counts[kind] += len;
         }
+        self.model_only = self.runs[0].iter().all(|&(first, count)| {
+            entities[first * 4..(first + count) * 4]
+                .iter()
+                .all(|v| model_overlay(v.layer))
+        });
         let entity_vertices = quads.len() * 4;
         self.combined.clear();
         self.combined
