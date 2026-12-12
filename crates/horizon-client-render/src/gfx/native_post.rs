@@ -3479,10 +3479,12 @@ api = \"0.2\"
             let world = (&color, &depth, &frame.surface_view);
             post.run(&device, &mut encoder, world, &view, [4, 4], None, None);
             // The renderer's rule, then its curve, as it runs them after the pack's chain.
-            if crate::gfx::horizon_tone_curve(hdr, true, post.tonemaps()) {
+            let screen = if crate::gfx::horizon_tone_curve(hdr, true, post.tonemaps()) {
                 display.begin(&queue, true);
-                display.tonemap(&mut encoder, None);
-            }
+                display.tonemap(&mut encoder, None).unwrap()
+            } else {
+                screen
+            };
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: 256,
