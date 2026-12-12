@@ -58,8 +58,9 @@ struct Out {
     // The distances fog reads: .x spherical, .y cylindrical. One vec2 rather than two floats, so that
     // the fragment stage stays within 14 user-defined inputs plus front_facing (GL's limit of 15, #8195).
     @location(2) fog_distance: vec2<f32>,
-    // entity.vsh's overlayColor: the OverlayTexture texel (see overlay_texel).
-    @location(5) overlay_color: vec4<f32>,
+    // The OverlayTexture texel depends only on the flat overlay and uniform hit colour.
+    // Keep it flat too: perspective interpolation cannot change it within the primitive.
+    @location(5) @interpolate(flat) overlay_color: vec4<f32>,
     @location(4) @interpolate(flat) overlay: u32,
     // Overlay 6: the sprite's v origin and height, for v repeated inside it.
     @location(6) @interpolate(flat) wrap: vec2<f32>,
