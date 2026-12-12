@@ -103,6 +103,7 @@ impl SaveDir {
         let backend = self.backend.clone();
         // Encoding a record can enter a wasm mod, which needs the guest stack.
         let thread = horizon_guest_stack::spawn("horizon-region-writer".into(), move || {
+            horizon_threads::save_current();
             let mut buffer: std::collections::VecDeque<WriteBatch> =
                 std::collections::VecDeque::new();
             const MAX_BATCH_CHUNKS: usize = 64;
