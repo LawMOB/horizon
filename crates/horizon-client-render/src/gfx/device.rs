@@ -47,6 +47,11 @@ pub(crate) fn instance_descriptor(
     }
     descriptor.backend_options.dx12.shader_compiler = dx12_compiler;
     let mut descriptor = descriptor.with_env();
+    // The iOS build has one native graphics backend. A desktop WGPU_BACKEND
+    // inherited from a launcher must not replace it with an unavailable API.
+    if cfg!(target_os = "ios") {
+        descriptor.backends = wgpu::Backends::METAL;
+    }
     if allow_nonconformant {
         descriptor
             .flags
@@ -77,7 +82,8 @@ impl wgpu::rwh::HasDisplayHandle for WindowDisplay {
 /// The backends to open a device on, each tried in turn until one gives a
 /// device. `api` is the player's choice (`GraphicsApi::with_env` applied);
 /// `os` is `std::env::consts::OS`; `arch` the machine's (`horizon_system::machine_arch`), not the
-/// build's; `wgpu_backend`: whether `WGPU_BACKEND` is set, which picks the backends itself.
+/// build's; `wgpu_backend`: whether `WGPU_BACKEND` is set, which picks the backends itself
+/// except on iOS, where only Metal is supported.
 /// Auto tries DirectX 12 first on Windows ARM64, the x64 build emulated there included,
 /// then Vulkan, based on the device losses seen there (#7513). Other
 /// Windows systems try Vulkan, then DirectX 12, then OpenGL; Linux tries Vulkan then
@@ -92,7 +98,7 @@ pub(crate) fn backend_order(
     wgpu_backend: bool,
 ) -> Vec<wgpu::Backends> {
     use wgpu::Backends;
-    if os == "ios" && !wgpu_backend {
+    if os == "ios" {
         return vec![Backends::METAL];
     }
     if os == "macos" || wgpu_backend {
@@ -115,6 +121,7 @@ fn backends_name(backends: wgpu::Backends) -> &'static str {
         wgpu::Backends::VULKAN => "Vulkan",
         wgpu::Backends::DX12 => "DirectX 12",
         wgpu::Backends::GL => "OpenGL",
+        wgpu::Backends::METAL => "Metal",
         _ => "graphics",
     }
 }
@@ -777,11 +784,24 @@ mod tests {
             GraphicsApi::Vulkan,
             GraphicsApi::OpenGl,
         ] {
-            assert_eq!(
-                backend_order(api, "ios", "aarch64", false),
-                vec![wgpu::Backends::METAL]
-            );
+            for wgpu_backend in [false, true] {
+                assert_eq!(
+                    backend_order(api, "ios", "aarch64", wgpu_backend),
+                    vec![wgpu::Backends::METAL]
+                );
+            }
         }
+    }
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn ios_instance_keeps_metal_when_another_backend_was_requested() {
+        let descriptor = super::instance_descriptor(
+            wgpu::Backends::VULKAN,
+            None,
+            false,
+            wgpu::Dx12Compiler::Fxc,
+        );
+        assert_eq!(descriptor.backends, wgpu::Backends::METAL);
     }
     /// On a hybrid system, a GPU whose device fails to open (or can't present) gives way to an
     /// untried hardware adapter (iGPU) on the same backend, or to WARP when `allow_cpu` is true.
