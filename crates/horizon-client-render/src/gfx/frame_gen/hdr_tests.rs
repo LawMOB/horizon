@@ -258,7 +258,7 @@ fn hdr_output_shows_a_made_frame_as_the_real_one() {
             run.post.finish_with(&mut encoder, &view, &group, None);
         }
         hdr.begin(&run.queue, true);
-        hdr.tonemap(&mut encoder, None);
+        hdr.tonemap(&mut encoder, None).unwrap();
         hdr.hud_backdrop(&mut encoder, None);
         hud_coverage::clear(&mut encoder, &hdr.coverage_view().unwrap());
         let target = texture(&run.device, hdr::Output::Pq.format());
