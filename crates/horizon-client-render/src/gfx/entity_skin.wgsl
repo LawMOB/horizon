@@ -109,25 +109,26 @@ fn skin(
         pos = r3(r3(vec3(part_f(part, 4u), part_f(part, 5u), part_f(part, 6u)) * p.y) + pos);
         pos = r3(r3(vec3(part_f(part, 8u), part_f(part, 9u), part_f(part, 10u)) * p.z) + pos);
         pos = r3(vec3(part_f(part, 12u), part_f(part, 13u), part_f(part, 14u)) + pos);
-        // An axis normal times the normal matrix is that column, exactly.
-        let c = 16u + (axis % 3u) * 3u;
-        var n = vec3(part_f(part, c), part_f(part, c + 1u), part_f(part, c + 2u));
-        if axis >= 3u {
-            n = -n;
-        }
-        // An item's colour by axis, shaded on the CPU, and `mesher::CULL_BACK`.
+        // The mode is shared by the whole job. Items already carry their axis shade as
+        // colour, and eyes/outlines have no normal: do not read or pack a normal matrix
+        // whose result those modes would overwrite.
         var vertex_color = color;
-        var normal = pack(n);
-        if cull {
-            // `mesher::SHADED_CULL_W` (-126) in the normal's w byte.
-            normal = (normal & 0x00ffffffu) | (u32(-126 & 0xff) << 24u);
-        }
+        var normal = 0u;
         if mode == 1u {
             vertex_color = parts[part * PART_WORDS + 16u + axis];
             normal = 1u << 24u;
-        } else if mode == 2u || mode == 3u {
-            // Eyes and outlines have no normal.
-            normal = 0u;
+        } else if mode != 2u && mode != 3u {
+            // An axis normal times the normal matrix is that column, exactly.
+            let c = 16u + (axis % 3u) * 3u;
+            var n = vec3(part_f(part, c), part_f(part, c + 1u), part_f(part, c + 2u));
+            if axis >= 3u {
+                n = -n;
+            }
+            normal = pack(n);
+            if cull {
+                // mesher::SHADED_CULL_W (-126) in the normal's w byte.
+                normal = (normal & 0x00ffffffu) | (u32(-126 & 0xff) << 24u);
+            }
         }
         let o = (dst + k) * VERTEX_WORDS;
         out[o] = bitcast<u32>(pos.x);
