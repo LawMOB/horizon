@@ -426,11 +426,16 @@ fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
 enum Write {
     Player(Snapshot),
     Records(Vec<(PathBuf, serde_json::Value)>),
+    Metadata(Box<crate::save::metadata::Snapshot>, Option<SavedPlayer>),
 }
 
 fn write_job(job: Write) -> Result<Option<SavedPlayer>, String> {
     match job {
         Write::Player(snapshot) => write_snapshot(snapshot).map(Some),
+        Write::Metadata(snapshot, owner) => snapshot
+            .write()
+            .map(|()| owner)
+            .map_err(|error| format!("the world metadata is not saved: {error}")),
         Write::Records(records) => {
             let mut failed = None;
             for (file, json) in records {
@@ -453,9 +458,21 @@ fn write_job(job: Write) -> Result<Option<SavedPlayer>, String> {
     }
 }
 
+struct Completion {
+    result: Result<Option<SavedPlayer>, String>,
+    metadata: bool,
+}
+
+fn complete_job(job: Write) -> Completion {
+    let metadata = matches!(&job, Write::Metadata(..));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write_job(job)))
+        .unwrap_or_else(|_| Err("the save writer panicked".into()));
+    Completion { result, metadata }
+}
+
 struct PlayerWriter {
     send: std::sync::mpsc::Sender<Write>,
-    done: std::sync::mpsc::Receiver<Result<Option<SavedPlayer>, String>>,
+    done: std::sync::mpsc::Receiver<Completion>,
     thread: std::thread::JoinHandle<()>,
 }
 
@@ -466,6 +483,8 @@ pub struct Autosaves {
     writer: Option<PlayerWriter>,
     pending: usize,
     error: Option<String>,
+    metadata_error: Option<String>,
+    metadata_pending: usize,
     ready: Vec<SavedPlayer>,
 }
 
@@ -488,7 +507,16 @@ impl Autosaves {
         }
     }
 
+    pub fn enqueue_metadata(
+        &mut self,
+        snapshot: crate::save::metadata::Snapshot,
+        owner: Option<SavedPlayer>,
+    ) {
+        self.enqueue_job(Write::Metadata(Box::new(snapshot), owner));
+    }
+
     fn enqueue_job(&mut self, snapshot: Write) {
+        let metadata = matches!(&snapshot, Write::Metadata(..));
         if self.writer.is_none() {
             let (send, receive) = std::sync::mpsc::channel::<Write>();
             let (complete, done) = std::sync::mpsc::channel();
@@ -497,7 +525,7 @@ impl Autosaves {
                 .spawn(move || {
                     horizon_threads::save_current();
                     for snapshot in receive {
-                        let _ = complete.send(write_job(snapshot));
+                        let _ = complete.send(complete_job(snapshot));
                     }
                 }) {
                 Ok(thread) => self.writer = Some(PlayerWriter { send, done, thread }),
@@ -510,6 +538,7 @@ impl Autosaves {
             match writer.send.send(snapshot) {
                 Ok(()) => {
                     self.pending += 1;
+                    self.metadata_pending += usize::from(metadata);
                     return;
                 }
                 Err(error) => {
@@ -525,12 +554,25 @@ impl Autosaves {
         } else {
             snapshot
         };
-        match write_job(snapshot) {
-            Ok(Some(player)) => self.ready.push(player),
-            Ok(None) => {}
+        self.metadata_pending += usize::from(metadata);
+        if let Some(player) = self.record_completion(complete_job(snapshot)) {
+            self.ready.push(player);
+        }
+    }
+
+    fn record_completion(&mut self, completion: Completion) -> Option<SavedPlayer> {
+        if completion.metadata {
+            self.metadata_pending -= 1;
+            self.metadata_error = completion.result.as_ref().err().cloned();
+        }
+        match completion.result {
+            Ok(player) => player,
             Err(error) => {
                 log::warn!("Horizon: {error}");
-                self.error = Some(error);
+                if !completion.metadata {
+                    self.error = Some(error);
+                }
+                None
             }
         }
     }
@@ -557,18 +599,17 @@ impl Autosaves {
             match result {
                 Ok(result) => {
                     self.pending -= 1;
-                    match result {
-                        Ok(Some(player)) => saved.push(player),
-                        Ok(None) => {}
-                        Err(error) => {
-                            log::warn!("Horizon: {error}");
-                            self.error = Some(error);
-                        }
+                    if let Some(player) = self.record_completion(result) {
+                        saved.push(player);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.error = Some("the player writer stopped".into());
+                    if self.metadata_pending > 0 {
+                        self.metadata_error = Some("the world metadata writer stopped".into());
+                        self.metadata_pending = 0;
+                    }
                     log::warn!("Horizon: the player writer stopped");
                     self.pending = 0;
                     if let Some(writer) = self.writer.take() {
@@ -581,7 +622,14 @@ impl Autosaves {
         saved
     }
 
+    pub fn metadata_written(&mut self) {
+        self.metadata_error = None;
+    }
+
     pub fn writes_finished(&mut self) -> crate::Result<bool> {
+        if let Some(error) = &self.metadata_error {
+            return Err(error.clone().into());
+        }
         match self.error.take() {
             Some(error) => Err(error.into()),
             None => Ok(self.pending == 0),
