@@ -2611,6 +2611,21 @@ impl Mesher<'_> {
                 .leaf
                 .prepare(self.leaf_culling, pad, &self.tables.info, region, base_y);
         }
+        let merge_interior = self.cutout_leaves
+            && self.leaf_culling.is_interior()
+            && !self.shader_pack
+            && !self.looks
+            && self.render.connected.is_empty()
+            && self.tables.section_geometry.is_empty();
+        if merge_interior {
+            scratch.leaf.prepare_faces(
+                self.leaf_culling,
+                pad,
+                &self.tables.info,
+                &self.render.model_catalog,
+                [center.x * 16, base_y, center.z * 16],
+            );
+        }
         let leaf = &scratch.leaf;
         let mut tints = Tints::take_from(
             &mut scratch.tints,
@@ -2750,7 +2765,9 @@ impl Mesher<'_> {
                                 }
                                 _ => false,
                             };
-                            if opaque_leaves || opaque_ice || culled_leaf {
+                            let hidden_interior = merge_interior
+                                && leaf.shares_opaque_face(x, y, z, [x + dx, y + dy, z + dz]);
+                            if opaque_leaves || opaque_ice || culled_leaf || hidden_interior {
                                 continue;
                             }
                             let show = (state.leaves && state.face[d as usize] == 0)
