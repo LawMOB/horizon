@@ -2266,6 +2266,10 @@ impl HudBatch {
     /// Window.calculateScale: the largest scale keeping >= 320x240 GUI pixels,
     /// capped by the GUI Scale option (0 = auto).
     pub fn new(window: [u32; 2], inputs: GuiScale) -> Self {
+        Self::native(crate::viewport::gui_size(window), inputs)
+    }
+    /// A batch in physical window proportions, for overlays that must not stretch.
+    pub fn native(window: [u32; 2], inputs: GuiScale) -> Self {
         let gui =
             horizon_client_input::window::GuiSize::new(window, inputs.requested, inputs.unicode);
         Self::with_gui_size(gui)
@@ -2296,8 +2300,9 @@ impl HudBatch {
     /// Clear all geometry and per-frame state for reuse with `window` and `inputs`,
     /// retaining the backing allocations of its buffers.
     pub fn reset(&mut self, window: [u32; 2], inputs: GuiScale) {
-        let gui =
-            horizon_client_input::window::GuiSize::new(window, inputs.requested, inputs.unicode);
+        let gui = horizon_client_input::window::GuiSize::new(
+            crate::viewport::gui_size(window), inputs.requested, inputs.unicode,
+        );
         self.reset_with_gui_size(gui);
     }
     /// Clear all geometry and per-frame state for reuse with `gui`, retaining buffer capacity.
@@ -2318,6 +2323,85 @@ impl HudBatch {
         self.inline_profiles.clear();
         self.stock_hotbar_origin = None;
     }
+    /// Append an overlay using physical window metrics, then compensate its new
+    /// geometry for this batch's stretched projection. Its appearance and hitboxes
+    /// can therefore stay native while ordinary menus and HUD stretch together.
+    pub fn with_native_metrics(
+        &mut self,
+        window: [u32; 2],
+        inputs: GuiScale,
+        draw: impl FnOnce(&mut Self),
+    ) {
+        let native = horizon_client_input::window::GuiSize::new(
+            window, inputs.requested, inputs.unicode,
+        );
+        self.with_native_gui_size(window, crate::viewport::gui_size(window), native, draw);
+    }
+
+    fn with_native_gui_size(
+        &mut self,
+        physical: [u32; 2],
+        logical: [u32; 2],
+        native: horizon_client_input::window::GuiSize,
+        draw: impl FnOnce(&mut Self),
+    ) {
+        if physical == logical
+            && self.scale == native.scale as f32
+            && [self.width, self.height] == native.size.map(|value| value as f32)
+        {
+            draw(self);
+            return;
+        }
+        let old = (self.width, self.height, self.scale, self.stock_hotbar_origin);
+        let start = self.vertices.len();
+        let first_blend = self.blends.len();
+        self.width = native.size[0] as f32;
+        self.height = native.size[1] as f32;
+        self.scale = native.scale as f32;
+        let scale_ratio = self.scale / old.2.max(1.0);
+        let pixel_ratio: [f32; 2] = std::array::from_fn(|i| {
+            logical[i] as f32 / physical[i].max(1) as f32
+        });
+        let factors = pixel_ratio.map(|ratio| ratio * scale_ratio);
+        draw(self);
+        (self.width, self.height, self.scale, self.stock_hotbar_origin) = old;
+        for vertex in &mut self.vertices[start..] {
+            vertex.pos[0] *= factors[0];
+            vertex.pos[1] *= factors[1];
+        }
+        // blend_since may have joined the first overlay run to the preceding HUD
+        // run. Split that boundary before changing the overlay's scissor coordinates.
+        if first_blend > 0 && self.blends[first_blend - 1].0.end > start as u32 {
+            let (range, blend) = &mut self.blends[first_blend - 1];
+            let added = (start as u32..range.end, *blend);
+            range.end = start as u32;
+            self.blends.insert(first_blend, added);
+        }
+        for (_, blend) in &mut self.blends[first_blend..] {
+            let depth = |clip: [u32; 4]| {
+                let [x, y, w, h] = clip;
+                let x0 = (x as f32 * pixel_ratio[0]).floor() as u32;
+                let y0 = (y as f32 * pixel_ratio[1]).floor() as u32;
+                let x1 = (x.saturating_add(w) as f32 * pixel_ratio[0]).ceil() as u32;
+                let y1 = (y.saturating_add(h) as f32 * pixel_ratio[1]).ceil() as u32;
+                [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+            };
+            let core = |clip: [u32; 4]| std::array::from_fn(|i| {
+                (f32::from_bits(clip[i]) * factors[i % 2]).to_bits()
+            });
+            *blend = match *blend {
+                Blend::Depth(clip) => Blend::Depth(depth(clip)),
+                Blend::DepthGlint(clip) => Blend::DepthGlint(depth(clip)),
+                Blend::DepthScene { clip, pass, overlay } => Blend::DepthScene {
+                    clip: depth(clip), pass, overlay,
+                },
+                Blend::GuiFill(mode, clip) => Blend::GuiFill(mode, clip.map(core)),
+                Blend::PackBlitClipped(id, clip) => Blend::PackBlitClipped(id, core(clip)),
+                other => other,
+            };
+        }
+    }
+
     /// Draw the vertices added since `start` with the inverting blend.
     pub fn invert_since(&mut self, start: usize) {
         self.blend_since(start, Blend::Invert);
@@ -4189,14 +4273,15 @@ impl HudRenderer {
             0,
             bytemuck::cast_slice(&batch.vertices),
         );
+        let logical_size = crate::viewport::gui_size(size);
         uploads.buffer(
             encoder,
             &self.uniform,
             0,
             bytemuck::bytes_of(&HudUniform::new(
                 [
-                    size[0] as f32,
-                    size[1] as f32,
+                    logical_size[0] as f32,
+                    logical_size[1] as f32,
                     batch.scale * self.zoom,
                     batch.glint_alpha,
                 ],
@@ -4213,10 +4298,10 @@ impl HudRenderer {
         .into_iter()
         .flatten()
         {
-            pack.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
+            pack.prepare(uploads, encoder, batch, logical_size, batch.scale * self.zoom);
         }
         if let Some(item) = &self.pack_item {
-            item.prepare(uploads, encoder, batch, size, batch.scale * self.zoom);
+            item.prepare(uploads, encoder, batch, logical_size, batch.scale * self.zoom);
         }
     }
     /// Draw the batch `prepare` staged.
@@ -4272,6 +4357,11 @@ impl HudRenderer {
         } else {
             attachment_count = 1;
         }
+        let logical = crate::viewport::gui_size(size);
+        let pixel_scale = [
+            size[0] as f32 / logical[0].max(1) as f32 * self.zoom,
+            size[1] as f32 / logical[1].max(1) as f32 * self.zoom,
+        ];
         let runs = batch.runs_in(vertices);
         let mut at = 0;
         while at < runs.len() {
@@ -4295,7 +4385,18 @@ impl HudRenderer {
             pass.set_vertex_buffer(0, self.buffer.slice(..));
             let mut scissor = None;
             if let Some(clip) = clip {
-                let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
+                let [x, y, w, h] = if logical == size {
+                    clip.map(|v| (v as f32 * self.zoom) as u32)
+                } else {
+                    let [x0, y0, w0, h0] = clip;
+                    let x = (x0 as f32 * pixel_scale[0]).floor() as u32;
+                    let y = (y0 as f32 * pixel_scale[1]).floor() as u32;
+                    let w = ((x0.saturating_add(w0) as f32 * pixel_scale[0]).ceil() as u32)
+                        .saturating_sub(x);
+                    let h = ((y0.saturating_add(h0) as f32 * pixel_scale[1]).ceil() as u32)
+                        .saturating_sub(y);
+                    [x, y, w, h]
+                };
                 let (x, y) = (x.min(size[0]), y.min(size[1]));
                 let (w, h) = (w.min(size[0] - x), h.min(size[1] - y));
                 if w == 0 || h == 0 {
@@ -4306,8 +4407,14 @@ impl HudRenderer {
             }
             for (range, blend) in &runs[at..end] {
                 if let Some(bounds) = blend.core_scissor() {
-                    let scale = batch.scale * self.zoom;
-                    let [x0, y0, x1, y1] = bounds.map(|b| (f32::from_bits(b) * scale) as u32);
+                    let [x0, y0, x1, y1] = if logical == size {
+                        let scale = batch.scale * self.zoom;
+                        bounds.map(|b| (f32::from_bits(b) * scale) as u32)
+                    } else {
+                        std::array::from_fn(|i| {
+                            (f32::from_bits(bounds[i]) * batch.scale * pixel_scale[i % 2]) as u32
+                        })
+                    };
                     let (x, y) = (x0.min(size[0]), y0.min(size[1]));
                     let w = x1.min(size[0]).saturating_sub(x);
                     let h = y1.min(size[1]).saturating_sub(y);
@@ -4452,6 +4559,40 @@ mod tests {
         assert_eq!(batch.scale, expected.scale as f32);
         assert_eq!([batch.width, batch.height], expected.size.map(|v| v as f32));
     }
+    #[test]
+    fn native_overlay_keeps_physical_bounds_and_restores_stretched_metrics() {
+        let physical = [1920, 1080];
+        let logical = [1080, 1080];
+        let mut batch = HudBatch::native(logical, GuiScale { requested: 0, unicode: false });
+        assert_eq!((batch.width, batch.height, batch.scale), (360.0, 360.0, 3.0));
+        let vertex = |pos| HudVertex {
+            pos, uv: [0.0; 2], color: 0x12345678, depth: 0.5,
+            glint_uv: [0.0; 2], text: 0,
+        };
+        batch.vertices.push(vertex([100.0, 50.0]));
+        let native = horizon_client_input::window::GuiSize::new(physical, 0, false);
+        batch.with_native_gui_size(physical, logical, native, |b| {
+            assert_eq!((b.width, b.height, b.scale), (480.0, 270.0, 4.0));
+            b.vertices.push(vertex([400.0, 225.0]));
+            b.blends.push((1..2, Blend::GuiFill(
+                GuiFill::Alpha, Some([400.0f32, 225.0, 440.0, 250.0].map(f32::to_bits)),
+            )));
+        });
+        assert_eq!((batch.width, batch.height, batch.scale), (360.0, 360.0, 3.0));
+        assert_eq!(batch.vertices[0].pos, [100.0, 50.0]);
+        let overlay = batch.vertices[1];
+        assert_eq!(overlay.pos, [300.0, 300.0]);
+        assert_eq!(overlay.color, 0x12345678);
+        // Independent physical target: the button remains at (1600, 900).
+        assert_eq!(overlay.pos[0] * batch.scale / 1080.0 * 1920.0, 1600.0);
+        assert_eq!(overlay.pos[1] * batch.scale, 900.0);
+        let bounds = batch.blends[0].1.core_scissor().unwrap().map(f32::from_bits);
+        assert_eq!(bounds[0], 300.0);
+        assert_eq!(bounds[1], 300.0);
+        assert_eq!(bounds[2], 330.0);
+        assert!((bounds[3] - 1000.0 / 3.0).abs() < 0.0001);
+    }
+
     #[test]
     fn animated_texture_metadata_ignores_trailing_pack_signature() {
         let meta = r#"{"animation":{"frametime":2,"width":2,"height":2}}
