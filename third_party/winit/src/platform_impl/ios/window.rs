@@ -4,10 +4,8 @@ use std::collections::VecDeque;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{class, declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
-use objc2_foundation::{
-    CGFloat, CGPoint, CGRect, CGSize, MainThreadBound, MainThreadMarker, NSObjectProtocol,
-};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
+use objc2_foundation::{CGFloat, CGPoint, CGRect, CGSize, MainThreadBound, MainThreadMarker};
 use objc2_ui_kit::{
     UIApplication, UICoordinateSpace, UIResponder, UIScreen, UIScreenOverscanCompensation,
     UIViewController, UIWindow,
@@ -114,7 +112,6 @@ pub struct Inner {
     window: Retained<WinitUIWindow>,
     view_controller: Retained<WinitViewController>,
     view: Retained<WinitView>,
-    gl_or_metal_backed: bool,
 }
 
 impl Inner {
@@ -141,7 +138,7 @@ impl Inner {
 
     pub fn request_redraw(&self) {
         self.view.update_mice();
-        if self.gl_or_metal_backed {
+        if self.view.gpu_backed() {
             let mtm = MainThreadMarker::new().unwrap();
             // `setNeedsDisplay` does nothing on UIViews which are directly backed by CAEAGLLayer or
             // CAMetalLayer. Ordinarily the OS sets up a bunch of UIKit state before
@@ -566,9 +563,6 @@ impl Window {
 
         let view = WinitView::new(mtm, &window_attributes, frame);
 
-        let gl_or_metal_backed =
-            view.isKindOfClass(class!(CAMetalLayer)) || view.isKindOfClass(class!(CAEAGLLayer));
-
         let view_controller = WinitViewController::new(mtm, &window_attributes, &view);
         let window = WinitUIWindow::new(mtm, &window_attributes, frame, &view_controller);
 
@@ -607,7 +601,6 @@ impl Window {
             window,
             view_controller,
             view,
-            gl_or_metal_backed,
         };
         Ok(Window {
             inner: MainThreadBound::new(inner, mtm),
