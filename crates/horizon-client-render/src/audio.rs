@@ -955,7 +955,15 @@ impl Backend for MixerBackend {
             return;
         }
         let key = crate::sound_events::normalize_cow(&sound.location);
-        let cached = self.cache.lock().ok().and_then(|mut c| c.get(key.as_ref()));
+        // The decode worker can be inserting/evicting buffers while a block's
+        // sound starts on the tick/render thread. This cache hit is optional:
+        // queue the request if busy, and let that same worker recheck it below.
+        // Never make an interaction wait for the worker to release the cache.
+        let cached = self
+            .cache
+            .try_lock()
+            .ok()
+            .and_then(|mut c| c.get(key.as_ref()));
         if let Some(samples) = cached {
             attach(&self.mixer, channel, samples, looping);
             return;
