@@ -1,0 +1,2 @@
+# Compare actual compact and general entity vertex/fragment pipelines without game assets.
+horizon-client-render gfx::entity_pixel_test::compact_entity_models_preserve_general_pipeline_pixels lib daily slow
