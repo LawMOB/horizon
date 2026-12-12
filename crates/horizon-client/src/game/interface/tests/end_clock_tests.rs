@@ -105,7 +105,7 @@ fn time_moves_the_clock_the_end_runs_on() {
     assert_eq!(run(&mut game, "pause"), "Paused clock minecraft:the_end");
     game.sync_level();
     game.level.write(&world).unwrap();
-    game.save_world_state();
+    game.save_world_state().unwrap();
     let level = Level::read(&world).unwrap();
     assert_eq!(level.end_clock, Some(400));
     game.level = level;
