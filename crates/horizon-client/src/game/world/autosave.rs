@@ -2,6 +2,10 @@
 //! `onTickRateChanged`), the players' autosaves, and the world's metadata (level.dat).
 use super::*;
 
+#[cfg(test)]
+#[path = "autosave/metadata_tests.rs"]
+mod tests;
+
 impl Game<'_> {
     pub(super) fn admit_entity_save() -> Result<()> {
         if !horizon_client::join_seq::visibility::passes_settled() {
@@ -52,6 +56,11 @@ impl Game<'_> {
     }
 
     fn save_game_metadata_with(&mut self, wait: bool) -> Result<()> {
+        let background = !wait
+            && !self.keep_owner_files
+            && self.options.execution_role == execution_role::ExecutionRole::IntegratedServer
+            && !mod_api::__private::listened(mod_api::HookId::PlayerSaveToFile)
+            && !mod_api::__private::listened(mod_api::HookId::WorldSaved);
         // Drain older player/JSON snapshots before any synchronous record or player writes.
         // This also protects a newer explicit save from an autosave still in flight.
         let _ = span("autosave_player_barrier", || self.finish_player_autosaves(true));
@@ -89,23 +98,36 @@ impl Game<'_> {
                 }
             })
         };
-        span("autosave_level_dat", || {
-            if self.keep_owner_files || owner_saved {
-                // Crash teardown: `sync_level` filled the player from whatever is in place, not
-                // from the owner's last consistent state.
-                self.level.write_keeping_player(&self.world_root)
-            } else {
-                write_level_for_role(
+        let background = background && !owner_saved;
+        if background {
+            let clocks = self.world_clock_snapshot();
+            span("autosave_metadata_snapshot", || {
+                let snapshot = horizon_client::save::metadata::Snapshot::new(
                     &mut self.level,
                     &self.world_root,
-                    self.options.execution_role,
-                )
+                    clocks,
+                );
+                let owner = stored_owner.map(|(uuid, name)| {
+                    horizon_client::lan::playerdata::SavedPlayer { uuid, name }
+                });
+                self.player_autosaves.enqueue_metadata(snapshot, owner);
+            });
+        } else {
+            span("autosave_level_dat", || {
+                if self.keep_owner_files || owner_saved {
+                    self.level.write_keeping_player(&self.world_root)
+                } else {
+                    write_level_for_role(
+                        &mut self.level,
+                        &self.world_root,
+                        self.options.execution_role,
+                    )
+                }
+            })?;
+            if let Some((uuid, name)) = stored_owner {
+                let directory = horizon_client::lan::playerdata::directory(&self.world_root);
+                self.native_player_save_to_file(uuid, &name, &directory);
             }
-        })?;
-        // PlayerEvent.SaveToFile for the owner, once level.dat is written.
-        if let Some((uuid, name)) = stored_owner {
-            let directory = horizon_client::lan::playerdata::directory(&self.world_root);
-            self.native_player_save_to_file(uuid, &name, &directory);
         }
         // PlayerList.saveAll: every placed player saves with the server, to
         // their own file (`PlayerDataStorage.save`); the owner is also in the
@@ -151,7 +173,10 @@ impl Game<'_> {
                 self.save_guest_advancements(host, guest);
             }
         }
-        self.save_world_state();
+        if !background {
+            self.save_world_state()?;
+            self.player_autosaves.metadata_written();
+        }
         self.message = Some(("Saved the game".into(), Instant::now()));
         Ok(())
     }
@@ -173,7 +198,7 @@ impl Game<'_> {
         span("autosave_level", || self.save_level(wait))?;
         span("autosave_parked", || self.save_parked_levels(wait))?;
         span("autosave_metadata", || self.save_game_metadata_with(wait))?;
-        let _ = self.finish_player_autosaves(wait);
+        self.finish_player_autosaves(wait)?;
         self.native_world_saved(wait);
         if dedicated {
             dedicated::events::record_server("saved", serde_json::json!({}));
