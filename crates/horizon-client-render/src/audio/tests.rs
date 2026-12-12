@@ -415,6 +415,98 @@ fn decoded_sounds_stay_within_the_budget_least_recently_used_out() {
     cache.insert("missing".into(), None);
     assert_eq!(cache.get("missing"), Some(None));
 }
+/// A block's sound never waits for the decoder's cache maintenance on the
+/// caller. The queued request reuses the PCM after the lock is free, and a
+/// source stopped meanwhile must not be resurrected by that delayed attach.
+#[test]
+fn a_busy_sound_cache_queues_playback_without_blocking_the_caller() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    // Keep the device stream out of this thread fixture: cpal::Stream is
+    // deliberately !Send on Apple platforms. The mixer backend is independent
+    // of the audio device, and is what the gameplay caller actually starts.
+    let mut backend = MixerBackend {
+        mixer: Arc::new(Mutex::new(Mixer::default())),
+        root: ResourceSource::indexed(Default::default()),
+        cache: Arc::default(),
+        decoder: None,
+        next: 0,
+        live: true,
+        owner: 0,
+        world: 0,
+        shares: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        mod_pcm: HashMap::new(),
+        mod_pcm_next: 0,
+    };
+    let samples = Arc::new(vec![0.25, -0.5, 0.75, -1.0]);
+    let sound = Sound {
+        location: "horizon:cache_contention_fixture".into(),
+        ..Sound::empty()
+    };
+    backend.cache.lock().unwrap().insert(
+        sound.location.clone(),
+        Some((samples.clone(), 48_000, 1)),
+    );
+    let playing = backend.create(false).unwrap();
+    let stopped = backend.create(false).unwrap();
+    let mixer = backend.mixer.clone();
+    let cache = backend.cache.clone();
+    let held_cache = cache.lock().unwrap();
+    let (send, receive) = mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        // FIFO decoding: observing playing attach proves the stopped job
+        // was processed too, so its delayed attach really was ignored.
+        backend.start(stopped, &sound, false);
+        backend.start(playing, &sound, false);
+        backend.stop(stopped);
+        send.send(backend)
+            .unwrap_or_else(|_| panic!("test receiver closed"));
+    });
+    // On the regressed blocking path, release the lock even on timeout before
+    // joining, so a failed test cannot leave the caller waiting indefinitely.
+    let returned = receive.recv_timeout(Duration::from_secs(2));
+    assert_eq!(state_of(&mixer, playing), Some(State::Initial));
+    drop(held_cache);
+    caller.join().expect("sound caller");
+    let backend = returned.expect("sound start waited for the decoder cache lock");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mixed = {
+            let mut m = mixer.lock().unwrap();
+            assert_eq!(m.channels[&stopped].state, State::Stopped);
+            assert!(m.channels[&stopped].samples.is_none());
+            if let Some((buffer, rate, channels)) = m.channels[&playing].samples.as_ref() {
+                assert!(
+                    Arc::ptr_eq(buffer, &samples),
+                    "the worker must reuse cached PCM"
+                );
+                assert_eq!((*rate, *channels), (48_000, 1));
+                assert_eq!(m.channels[&playing].state, State::Playing);
+                m.channels.get_mut(&playing).unwrap().relative = true;
+                let mut output = [0.0; 4];
+                mix(&mut m, &mut output, 1, 48_000);
+                Some(output)
+            } else {
+                None
+            }
+        };
+        if let Some(output) = mixed {
+            assert!(
+                output.iter().any(|v| *v != 0.0),
+                "queued sound must be audible"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "decoder did not attach cached PCM"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(backend);
+}
+
 #[test]
 fn output_stays_off_on_a_virtual_screen_unless_asked() {
     let env = |pairs: &'static [(&'static str, &'static str)]| {
