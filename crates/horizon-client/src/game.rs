@@ -5043,7 +5043,9 @@ impl Game<'_> {
     }
     fn gui_metrics(size: [u32; 2], inputs: horizon_client_render::hud::GuiScale) -> GuiMetrics {
         let gui =
-            horizon_client_input::window::GuiSize::new(size, inputs.requested, inputs.unicode);
+            horizon_client_input::window::GuiSize::new(
+                horizon_client_render::viewport::gui_size(size), inputs.requested, inputs.unicode,
+            );
         GuiMetrics {
             gui,
             scale: gui.scale as f32,
@@ -5093,8 +5095,12 @@ impl Game<'_> {
         self.frame_graph
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
-        self.draw_touch_controls(batch);
-        self.draw_touch_close(batch);
+        // Only touch controls bypass the stretched viewport. Their geometry and
+        // hitboxes stay in native screen coordinates, over every stretched HUD.
+        batch.with_native_metrics(size, self.settings.gui_scale_inputs(), |batch| {
+            self.draw_touch_controls(batch);
+            self.draw_touch_close(batch);
+        });
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
@@ -9122,7 +9128,9 @@ impl Game<'_> {
                     .to_cols_array(),
                 projection: glam::Mat4::perspective_rh(
                     fov_degrees.to_radians(),
-                    size[0] as f32 / size[1].max(1) as f32,
+                    horizon_client_render::viewport::aspect(
+                        size[0] as f32 / size[1].max(1) as f32,
+                    ),
                     depth_far,
                     0.05,
                 )
@@ -9149,7 +9157,9 @@ impl Game<'_> {
                     // 26.3's reverse-Z projection, as the world's (and its depth) is.
                     projection: glam::Mat4::perspective_rh(
                         fov_degrees.to_radians(),
-                        size[0] as f32 / size[1].max(1) as f32,
+                        horizon_client_render::viewport::aspect(
+                            size[0] as f32 / size[1].max(1) as f32,
+                        ),
                         depth_far,
                         0.05,
                     ),
@@ -9258,7 +9268,8 @@ impl Game<'_> {
         // its pass (the hand pass draws with `bob * view`).
         if !title {
             let view = bob * horizon_client::camera::view_matrix(yaw, pitch);
-            let aspect = size[0] as f32 / size[1].max(1) as f32;
+            let aspect =
+                horizon_client_render::viewport::aspect(size[0] as f32 / size[1].max(1) as f32);
             self.item_activation_geometry(camera_alpha as f32, view, aspect, &mut hand);
         }
         pr.lap("pr_hand");
@@ -9271,10 +9282,14 @@ impl Game<'_> {
                 .as_mut()
                 .and_then(|p| p.attribute("minecraft:scale").ok())
                 .unwrap_or(1.0) as f32;
+            let height = size[1].max(1) as f32;
+            let native = size[0] as f32 / height;
+            let aspect = horizon_client_render::viewport::aspect(native);
+            let width = if aspect == native { size[0] as f32 } else { aspect * height };
             let hand_projection = horizon_client::camera::hand_projection(
                 hud_fov,
-                size[0] as f32,
-                size[1].max(1) as f32,
+                width,
+                height,
                 depth_far,
             );
             self.screen_quads(alpha as f32, size, scale, hand_projection)
@@ -9792,7 +9807,11 @@ impl Game<'_> {
                             [r.config.width, r.config.height],
                             self.settings.gui_scale_inputs(),
                         );
-                        self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
+                        let at = horizon_client::viewport::physical_to_gui(
+                            [position.x, position.y],
+                            [r.config.width, r.config.height],
+                        );
+                        self.cursor = (at[0] as f32 / b.scale, at[1] as f32 / b.scale);
                     }
                 }
                 WindowEvent::MouseInput {
@@ -10129,7 +10148,11 @@ impl Game<'_> {
                         let dim = [r.config.width, r.config.height];
                         let b = Self::gui_metrics(dim, self.settings.gui_scale_inputs());
                         let previous = self.cursor;
-                        self.cursor = (position.x as f32 / b.scale, position.y as f32 / b.scale);
+                        let at = horizon_client::viewport::physical_to_gui(
+                            [position.x, position.y],
+                            dim,
+                        );
+                        self.cursor = (at[0] as f32 / b.scale, at[1] as f32 / b.scale);
                         let editor_active = self.active_editor_overlay().is_some();
                         if !editor_active && self.studio_mouse_dragged(b.width) {
                             return Ok(());
