@@ -1,0 +1,3 @@
+horizon-client-render mesher::leaf_culling_tests::dense_forest_keeps_the_cutout_shell_and_culls_only_shared_opaque_faces lib daily resources
+horizon-client-render mesher::leaf_culling_tests::a_partial_leaf_model_keeps_its_internal_faces lib daily resources
+horizon-client-render mesher::leaf_culling_tests::shader_pack_leaves_keep_the_shared_faces_for_displacement lib daily resources
