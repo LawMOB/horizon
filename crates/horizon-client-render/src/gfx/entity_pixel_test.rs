@@ -10,10 +10,14 @@ struct Frame {
     color: wgpu::Texture,
     depth: wgpu::Texture,
     group: wgpu::BindGroup,
+    #[cfg(test)]
+    uniform: wgpu::Buffer,
     bindings: wgpu::BindGroupLayout,
     atlas: wgpu::TextureView,
     atlas_texture: wgpu::Texture,
     lightmap: wgpu::TextureView,
+    #[cfg(test)]
+    lightmap_texture: wgpu::Texture,
     sampler: wgpu::Sampler,
 }
 
@@ -39,6 +43,24 @@ fn software_frame(
     view_proj: Mat4,
     sky: f32,
     size: [u32; 2],
+) -> std::result::Result<Frame, String> {
+    software_frame_format(
+        atlas_size,
+        atlas,
+        view_proj,
+        sky,
+        size,
+        wgpu::TextureFormat::Rgba8Unorm,
+    )
+}
+
+fn software_frame_format(
+    atlas_size: [u32; 2],
+    atlas: &[u8],
+    view_proj: Mat4,
+    sky: f32,
+    size: [u32; 2],
+    color_format: wgpu::TextureFormat,
 ) -> std::result::Result<Frame, String> {
     let adapter = software_adapter()?;
     let mut required_limits = wgpu::Limits::default();
@@ -71,7 +93,7 @@ fn software_frame(
     let color = texture(
         size[0],
         size[1],
-        format,
+        color_format,
         wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
     );
     let depth = texture(
@@ -123,7 +145,7 @@ fn software_frame(
     let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: None,
         contents: bytemuck::bytes_of(&globals),
-        usage: wgpu::BufferUsages::UNIFORM,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
@@ -175,17 +197,25 @@ fn software_frame(
         color,
         depth,
         group,
+        #[cfg(test)]
+        uniform,
         bindings,
         atlas: atlas_view,
         atlas_texture,
         lightmap: light_view,
+        #[cfg(test)]
+        lightmap_texture: lightmap,
         sampler,
     })
 }
 
 fn readback(frame: &Frame, encoder: wgpu::CommandEncoder) -> std::result::Result<Vec<u8>, String> {
     let (width, height) = (frame.color.width(), frame.color.height());
-    let row_bytes = width * 4;
+    let bytes_per_pixel = match frame.color.format() {
+        wgpu::TextureFormat::Rgba16Float => 8,
+        _ => 4,
+    };
+    let row_bytes = width * bytes_per_pixel;
     let pitch = row_bytes.div_ceil(256) * 256;
     let readback = frame.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -298,23 +328,6 @@ fn render_with_core(
         wgpu::BlendState::ALPHA_BLENDING,
         wgpu::ColorWrites::ALL,
     );
-    let vertex = frame
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-    let indices: Vec<u32> = (0..vertices.len() as u32 / 4)
-        .flat_map(|i| [4 * i, 4 * i + 1, 4 * i + 2, 4 * i, 4 * i + 2, 4 * i + 3])
-        .collect();
-    let index = frame
-        .device
-        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
     let mut models = core.and_then(|(atlas, _, _)| {
         core_models::World::new(
             &frame.device,
@@ -355,6 +368,32 @@ fn render_with_core(
             &vertices[start as usize..],
         );
     }
+    render_vertices(&frame, &pipeline, vertices, models)
+}
+
+fn render_vertices(
+    frame: &Frame,
+    pipeline: &wgpu::RenderPipeline,
+    vertices: &[Vertex],
+    models: Option<core_models::World>,
+) -> std::result::Result<Vec<u8>, String> {
+    let vertex = frame
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+    let indices: Vec<u32> = (0..vertices.len() as u32 / 4)
+        .flat_map(|i| [4 * i, 4 * i + 1, 4 * i + 2, 4 * i, 4 * i + 2, 4 * i + 3])
+        .collect();
+    let index = frame
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
     let mut encoder = frame.device.create_command_encoder(&Default::default());
     {
         let color_view = frame.color.create_view(&Default::default());
@@ -380,17 +419,189 @@ fn render_with_core(
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &frame.group, &[]);
         pass.set_vertex_buffer(0, vertex.slice(..));
         pass.set_index_buffer(index.slice(..), wgpu::IndexFormat::Uint32);
         if let Some(models) = models {
-            models.draw(&mut pass, &pipeline, &frame.group);
+            models.draw(&mut pass, pipeline, &frame.group);
         } else {
             pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
         }
     }
-    readback(&frame, encoder)
+    readback(frame, encoder)
+}
+
+/// The compact model interface must preserve the general pipeline's pixels, including
+/// back-face shading/culling, hurt and swell overlays, alpha cutouts, fog and HDR coverage.
+#[test]
+#[ignore = "daily"]
+fn compact_entity_models_preserve_general_pipeline_pixels() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let overlays: Vec<u32> = [0, 1, 5].into_iter().chain(16..=31).collect();
+    let normals = [
+        [0, 0, 0, 0],
+        [0, 127, 0, 127],
+        [0, 127, 0, -127],
+        [0, 127, 0, -126],
+        [0, 0, 0, 1],
+    ];
+    let atlas = [
+        220, 130, 70, 0, 180, 240, 150, 25, 240, 180, 230, 26, 250, 230, 190, 255,
+    ];
+    for (format, linear) in [
+        (wgpu::TextureFormat::Rgba8Unorm, false),
+        (wgpu::TextureFormat::Rgba16Float, false),
+        (wgpu::TextureFormat::Rgba16Float, true),
+    ] {
+        let frame = software_frame_format([4, 1], &atlas, Mat4::IDENTITY, 0.0, [SIZE, SIZE], format)
+            .unwrap();
+        let mut lightmap = Vec::new();
+        for sky in 0..16u8 {
+            for block in 0..16u8 {
+                lightmap.extend_from_slice(&[sky * 17, block * 17, (sky + block) * 8, 255]);
+            }
+        }
+        frame.queue.write_texture(
+            frame.lightmap_texture.as_image_copy(),
+            &lightmap,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64),
+                rows_per_image: None,
+            },
+            frame.lightmap_texture.size(),
+        );
+        let shader = frame.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("General and compact entity models"),
+            source: wgpu::ShaderSource::Wgsl(entity_shader().into()),
+        });
+        let layout = frame.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&frame.bindings)],
+            immediate_size: 0,
+        });
+        let buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &ENTITY_ATTRIBUTES,
+        })];
+        let reuse = reuse::Reuse::default();
+        let kept = reuse.on(&frame.device);
+        let make = |vertex, fragment| {
+            entity_pipeline_factory(&kept, &layout, &layout, &shader, &buffers, format, linear)(
+                EntityPipelineOptions {
+                    label: "Entity model comparison",
+                    cull_mode: None,
+                    depth_write: true,
+                    compare: wgpu::CompareFunction::GreaterEqual,
+                    bias: wgpu::DepthBiasState {
+                        constant: 128,
+                        slope_scale: 0.0,
+                        clamp: 0.0,
+                    },
+                    blend: wgpu::BlendState::ALPHA_BLENDING,
+                    clouds: false,
+                    vertex,
+                    fragment,
+                    write_mask: wgpu::ColorWrites::ALL,
+                },
+            )
+        };
+        let general = make("vs_entity", "fs_entity");
+        let compact = make("vs_entity_model", "fs_entity_model");
+        for detailed in [false, true] {
+            let mut globals = Globals::zeroed();
+            globals.view_proj = Mat4::IDENTITY.to_cols_array_2d();
+            globals.fog = if detailed {
+                [0.0, 1.5, 0.0, 1.5]
+            } else {
+                [1000.0; 4]
+            };
+            globals.fog_color = [0.2, 0.3, 0.4, 0.75];
+            globals.view_origin = [0.1, 0.2, 0.0, 0.0];
+            globals.hdr_light = [0.0, 0.0, 1.0, f32::from(u8::from(detailed))];
+            globals.hdr_settings = [4.0, 0.0, 1.0, 0.0];
+            if detailed {
+                globals.time = [0.0, 1.0, 1.0, 0.0];
+                globals.dynamic_lights[0] = [0.0, 0.0, 0.5, 12.0];
+                globals.colored_count = [1, u32::from_le_bytes([30, 210, 70, 100]), 0, 0];
+                globals.colored_lights[0] = [0.0, 0.0, 0.5, 3.0];
+                globals.colored_lights[1] = [0.1, 0.4, 0.2, 0.5];
+            }
+            frame
+                .queue
+                .write_buffer(&frame.uniform, 0, bytemuck::bytes_of(&globals));
+            for tier in [0, 3, 4] {
+                let mut vertices = Vec::new();
+                // Each tile is one independent quad: 19 overlay columns and 30 rows of
+                // normals, layer alphas and both windings. Texels straddle the cutout threshold.
+                for (column, &overlay) in overlays.iter().enumerate() {
+                    for (n, &normal) in normals.iter().enumerate() {
+                        for (a, alpha) in [0u8, 128, 255].into_iter().enumerate() {
+                            for back in 0..2 {
+                                let row = (n * 3 + a) * 2 + back;
+                                let x = -1.0 + 2.0 * column as f32 / overlays.len() as f32;
+                                let y = -1.0 + 2.0 * row as f32 / 30.0;
+                                let w = 2.0 / overlays.len() as f32;
+                                let h = 2.0 / 30.0;
+                                let positions =
+                                    [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+                                let corners = if back == 0 {
+                                    [0, 1, 2, 3]
+                                } else {
+                                    [0, 3, 2, 1]
+                                };
+                                for corner in corners {
+                                    let [x, y] = positions[corner];
+                                    vertices.push(Vertex {
+                                        pos: [x, y, 0.5],
+                                        uv: [((column + row) % 4) as f32 / 4.0 + 0.125, 0.5],
+                                        layer: overlay | (tier << 16),
+                                        color: u32::from_le_bytes([180, 220, 160, alpha]),
+                                        light: 0x2040,
+                                        normal,
+                                        glint_uv: [0.7, -0.25],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                let reference = render_vertices(&frame, &general, &vertices, None).unwrap();
+                let actual = render_vertices(&frame, &compact, &vertices, None).unwrap();
+                assert!(
+                    reference
+                        .iter()
+                        .enumerate()
+                        .any(|(i, &v)| i % 4 < 3 && v != 0),
+                    "reference draw must contain visible pixels"
+                );
+                let context = format!("{format:?}, linear {linear}, detailed {detailed}, tier {tier}");
+                if format == wgpu::TextureFormat::Rgba16Float {
+                    for (index, (want, got)) in reference
+                        .chunks_exact(2)
+                        .zip(actual.chunks_exact(2))
+                        .enumerate()
+                    {
+                        let want = half::f16::from_le_bytes([want[0], want[1]]).to_f32();
+                        let got = half::f16::from_le_bytes([got[0], got[1]]).to_f32();
+                        assert!(
+                            (got - want).abs() <= 0.002,
+                            "{context}, channel {index}: {got} != {want}"
+                        );
+                    }
+                } else {
+                    for (index, (&want, &got)) in reference.iter().zip(&actual).enumerate() {
+                        assert!(
+                            got.abs_diff(want) <= 1,
+                            "{context}, channel {index}: {got} != {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `ModelFeatureRenderer.prepareModel`: both CPU and posed runs bind the selected
