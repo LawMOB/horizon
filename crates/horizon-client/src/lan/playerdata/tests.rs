@@ -1257,7 +1257,7 @@ fn gated_record_saves() -> (Autosaves, mpsc::Sender<()>) {
     let thread = std::thread::spawn(move || {
         gate.recv().unwrap();
         for job in receive {
-            let _ = complete.send(write_job(job));
+            let _ = complete.send(complete_job(job));
         }
     });
     let mut saves = Autosaves::default();
@@ -1367,5 +1367,149 @@ fn failed_record_writes_keep_old_files_and_drop_drains_later_records() {
     drop(saves);
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     assert_eq!(saved, serde_json::json!({"mined":9}));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+
+#[test]
+fn queued_world_metadata_keeps_its_snapshot_and_clock_extensions() {
+    use crate::save::metadata::{ClockSnapshot, Snapshot};
+    let dir = world("async-world-metadata");
+    let clocks_file = dir.join("data/minecraft/world_clocks.dat");
+    let mut level = Level {
+        name: "Snapshot forest".into(),
+        seed: 73019,
+        time: 42,
+        player_uuid: Some(uuid_ints(2)),
+        spawn: Some([-3.5, 72.0, 8.5]),
+        position: Some([4.0, 73.0, 9.0]),
+        inventory: vec![(0, "minecraft:diamond".into(), 5, 0)],
+        ..Level::default()
+    };
+    level.write(&dir).unwrap();
+    let mut original = read_dat(&dir.join("level.dat")).unwrap();
+    if let Some(Tag::Compound(data)) = original.get_mut("Data") {
+        data.insert("custom_world_state".into(), Tag::Int(83));
+    }
+    write_dat(&dir.join("level.dat"), original).unwrap();
+    write_dat(
+        &clocks_file,
+        Tag::compound([("data", Tag::compound([
+            ("minecraft:overworld", Tag::compound([
+                ("total_ticks", Tag::Long(1)),
+                ("rate", Tag::Float(0.5_f32.to_bits())),
+                ("paused", Tag::Byte(1)),
+                ("extension", Tag::Int(29)),
+            ])),
+            ("example:other", Tag::compound([("total_ticks", Tag::Long(919))])),
+        ]))]),
+    ).unwrap();
+    let (mut saves, release) = gated_record_saves();
+    let snapshot = Snapshot::new(&mut level, &dir, vec![
+        ClockSnapshot {
+            name: "minecraft:overworld".into(),
+            total: 170,
+            partial: 0.0,
+            rate: 1.0,
+            paused: false,
+        },
+        ClockSnapshot {
+            name: "minecraft:the_end".into(),
+            total: 310,
+            partial: 0.25,
+            rate: 0.5,
+            paused: true,
+        },
+    ]);
+    saves.enqueue_metadata(snapshot, Some(SavedPlayer { uuid: 2, name: "Alex".into() }));
+    level.name = "Live changed".into();
+    level.seed = 1;
+    level.time = 99;
+    level.inventory.clear();
+    assert!(saves.completed(false).is_empty());
+    assert!(!saves.writes_finished().unwrap());
+    assert_eq!(Level::read(&dir).unwrap().name, "Snapshot forest");
+    release.send(()).unwrap();
+    let saved = saves.completed(true);
+    assert!(saves.writes_finished().unwrap());
+    assert_eq!(
+        saved.iter().map(|player| (player.uuid, player.name.as_str())).collect::<Vec<_>>(),
+        [(2, "Alex")]
+    );
+    let loaded = Level::read(&dir).unwrap();
+    assert_eq!(loaded.name, "Snapshot forest");
+    assert_eq!((loaded.seed, loaded.time), (73019, 42));
+    assert_eq!(loaded.inventory, [(0, "minecraft:diamond".into(), 5, 0)]);
+    assert_eq!(loaded.world_spawn, Some([-4, 72, 8]));
+    let raw = read_dat(&dir.join("level.dat")).unwrap();
+    assert_eq!(
+        raw.get("Data").unwrap().get("custom_world_state"),
+        Some(&Tag::Int(83))
+    );
+    let raw = read_dat(&clocks_file).unwrap();
+    let data = raw.get("data").unwrap();
+    let overworld = data.get("minecraft:overworld").unwrap();
+    assert_eq!(overworld.get("total_ticks"), Some(&Tag::Long(170)));
+    assert_eq!(overworld.get("extension"), Some(&Tag::Int(29)));
+    assert_eq!(overworld.get("rate"), None);
+    assert_eq!(overworld.get("paused"), None);
+    assert_eq!(overworld.get("partial_tick"), None);
+    let end = data.get("minecraft:the_end").unwrap();
+    assert_eq!(end.get("total_ticks"), Some(&Tag::Long(310)));
+    assert_eq!(end.get("rate"), Some(&Tag::Float(0.5_f32.to_bits())));
+    assert_eq!(end.get("paused"), Some(&Tag::Byte(1)));
+    assert_eq!(end.get("partial_tick"), Some(&Tag::Float(0.25_f32.to_bits())));
+    assert_eq!(
+        data.get("example:other").unwrap().get("total_ticks"),
+        Some(&Tag::Long(919))
+    );
+    level.time = 920;
+    level.write(&dir).unwrap();
+    drop(saves);
+    assert_eq!(Level::read(&dir).unwrap().time, 920);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_metadata_retains_the_old_level_and_drop_finishes_a_later_save() {
+    use crate::save::metadata::Snapshot;
+    let dir = world("async-world-metadata-error");
+    let mut level = Level {
+        name: "Old level".into(),
+        player_uuid: Some(uuid_ints(2)),
+        ..Level::default()
+    };
+    level.write(&dir).unwrap();
+    let blocked = dir.join("level.dat_new");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut saves = Autosaves::default();
+    level.name = "Failed level".into();
+    saves.enqueue_metadata(
+        Snapshot::new(&mut level, &dir, Vec::new()),
+        Some(SavedPlayer { uuid: 2, name: "Alex".into() }),
+    );
+    let records = dir.join("after.json");
+    saves.enqueue_records(vec![(records.clone(), serde_json::json!({"kept":true}))]);
+    assert!(saves.completed(true).is_empty());
+    assert!(
+        saves.writes_finished().unwrap_err().to_string().contains("world metadata")
+    );
+    assert!(saves.writes_finished().is_err());
+    assert_eq!(Level::read(&dir).unwrap().name, "Old level");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(records).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"kept":true}));
+    std::fs::remove_dir(blocked).unwrap();
+    level.name = "Recovered level".into();
+    level.time = 702;
+    saves.enqueue_metadata(Snapshot::new(&mut level, &dir, Vec::new()), None);
+    assert!(saves.completed(true).is_empty());
+    assert!(saves.writes_finished().unwrap());
+    level.time = 703;
+    saves.enqueue_metadata(Snapshot::new(&mut level, &dir, Vec::new()), None);
+    drop(saves);
+    let loaded = Level::read(&dir).unwrap();
+    assert_eq!(loaded.name, "Recovered level");
+    assert_eq!(loaded.time, 703);
     std::fs::remove_dir_all(dir).unwrap();
 }
