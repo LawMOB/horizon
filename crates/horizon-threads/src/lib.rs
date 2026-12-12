@@ -456,6 +456,20 @@ fn behind() -> bool {
     false
 }
 
+/// Keep iOS save writers and their compression helpers below frames and ticks. Utility QoS
+/// lets writes make steady progress while gameplay is active, without the throttling of
+/// background QoS. Other platforms retain their existing save-thread scheduling.
+pub fn save_current() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        far()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        false
+    }
+}
+
 /// Called by a far terrain thread as it starts (sampling, meshing and decorating
 /// distant tiles): work the near chunks, the ticks and the frames must never
 /// wait behind. On Linux and Android that is `behind_server`. On macOS and
@@ -987,6 +1001,27 @@ mod tests {
                 class,
                 libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE
             ));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A save worker yields CPU priority to the frame even if its parent runs at the
+    /// render thread's interactive QoS. Check the OS result on a worker, not libtest's thread.
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn an_ios_save_thread_runs_at_utility_qos() {
+        std::thread::spawn(|| {
+            assert!(super::favour_current());
+            assert!(super::save_current());
+            let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut relative = 0;
+            // SAFETY: reads the calling thread's own QoS class into local variables.
+            let read = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative)
+            };
+            assert_eq!(read, 0);
+            assert!(matches!(class, libc::qos_class_t::QOS_CLASS_UTILITY));
         })
         .join()
         .unwrap();
