@@ -171,6 +171,7 @@ pub mod touch;
 pub mod trims;
 pub mod ui;
 pub mod vault;
+pub mod viewport;
 pub mod weather;
 pub mod widgets;
 pub mod world;
