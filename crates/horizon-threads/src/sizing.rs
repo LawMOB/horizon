@@ -59,7 +59,15 @@ pub fn for_pool_with(battery: bool, pool: Pool) -> usize {
         Pool::Jobs => crate::usable_cores(),
         _ => crate::worker_count(),
     };
-    sizing(battery, cores, pool)
+    let workers = sizing(battery, cores, pool);
+    // The region writer takes compression jobs too. On iOS one helper plus that writer
+    // leaves CPU capacity for the render and server threads when an autosave arrives.
+    // HORIZON_SAVE_THREADS still overrides this default at the compression pool's entry.
+    #[cfg(target_os = "ios")]
+    if matches!(pool, Pool::SaveCompression) {
+        return workers.min(1);
+    }
+    workers
 }
 
 /// [`for_pool_with`] under this process's Battery Mode ([`battery`]).
