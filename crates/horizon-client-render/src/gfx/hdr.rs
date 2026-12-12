@@ -230,14 +230,30 @@ fn named(name: Option<&str>) -> Option<Output> {
 struct Targets {
     size: [u32; 2],
     frame: wgpu::Texture,
-    /// The layered frame's tone curve's input: the frame as the post effects left it.
-    world: Option<wgpu::Texture>,
+    /// The layered frame's other tone-curve target and its cached bindings.
+    alternate: Option<Alternate>,
     coverage: Option<wgpu::Texture>,
     /// The layered frame's HUD target: what the HUD draws on.
     hud: Option<wgpu::Texture>,
     group: wgpu::BindGroup,
     /// The layered frame's bindings for `tonemap`, `hud_backdrop` and `composite`.
     passes: Option<[wgpu::BindGroup; 3]>,
+}
+
+struct Alternate {
+    frame: wgpu::Texture,
+    group: wgpu::BindGroup,
+    passes: [wgpu::BindGroup; 3],
+}
+
+impl Targets {
+    fn swap_frames(&mut self) {
+        if let (Some(alternate), Some(passes)) = (&mut self.alternate, &mut self.passes) {
+            std::mem::swap(&mut self.frame, &mut alternate.frame);
+            std::mem::swap(&mut self.group, &mut alternate.group);
+            std::mem::swap(passes, &mut alternate.passes);
+        }
+    }
 }
 
 /// The float frame with HUD coverage (`hud_coverage::supported`, docs/design/hdr-linear-light.md
@@ -554,7 +570,7 @@ impl Hdr {
         }
     }
 
-    /// The frame every pass draws into this frame, sized like the window.
+    /// The current frame target, sized like the window.
     pub fn frame(&mut self, device: &wgpu::Device, size: [u32; 2]) -> wgpu::Texture {
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             self.targets = Some(self.targets_at(device, size));
@@ -604,7 +620,7 @@ impl Hdr {
             texture(
                 "Horizon HDR world",
                 self.format,
-                wgpu::TextureUsages::COPY_DST,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             )
         });
         let coverage = layered.then(|| {
@@ -629,48 +645,62 @@ impl Hdr {
             hud.as_ref(),
             &self.params,
         );
-        let passes = self
-            .layered
-            .as_ref()
-            .zip(world.as_ref())
-            .zip(coverage.as_ref().zip(hud.as_ref()))
-            .map(|((l, world), (coverage, hud))| {
-                let view = |t: &wgpu::Texture| t.create_view(&Default::default());
-                let (frame, world, coverage, hud) =
-                    (view(&frame), view(world), view(coverage), view(hud));
-                let entry = |binding, view| wgpu::BindGroupEntry {
-                    binding,
-                    resource: wgpu::BindingResource::TextureView(view),
-                };
-                let params = wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: l.params.as_entire_binding(),
-                };
-                let group = |layout, entries: &[wgpu::BindGroupEntry]| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Horizon HDR layered bindings"),
-                        layout,
-                        entries,
-                    })
-                };
-                [
-                    group(&l.tonemap.0, &[entry(1, &world), params.clone()]),
-                    group(&l.keep.0, &[entry(0, &frame)]),
-                    group(
-                        &l.composite.0,
-                        &[
-                            entry(0, &frame),
-                            params,
-                            entry(4, &coverage),
-                            entry(5, &hud),
-                        ],
-                    ),
-                ]
-            });
+        let passes = |frame: &wgpu::Texture| {
+            self.layered
+                .as_ref()
+                .zip(coverage.as_ref().zip(hud.as_ref()))
+                .map(|(l, (coverage, hud))| {
+                    let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+                    let (frame, coverage, hud) = (view(frame), view(coverage), view(hud));
+                    let entry = |binding, view| wgpu::BindGroupEntry {
+                        binding,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    };
+                    let params = wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: l.params.as_entire_binding(),
+                    };
+                    let group = |layout, entries: &[wgpu::BindGroupEntry]| {
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("Horizon HDR layered bindings"),
+                            layout,
+                            entries,
+                        })
+                    };
+                    [
+                        group(&l.tonemap.0, &[entry(1, &frame), params.clone()]),
+                        group(&l.keep.0, &[entry(0, &frame)]),
+                        group(
+                            &l.composite.0,
+                            &[
+                                entry(0, &frame),
+                                params,
+                                entry(4, &coverage),
+                                entry(5, &hud),
+                            ],
+                        ),
+                    ]
+                })
+        };
+        let alternate = world.and_then(|frame| {
+            let passes = passes(&frame)?;
+            Some(Alternate {
+                group: self.group(
+                    device,
+                    &frame,
+                    coverage.as_ref(),
+                    hud.as_ref(),
+                    &self.params,
+                ),
+                frame,
+                passes,
+            })
+        });
+        let passes = passes(&frame);
         Targets {
             size,
             frame,
-            world,
+            alternate,
             coverage,
             hud,
             group,
@@ -813,24 +843,15 @@ impl Hdr {
     }
 
     /// On the layered frame, after the post effects and before the camera overlays: the tone
-    /// curve eases the light into the peak (`fs_tonemap`).
+    /// curve eases the light into the peak (`fs_tonemap`), returning the new frame target.
     pub fn tonemap(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         timing: Option<&mut super::pack_timing::PassTiming>,
-    ) {
-        let (Some(l), Some(t)) = (&self.layered, &self.targets) else {
-            return;
-        };
-        let (Some([group, ..]), Some(world)) = (&t.passes, &t.world) else {
-            return;
-        };
-        encoder.copy_texture_to_texture(
-            t.frame.as_image_copy(),
-            world.as_image_copy(),
-            t.frame.size(),
-        );
-        let view = t.frame.create_view(&Default::default());
+    ) -> Option<wgpu::Texture> {
+        let (l, t) = (self.layered.as_ref()?, self.targets.as_mut()?);
+        let ([group, ..], alternate) = (t.passes.as_ref()?, t.alternate.as_ref()?);
+        let view = alternate.frame.create_view(&Default::default());
         Self::draw(
             encoder,
             &l.tonemap.1,
@@ -839,6 +860,14 @@ impl Hdr {
             "HDR tone curve",
             timing,
         );
+        t.swap_frames();
+        Some(t.frame.clone())
+    }
+
+    pub(super) fn swap_frames(&mut self) {
+        if let Some(t) = &mut self.targets {
+            t.swap_frames();
+        }
     }
 
     /// On the layered frame: the picture so far (`fs_composite`), as the frame stores light,
@@ -1660,9 +1689,11 @@ var<private> params: ReferenceParams;
             let mut encoder = device.create_command_encoder(&Default::default());
             fill(&mut encoder, &frame, color);
             hdr.begin(&queue, true);
-            if curve {
-                hdr.tonemap(&mut encoder, None);
-            }
+            let frame = if curve {
+                hdr.tonemap(&mut encoder, None).unwrap()
+            } else {
+                frame
+            };
             texel(&device, &queue, encoder, &frame)
         };
         // `exact`, or within one half-float step: S's own gamma rounds up in half float, to
@@ -2408,6 +2439,66 @@ var<private> params: ReferenceParams;
         assert!((r - 4.0).abs() < 0.01, "{r}");
         let encoder = device.create_command_encoder(&Default::default());
         assert_eq!(texel(&device, &queue, encoder, &hud), [1.0, 1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn tone_mapped_frames_keep_camera_hud_and_capture_targets_current() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = gpu() else {
+            return;
+        };
+        let mut hdr = Hdr::with_debug(&device, &queue, F::Rgba16Float, Output::ScRgb, true, None);
+        (hdr.paper_white, hdr.peak) = (80.0, 1000.0);
+        let composite = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: F::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        for (world, camera) in [(1.5, 0.75), (0.5, 1.5), (0.25, 0.5)] {
+            let input = hdr.frame(&device, [1, 1]);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            fill(&mut encoder, &input, [world, world, world, 1.0]);
+            hdr.begin(&queue, true);
+            let mapped = hdr.tonemap(&mut encoder, None).unwrap();
+            fill(&mut encoder, &input, [0.0, 0.0, 0.0, 1.0]);
+            let got = texel(&device, &queue, encoder, &mapped);
+            assert_eq!(got, [world as f32, world as f32, world as f32, 1.0]);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            fill(&mut encoder, &mapped, [camera, camera, camera, 1.0]);
+            hdr.hud_backdrop(&mut encoder, None);
+            super::super::hud_coverage::clear(&mut encoder, &hdr.coverage_view().unwrap());
+            let hud = hdr.hud().unwrap().clone();
+            let got = texel(&device, &queue, encoder, &hud);
+            let want = ((camera.min(1.0) * 255.0).round() / 255.0) as f32;
+            assert_eq!(got, [want, want, want, 0.0]);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            hdr.composite(&mut encoder, &composite.create_view(&Default::default()), None);
+            let got = texel(&device, &queue, encoder, &composite);
+            assert!((got[0] - camera as f32).abs() < 0.002);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let screenshot = hdr
+                .sdr_screenshot(&device, &mut encoder, F::Rgba8Unorm, true)
+                .unwrap();
+            let got = texel(&device, &queue, encoder, &screenshot);
+            assert!((got[0] - want).abs() < 0.005);
+
+            let mut encoder = device.create_command_encoder(&Default::default());
+            hdr.present(&queue, &mut encoder, &composite, None);
+            let got = texel(&device, &queue, encoder, &composite);
+            assert!((got[0] - (camera as f32).powf(2.2)).abs() < 0.005);
+        }
     }
 
     #[test]
