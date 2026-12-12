@@ -1,0 +1,1 @@
+horizon-client-render gfx::hdr::written_tests::non_dithered_cutout_keeps_fog_light_and_alpha_coverage lib daily slow
