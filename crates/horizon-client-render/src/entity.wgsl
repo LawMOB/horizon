@@ -175,6 +175,55 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     out.tier = (overlay >> 16u) & 0xffu;
     return out;
 }
+// Ordinary model draws use only the inputs their fragments read. The renderer
+// keeps special overlays, shader packs and prepared models on the general path.
+struct ModelOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) fog_distance: vec2<f32>,
+    @location(3) @interpolate(flat) overlay_color: vec4<f32>,
+    @location(4) back_color: vec4<f32>,
+    @location(5) light_color: vec4<f32>,
+    // Bit 0: back-face culling; bits 8..15: HDR emission tier.
+    @location(6) @interpolate(flat) flags: u32,
+}
+@vertex fn vs_entity_model(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+    @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>,
+    @location(5) normal: vec4<f32>, @location(6) glint_uv: vec2<f32>) -> ModelOut {
+    let entity = entity_vertex(position, uv, 0u, color, light, normal);
+    var out: ModelOut;
+    out.clip = entity.clip;
+    out.uv = entity.uv;
+    out.color = entity.color;
+    out.fog_distance = entity.fog_distance;
+    out.overlay_color = overlay_texel(overlay & 0xffffu);
+    out.back_color = entity.back_color;
+    out.light_color = entity.light_color;
+    out.flags = entity.cull | (((overlay >> 16u) & 0xffu) << 8u);
+    return out;
+}
+@fragment fn fs_entity_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let texel = textureSample(atlas, atlas_sampler, in.uv);
+    let tint = select(in.back_color, in.color, front);
+    var color = texel * tint;
+    if color.a < 0.1 || ((in.flags & 1u) != 0u && !front) { discard; }
+    color = vec4(mix(in.overlay_color.rgb, color.rgb, in.overlay_color.a), color.a);
+    color *= in.light_color;
+    let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
+                linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
+    color = vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+    if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
+        let tier = (in.flags >> 8u) & 0xffu;
+        var mark = 1.0;
+        if texel.a >= 0.1 && tier != 0u {
+            let y = brightness(texel.rgb * in.color.rgb) * in.color.a * (1.0 - f * globals.fog_color.a);
+            mark = hdr_mark(tier, y);
+        }
+        return vec4(hdr_written(color.rgb, mark, globals.hdr_settings), color.a);
+    }
+    return frame_stored(color);
+}
 // Retained bolt-local geometry, translated using the same f64 camera
 // subtraction as the former CPU path before adding each local f32 position.
 // The bolt offset is instance attribute 7: 6 is the entity vertex's glint UV.
