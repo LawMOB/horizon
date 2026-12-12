@@ -1,0 +1,22 @@
+{
+  "key.categories.horizon_stretched_resolution": "Stretched Resolution",
+  "key.horizon_stretched_resolution.open": "Buka pengaturan stretched resolution",
+  "gui.horizon_stretched_resolution.title": "Stretched Resolution",
+  "gui.horizon_stretched_resolution.close": "Tutup",
+  "gui.horizon_stretched_resolution.enabled": "Stretch: Aktif",
+  "gui.horizon_stretched_resolution.disabled": "Stretch: Mati",
+  "gui.horizon_stretched_resolution.presets": "Pilihan rasio",
+  "gui.horizon_stretched_resolution.native": "Asli",
+  "gui.horizon_stretched_resolution.width": "Lebar",
+  "gui.horizon_stretched_resolution.height": "Tinggi",
+  "gui.horizon_stretched_resolution.hint": "Dunia dan GUI ikut; kontrol sentuh tetap normal.",
+  "gui.horizon_stretched_resolution.apply": "Terapkan",
+  "gui.horizon_stretched_resolution.reset": "Reset",
+  "gui.horizon_stretched_resolution.saved": "Tersimpan",
+  "gui.horizon_stretched_resolution.error_numbers": "Isi lebar dan tinggi dengan angka bulat.",
+  "gui.horizon_stretched_resolution.error_dimensions": "Lebar dan tinggi harus 1 sampai 16384.",
+  "gui.horizon_stretched_resolution.error_ratio": "Rasio harus antara 1:2 dan 4:1.",
+  "gui.horizon_stretched_resolution.error_load": "Gagal memuat; menggunakan rasio asli.",
+  "gui.horizon_stretched_resolution.error_save": "Gagal menyimpan. Setelan lama tetap aktif.",
+  "gui.horizon_stretched_resolution.error_reload": "File setelan tidak valid; setelan lama tetap aktif."
+}
