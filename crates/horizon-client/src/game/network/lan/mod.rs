@@ -1833,6 +1833,17 @@ impl Game<'_> {
     /// The integrated server's owner into the world's player, for `Level::write`.
     /// Returns the owner's uuid and name when they were stored.
     pub(super) fn store_owner(&mut self) -> Option<(u128, String)> {
+        self.store_owner_with_records(true)
+    }
+
+    pub(super) fn store_owner_with_records(&mut self, wait: bool) -> Option<(u128, String)> {
+        // Keep native listeners' existing view of the records at the save notification.
+        let wait = wait
+            || mod_api::__private::listened(mod_api::HookId::PlayerSaveToFile)
+            || mod_api::__private::listened(mod_api::HookId::WorldSaved);
+        if wait {
+            let _ = self.finish_player_autosaves(true);
+        }
         let uuid = self.lan.as_ref().and_then(|h| h.owner.as_ref())?.uuid;
         let (riding, dim, others) = self.lan.as_ref().and_then(|h| {
             let g = h.hub.online_players().find(|g| g.uuid == uuid)?;
@@ -1863,7 +1874,11 @@ impl Game<'_> {
                 }
             });
             let g = &host.hub.guests[i];
-            game.save_guest_records(host, g);
+            if wait {
+                game.save_guest_records(host, g);
+            } else {
+                game.queue_guest_records(host, g);
+            }
             Some(g.name.clone())
         })?;
         stored.map(|name| (uuid, name))
@@ -6317,6 +6332,8 @@ mod connected_statistics_save_exclusion_tests {
 
 use super::stats;
 mod advancement_records;
+#[cfg(test)]
+mod autosave_records_tests;
 
 #[cfg(test)]
 include!("advancement_save_tests.rs");
