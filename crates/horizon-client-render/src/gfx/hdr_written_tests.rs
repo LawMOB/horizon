@@ -99,6 +99,16 @@ override test_layer_alpha: f32 = 1.0;
 "#;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
+// The original gamma decode/encode writer, independent of hdr_written's fast paths.
+@fragment fn test_hdr_reference(in: TerrainWire) -> @location(0) vec4<f32> {
+    let input = globals.colored_lights[0];
+    return vec4(hdr_stored(hdr_lit(max(input.rgb, vec3(0.0)), input.a,
+        globals.hdr_settings.z > 0.5), globals.hdr_settings), 0.375);
+}
+@fragment fn test_hdr_surface(in: TerrainWire) -> @location(0) vec4<f32> {
+    let input = globals.colored_lights[0];
+    return vec4(hdr_written(input.rgb, input.a, globals.hdr_settings), 0.375);
+}
 @vertex fn test_model(@builtin(vertex_index) i: u32) -> NativeModelOut {
     let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
     var o: NativeModelOut;
@@ -1650,6 +1660,66 @@ fn entity_hdr_reuses_texel_without_changing_color_or_coverage() {
                 after, before,
                 "alpha {alpha}, distance {distance}, tier {tier}, overlay {overlay}, written {written}"
             );
+        }
+    }
+}
+
+/// The common non-emissive writer skips gamma decode/encode while retaining the old look,
+/// clipping, quantized marks, debug tint and float-frame coverage.
+#[test]
+#[ignore = "daily"]
+fn hdr_surface_fast_path_matches_original_light_and_coverage() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    for (rgb, mark, on, debug) in [
+        ([0.0, 0.3, 1.0], 1.0, true, false),
+        ([4.0, 1.25, 0.0], 1.0, true, false),
+        ([-2.0, 0.00001, 0.7], 1.0, true, false),
+        ([0.000001, 0.0001, 0.05], 1.0, true, false),
+        ([4.0, 1.25, 0.3], 0.999, true, false),
+        ([4.0, 1.25, 0.3], 0.997, true, false),
+        ([4.0, 1.25, 0.3], 0.75, true, false),
+        ([4.0, 1.25, 0.3], 0.748, true, false),
+        ([0.8, 0.4, 0.2], 0.66, true, false),
+        ([0.8, 0.4, 0.2], 0.3, true, false),
+        ([0.8, 0.4, 0.2], 0.0, true, false),
+        ([4.0, 1.25, 0.3], 1.0, false, false),
+        ([-2.0, 0.00001, 0.7], 0.3, false, false),
+        ([4.0, 1.25, 0.3], 1.0, true, true),
+        ([0.8, 0.4, 0.2], 0.3, true, true),
+        ([4.0, 1.25, 0.3], 1.0, false, true),
+        ([4.0, 1.25, 0.3], 1.5, true, false),
+        ([-2.0, 0.00001, 0.7], -0.5, false, false),
+    ] {
+        let mut globals = super::super::Globals {
+            hdr_settings: [5.0, 0.0, f32::from(u8::from(on)), f32::from(u8::from(debug))],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        globals.colored_lights[0][0] = [rgb[0], rgb[1], rgb[2], mark];
+        let mut draw = Draw::new(&device, &queue, true, &globals, 255);
+        draw.raw = true;
+        let reference = draw.render(true, "test_hdr_reference", 0, 0, [0.0; 4]);
+        let got = draw.render(true, "test_hdr_surface", 0, 0, [0.0; 4]);
+        for channel in 0..3 {
+            // At most two Rgba16Float steps: the eliminated f32 pow round trip can move
+            // the final half-float by a step, including a dark subnormal channel.
+            let exponent = reference[channel].abs().max(1.0 / 16384.0).log2().floor() as i32;
+            let tolerance = 2.0_f32.powi(exponent - 9);
+            assert!(
+                reference[channel].is_finite()
+                    && got[channel].is_finite()
+                    && (got[channel] - reference[channel]).abs() <= tolerance,
+                "{rgb:?}, mark {mark}, look {on}, debug {debug}: {got:?} vs {reference:?}"
+            );
+        }
+        assert_eq!(got[3], 0.375);
+        assert_eq!(got[3], reference[3]);
+        if !on {
+            assert!(got[..3].iter().all(|&c| (0.0..=1.0).contains(&c)));
+        } else if mark >= 1.0 && !debug && rgb[0] > 1.0 {
+            assert!(got[0] > 1.0, "unmarked coloured light must not clip at white");
         }
     }
 }
