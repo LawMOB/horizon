@@ -754,6 +754,23 @@ mod tests {
         frame.vertices = 192;
         frame.outline_since(4, 0xff20_c0e0);
         assert_eq!(frame.outline_vertices, 72);
+        // A reflected, non-uniformly scaled model still needs the signed normal matrix.
+        // Keep the positive-scale jobs above, and exercise both normal paths on the GPU.
+        let mirrored = child * glam::Mat4::from_scale(glam::Vec3::new(-1.0, 1.0, 1.0));
+        let mirrored_normals = glam::Mat3::from_mat4(mirrored).inverse().transpose();
+        let mirrored_normals = glam::Mat3::from_cols(
+            mirrored_normals.x_axis.normalize_or_zero(),
+            mirrored_normals.y_axis.normalize_or_zero(),
+            mirrored_normals.z_axis.normalize_or_zero(),
+        );
+        let first_part = frame.parts.len() as u32;
+        frame.parts.extend([part(mirrored, mirrored_normals); 2]);
+        frame.jobs.push(SkinJob {
+            dst: frame.vertices,
+            part: first_part,
+            ..frame.jobs[0]
+        });
+        frame.vertices += frame.jobs[0].count;
         let expected = expand(&model, &frame);
         let outline = expand_outline(&model, &frame);
         // The posed vertices land after 5 others, which they leave alone, and the
