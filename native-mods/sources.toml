@@ -7,3 +7,8 @@ horizon_revision = "4129c246b6875d84ecdffd05a834060f99688ffe"
 path = "waypoints"
 id = "horizon_waypoints"
 version = "0.1.3"
+
+[[mod]]
+path = "stretched-resolution"
+id = "horizon_stretched_resolution"
+version = "0.1.0"
