@@ -2286,72 +2286,45 @@ impl Game<'_> {
         self.sync_rules();
         self.carrier_world_opened()
     }
-    /// Save the clock beside level.dat (Level.write saves the game rules: a
-    /// second writer of game_rules.dat could leave it with the rules loaded
-    /// when the world opened).
-    pub(super) fn save_world_state(&mut self) {
-        if self.world_root.as_os_str().is_empty() {
-            return;
-        }
-        use horizon_core::nbt::Tag;
-        // Every clock the world has met is saved; the fields of a clock Horizon does not model
-        // stay as saved, and (like vanilla's codec) rate, partial tick and pause are omitted
-        // while they have their defaults.
-        let path = self.world_root.join("data/minecraft/world_clocks.dat");
-        let existing = horizon_client::save::read_dat(&path);
-        let mut data = match existing.as_ref().and_then(|r| r.get("data")) {
-            Some(d @ Tag::Compound(_)) => d.clone(),
-            _ => Tag::Compound(Default::default()),
-        };
-        let mut clocks = vec![(
-            OVERWORLD_CLOCK.to_owned(),
-            self.command_clock_time(OVERWORLD_CLOCK),
-            self.ui.clock,
-        )];
-        clocks.push((
-            "minecraft:the_end".to_owned(),
-            self.command_clock_time("minecraft:the_end"),
-            self.ui.end_clock,
-        ));
+    pub(super) fn world_clock_snapshot(
+        &self,
+    ) -> Vec<horizon_client::save::metadata::ClockSnapshot> {
+        let mut clocks = vec![
+            (
+                OVERWORLD_CLOCK.to_owned(),
+                self.command_clock_time(OVERWORLD_CLOCK),
+                self.ui.clock,
+            ),
+            (
+                "minecraft:the_end".to_owned(),
+                self.command_clock_time("minecraft:the_end"),
+                self.ui.end_clock,
+            ),
+        ];
         for (name, (_, state)) in &self.ui.command_clocks {
             if name != OVERWORLD_CLOCK && name != "minecraft:the_end" {
                 clocks.push((name.clone(), self.command_clock_time(name), *state));
             }
         }
-        for (name, total, c) in clocks {
-            let mut clock = match data.get(&name) {
-                Some(c @ Tag::Compound(_)) => c.clone(),
-                _ => Tag::Compound(Default::default()),
-            };
-            if let Tag::Compound(map) = &mut clock {
-                map.insert("total_ticks".into(), Tag::Long(total));
-                for (key, value, default) in [
-                    (
-                        "partial_tick",
-                        Tag::Float(c.partial.to_bits()),
-                        c.partial == 0.0,
-                    ),
-                    ("rate", Tag::Float(c.rate.to_bits()), c.rate == 1.0),
-                    ("paused", Tag::Byte(i8::from(c.paused)), !c.paused),
-                ] {
-                    if default {
-                        map.remove(&key.into());
-                    } else {
-                        map.insert(key.into(), value);
-                    }
-                }
-            }
-            if let Tag::Compound(map) = &mut data {
-                map.insert(name.as_str().into(), clock);
-            }
+        clocks
+            .into_iter()
+            .map(|(name, total, state)| horizon_client::save::metadata::ClockSnapshot {
+                name,
+                total,
+                partial: state.partial,
+                rate: state.rate,
+                paused: state.paused,
+            })
+            .collect()
+    }
+
+    pub(super) fn save_world_state(&mut self) -> horizon_client::Result<()> {
+        if self.world_root.as_os_str().is_empty() {
+            return Ok(());
         }
-        let root = Tag::compound([
-            ("data", data),
-            ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
-        ]);
-        if let Err(e) = horizon_client::save::write_dat(&path, root) {
-            log::warn!("the world clocks were not written: {e}");
-        }
+        let _ = self.finish_player_autosaves(true);
+        let clocks = self.world_clock_snapshot();
+        horizon_client::save::metadata::write_clocks(&self.world_root, clocks)
     }
     /// F1 hides the HUD (see `hud`); the screenshot key still works.
     pub(super) fn toggle_hide_gui(&mut self) {
