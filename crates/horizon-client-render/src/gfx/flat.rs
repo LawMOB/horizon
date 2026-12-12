@@ -108,6 +108,7 @@ pub struct Flat {
     /// then the rest.
     pub solid_opaque: SolidPipeline,
     pub solid_cutout: SolidPipeline,
+    pub solid_cutout_still: SolidPipeline,
     /// The solid draws as the water mirror's camera draws them (`fs_solid_mirror`).
     pub solid_mirror: wgpu::RenderPipeline,
     pub translucent: wgpu::RenderPipeline,
@@ -558,6 +559,13 @@ impl Flat {
                 "Terrain solid cutout (flat)",
                 "vs_section_flat_cutout",
                 "fs_solid",
+                wgpu::Face::Back,
+            ),
+            solid_cutout_still: solid(
+                &layout,
+                "Terrain cutout without dither (flat)",
+                "vs_section_flat_cutout_still",
+                "fs_cutout_still",
                 wgpu::Face::Back,
             ),
             // The mirror flips the winding: its solid terrain culls the front.
