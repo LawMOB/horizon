@@ -91,7 +91,11 @@ impl Game<'_> {
                         self.settings.gui_scale_inputs(),
                     )
                     .scale;
-                    self.cursor = (position.x as f32 / scale, position.y as f32 / scale);
+                    let at = horizon_client::viewport::physical_to_gui(
+                        [position.x, position.y],
+                        [r.config.width, r.config.height],
+                    );
+                    self.cursor = (at[0] as f32 / scale, at[1] as f32 / scale);
                 }
                 true
             }
@@ -241,14 +245,16 @@ fn held_modifiers(
 /// `FramerateLimitTracker`, so its move-packet stream never stops, and returning to
 /// the window has no backlog to burst into one frame (#16735). Splitscreen paces
 /// frames through the p1 game, and a scripted run counts the frames it asked for,
-/// so neither synthesizes one.
+/// so neither synthesizes one. A focused UIKit window also waits for its explicit
+/// GPU redraw queue: synthesizing before that queue drains would bypass it forever.
 fn synthesizes_the_frame(
     offscreen: bool,
     paced_by_split: bool,
     scripted: bool,
     drew: bool,
+    window_driven: bool,
 ) -> bool {
-    offscreen || (!paced_by_split && !scripted && !drew)
+    offscreen || (!paced_by_split && !scripted && !drew && !window_driven)
 }
 
 impl Game<'_> {
@@ -563,6 +569,7 @@ impl Game<'_> {
                 self.options.paced_by_split,
                 self.scripted_run(),
                 self.frame_drawn,
+                cfg!(target_os = "ios") && self.focused,
             ) {
                 // Offscreen frames don't wait for the window to be drawn: an
                 // occluded window (a locked macOS session) gets no redraws.
@@ -1195,18 +1202,31 @@ mod tests {
         // redraws altogether; vanilla's loop keeps running frames regardless,
         // so the ticks and the move packets never stop (#16735).
         assert!(
-            synthesizes_the_frame(false, false, false, false),
+            synthesizes_the_frame(false, false, false, false, false),
             "the last request drew nothing"
         );
         // A window whose frames are coming asks the window, as before.
-        assert!(!synthesizes_the_frame(false, false, false, true));
+        assert!(!synthesizes_the_frame(false, false, false, true, false));
         // Offscreen always frames the loop itself.
-        assert!(synthesizes_the_frame(true, false, false, false));
-        assert!(synthesizes_the_frame(true, false, false, true));
+        assert!(synthesizes_the_frame(true, false, false, false, false));
+        assert!(synthesizes_the_frame(true, false, false, true, false));
         // Splitscreen paces through the p1 game; a scripted run counts the
         // frames it asked for.
-        assert!(!synthesizes_the_frame(false, true, false, false));
-        assert!(!synthesizes_the_frame(false, false, true, false));
+        assert!(!synthesizes_the_frame(false, true, false, false, false));
+        assert!(!synthesizes_the_frame(false, false, true, false, false));
+    }
+
+    #[test]
+    fn an_active_uikit_window_waits_for_its_redraw_queue() {
+        // Before the first draw, and after a failed acquire, idle must still
+        // request the real GPU queue rather than render inside AboutToWait.
+        for drew in [false, true] {
+            assert!(!synthesizes_the_frame(false, false, false, drew, true));
+        }
+        // Background windows keep their tick fallback; offscreen never waits
+        // for UIKit even if the window is focused.
+        assert!(synthesizes_the_frame(false, false, false, false, false));
+        assert!(synthesizes_the_frame(true, false, false, false, true));
     }
 
     #[test]
