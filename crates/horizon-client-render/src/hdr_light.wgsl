@@ -41,7 +41,20 @@ fn hdr_stored(lit: Lit, settings: vec4<f32>) -> vec3<f32> {
 // The world's writers' light: the colour `color` they drew under its mark (hdr_look.wgsl
 // `hdr_mark`; 1 lifts nothing), the same on every display.
 fn hdr_written(color: vec3<f32>, mark: f32, settings: vec4<f32>) -> vec3<f32> {
-    return hdr_stored(hdr_lit(max(color, vec3(0.0)), mark, settings.z > 0.5), settings);
+    let nonnegative = max(color, vec3(0.0));
+    // Without the look there is no gain or debug tint: the gamma decode/encode cancel,
+    // and hdr_mark_light clips at white. Keep that clipping even for HDR-valued input.
+    let on = settings.z > 0.5;
+    if !on {
+        return min(nonnegative, vec3(1.0));
+    }
+    // Ordinary terrain/entity pixels carry mark 1. Their light is unchanged, including
+    // coloured light above white: skip both three-channel pow operations. Near-1 marks
+    // still take hdr_quantized_mark's original rounding/clipping path below.
+    if mark >= 1.0 && !(settings.w > 0.5) {
+        return nonnegative;
+    }
+    return hdr_stored(hdr_lit(nonnegative, mark, true), settings);
 }
 
 // The sun's disc's light (entity.wgsl's sun pass), its white at the sun's peak on this display.
