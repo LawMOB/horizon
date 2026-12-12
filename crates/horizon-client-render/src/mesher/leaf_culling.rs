@@ -62,6 +62,8 @@ pub(super) struct LeafMask {
     depth: Vec<u8>,
     queue: Vec<u16>,
     active: bool,
+    solid_cubes: Vec<u16>,
+    cube_models: Vec<Option<bool>>,
 }
 
 impl LeafMask {
@@ -126,6 +128,76 @@ impl LeafMask {
         if mode == LeafCullingMode::SolidAggressive {
             self.depths();
         }
+    }
+
+    pub(super) fn prepare_faces(
+        &mut self,
+        mode: LeafCullingMode,
+        pad: &Padded,
+        info: &[Info],
+        catalog: &crate::models::StateModels,
+        origin: [i32; 3],
+    ) {
+        self.solid_cubes.clear();
+        self.solid_cubes.resize(256, 0);
+        if !self.active {
+            return;
+        }
+        self.cube_models.clear();
+        self.cube_models.resize(catalog.cull_flags().len(), None);
+        let mut slots: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+        for y in 1..15 {
+            for z in 1..15 {
+                for x in 1..15 {
+                    if !self.interior(mode, x, y, z) {
+                        continue;
+                    }
+                    let state = pad.blocks[pi(x, y, z)];
+                    if info[state as usize].offset.is_some()
+                        || info[state as usize].fluid.kind() != horizon_world::fluid::FluidKind::Empty
+                    {
+                        continue;
+                    }
+                    let position = horizon_core::position::BlockPos::new(
+                        origin[0] + x,
+                        origin[1] + y,
+                        origin[2] + z,
+                    );
+                    if catalog
+                        .model_slots_at_small(
+                            horizon_world::registry::BlockStateId(state),
+                            position,
+                            &mut slots,
+                        )
+                        .is_err()
+                        || slots.len() != 1
+                    {
+                        continue;
+                    }
+                    let slot = slots[0] as usize;
+                    let cube = *self.cube_models[slot].get_or_insert_with(|| {
+                        catalog.model_by_slot(slot as u32).is_some_and(full_leaf_cube)
+                    });
+                    if cube {
+                        self.solid_cubes[(y * 16 + z) as usize] |= 1u16 << x;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn shares_opaque_face(
+        &self,
+        x: i32,
+        y: i32,
+        z: i32,
+        neighbor: [i32; 3],
+    ) -> bool {
+        let contains = |x, y, z| {
+            in_section(x, y, z)
+                && self.solid_cubes[(y * 16 + z) as usize] >> x & 1 != 0
+        };
+        contains(x, y, z) && contains(neighbor[0], neighbor[1], neighbor[2])
     }
 
     /// Multi-source BFS from leaves that touch an opening. Opaque neighbours do
@@ -222,6 +294,63 @@ impl LeafMask {
         }
         open == 1
     }
+}
+
+fn full_leaf_cube(model: &crate::models::catalog::BakedModel) -> bool {
+    if model.faces.len() != 6 {
+        return false;
+    }
+    let mut sides = 0u8;
+    for face in &model.faces {
+        let quad = &face.quad;
+        let Some(direction) = quad.cull else {
+            return false;
+        };
+        let side = direction as usize;
+        if quad.facing != direction
+            || sides >> side & 1 != 0
+            || face.fusion.is_some()
+            || quad.render_type.is_some()
+            || quad.material.force_translucent
+        {
+            return false;
+        }
+        let (axis, horizontal, vertical) = match side {
+            0 | 1 => (1, 2, 0),
+            2 | 3 => (2, 0, 1),
+            _ => (0, 1, 2),
+        };
+        let positive = side % 2 == 1;
+        let plane = f32::from(u8::from(positive));
+        let mut corners = 0u8;
+        for position in quad.positions {
+            if position[axis] != plane
+                || ![position[horizontal], position[vertical]]
+                    .into_iter()
+                    .all(|value| value == 0.0 || value == 1.0)
+            {
+                return false;
+            }
+            corners |= 1u8 << (position[horizontal] as u8 + 2 * position[vertical] as u8);
+        }
+        let origin = quad.positions[0];
+        let triangle = |first: usize, second: usize| {
+            let a = quad.positions[first];
+            let b = quad.positions[second];
+            let cross = (a[horizontal] - origin[horizontal]) * (b[vertical] - origin[vertical])
+                - (a[vertical] - origin[vertical]) * (b[horizontal] - origin[horizontal]);
+            if positive {
+                cross > 0.0
+            } else {
+                cross < 0.0
+            }
+        };
+        if corners != 15 || !triangle(1, 2) || !triangle(2, 3) {
+            return false;
+        }
+        sides |= 1u8 << side;
+    }
+    sides == 63
 }
 
 /// The cells this section's mesh owns. A face on this boundary belongs to the
