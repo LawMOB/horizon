@@ -21,6 +21,7 @@ pub mod block_entity_encode;
 mod block_entity_order;
 mod far_regions;
 pub mod level_mods;
+pub mod metadata;
 mod respawn;
 mod section_nbt;
 mod writes;
@@ -5047,16 +5048,16 @@ impl Level {
     }
     /// Write every file; a world without a player UUID gets a random one.
     pub fn write(&mut self, dir: &Path) -> Result<()> {
-        self.write_internal(dir, true, false, false)
+        self.write_internal(dir, true, false, false, None)
     }
     /// Dedicated servers save connected players separately.
     pub fn write_without_player(&mut self, dir: &Path) -> Result<()> {
-        self.write_internal(dir, false, false, false)
+        self.write_internal(dir, false, false, false, None)
     }
     /// A crash's save that must leave the player as last saved: no player file, and a legacy
     /// `Data.Player` stays, since before the first normal save it is the owner's only copy.
     pub fn write_keeping_player(&mut self, dir: &Path) -> Result<()> {
-        self.write_internal(dir, false, false, true)
+        self.write_internal(dir, false, false, true, None)
     }
     /// The temporary world a Realms upload packs
     /// (`RealmsCreateWorldFlow.createTemporaryWorldFolder`): level.dat as
@@ -5064,7 +5065,7 @@ impl Level {
     /// generation and game rules, and no player file or weather/clocks the server makes
     /// on its own. The caller writes the data packs and removes the folder.
     pub fn write_upload(&mut self, dir: &Path) -> Result<()> {
-        self.write_internal(dir, false, true, false)
+        self.write_internal(dir, false, true, false, None)
     }
 
     /// The player's file alone, `players/data/<singleplayer_uuid>.dat`
@@ -5085,6 +5086,7 @@ impl Level {
         write_player: bool,
         upload: bool,
         keep_legacy_player: bool,
+        clocks: Option<Vec<metadata::ClockSnapshot>>,
     ) -> Result<()> {
         fs::create_dir_all(dir)?;
         restore_level_dat(dir);
@@ -5271,18 +5273,22 @@ impl Level {
                     ("thundering", Tag::Byte(i8::from(self.weather.thundering))),
                 ]),
             )?;
-            let mut clocks = compound_or_empty(read_saved_data(dir, "world_clocks"));
-            let mut overworld = compound_or_empty(clocks.get("minecraft:overworld").cloned());
-            put(&mut overworld, "total_ticks", Tag::Long(self.day_time));
-            put(&mut clocks, "minecraft:overworld", overworld);
-            let mut end = compound_or_empty(clocks.get("minecraft:the_end").cloned());
-            put(
-                &mut end,
-                "total_ticks",
-                Tag::Long(self.end_clock.unwrap_or(self.time)),
-            );
-            put(&mut clocks, "minecraft:the_end", end);
-            write_saved_data(dir, "world_clocks", clocks)?;
+            if let Some(clocks) = clocks {
+                metadata::write_clocks(dir, clocks)?;
+            } else {
+                let mut clocks = compound_or_empty(read_saved_data(dir, "world_clocks"));
+                let mut overworld = compound_or_empty(clocks.get("minecraft:overworld").cloned());
+                put(&mut overworld, "total_ticks", Tag::Long(self.day_time));
+                put(&mut clocks, "minecraft:overworld", overworld);
+                let mut end = compound_or_empty(clocks.get("minecraft:the_end").cloned());
+                put(
+                    &mut end,
+                    "total_ticks",
+                    Tag::Long(self.end_clock.unwrap_or(self.time)),
+                );
+                put(&mut clocks, "minecraft:the_end", end);
+                write_saved_data(dir, "world_clocks", clocks)?;
+            }
         }
         if legacy || !saved_data_path(dir, "world_gen_settings").exists() {
             write_world_gen_settings(dir, self.seed, WorldGen::default())?;
