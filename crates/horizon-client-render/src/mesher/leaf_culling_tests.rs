@@ -156,8 +156,7 @@ fn solid_draws_the_fully_enclosed_leaf_opaque() {
         0,
         LeafCullingMode::SolidAggressive,
     );
-    // Aggressive also takes the six face-centre leaves: seven blocks opaque.
-    assert_eq!(quads(&aggressive), (42, 120));
+    assert_eq!(quads(&aggressive), (30, 120));
 }
 
 #[test]
@@ -166,8 +165,7 @@ fn aggressive_solidifies_the_next_shell_layer_of_a_five_cube() {
     let f = fixture();
     let chunk = leaf_cube(&f, 5, 9, BASE, "minecraft:oak_leaves");
     let solid = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::Solid);
-    // The 3x3x3 inside the surface: 27 blocks, six quads each.
-    assert_eq!(quads(&solid), (162, 588));
+    assert_eq!(quads(&solid), (54, 588));
     let aggressive = mesh(
         &f,
         &chunk,
@@ -175,8 +173,7 @@ fn aggressive_solidifies_the_next_shell_layer_of_a_five_cube() {
         0,
         LeafCullingMode::SolidAggressive,
     );
-    // The 3x3x3 inside plus the 3x3 face centre of each of the six sides.
-    assert_eq!(quads(&aggressive), (486, 264));
+    assert_eq!(quads(&aggressive), (126, 264));
 }
 
 #[test]
@@ -219,9 +216,7 @@ fn a_cavity_keeps_its_six_faces_and_its_rim_stays_cutout() {
     // Five-cube shell (150) plus the six faces around the one-block cavity.
     assert_eq!(quads(&hollow), (0, 156));
     let solid = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::Solid);
-    // The six leaves around the cavity are exposed, so they stay cutout; the
-    // other 20 inner leaves draw solid. The cavity block itself has no quads.
-    assert_eq!(quads(&solid), (120, 624));
+    assert_eq!(quads(&solid), (72, 624));
 }
 
 #[test]
@@ -249,6 +244,20 @@ fn section_boundary_faces_stay_with_a_loaded_neighbour() {
     assert_eq!(joined.solid.len(), missing.solid.len());
     let off = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::Off);
     assert!(joined.solid.len() < off.solid.len());
+    for mode in [LeafCullingMode::Solid, LeafCullingMode::SolidAggressive] {
+        let mut region = around(&chunk);
+        region[1][2] = Some(&east);
+        let joined = mesh(&f, &chunk, region, 0, mode);
+        region[1][2] = None;
+        let missing = mesh(&f, &chunk, region, 0, mode);
+        let east_faces = |mesh: &SectionMesh| {
+            mesh.solid.as_chunks::<4>().0.iter()
+                .filter(|quad| quad.iter().all(|vertex| vertex.pos[0] == 16.0))
+                .count()
+        };
+        assert_eq!(east_faces(&joined), 16);
+        assert_eq!(east_faces(&missing), 16);
+    }
 }
 
 #[test]
@@ -350,4 +359,119 @@ fn a_hidden_state_draws_nothing_and_shows_its_neighbours_face() {
     );
     hidden[dirt as usize] = true;
     assert_eq!(faces(&hidden), 0);
+}
+
+#[test]
+#[ignore = "daily"]
+fn dense_forest_keeps_the_cutout_shell_and_culls_only_shared_opaque_faces() {
+    let f = fixture();
+    let species = ["minecraft:spruce_leaves", "minecraft:mangrove_leaves", "minecraft:oak_leaves"]
+        .map(|name| state(&f, name));
+    let mut chunk = Chunk::empty(0, 0);
+    for y in BASE..BASE + 5 {
+        for z in 5..10 {
+            for x in 5..10 {
+                chunk.set(x, y, z, species[((x + z + y - BASE) % 3) as usize]);
+            }
+        }
+    }
+    let solid = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::Solid);
+    let aggressive = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::SolidAggressive);
+    assert_eq!(quads(&solid), (54, 588));
+    assert_eq!(quads(&aggressive), (126, 264));
+    for height in [4.0, 9.0] {
+        let surface: Vec<_> = solid.solid.as_chunks::<4>().0.iter()
+            .filter(|quad| quad.iter().all(|vertex| vertex.pos[1] == height))
+            .collect();
+        assert_eq!(surface.len(), 25);
+        assert!(surface.iter().flat_map(|quad| quad.iter())
+            .all(|vertex| vertex.layer & OPAQUE_LAYER == 0));
+    }
+
+    for (expected, mode) in [
+        ((54, 588), LeafCullingMode::Solid),
+        ((126, 264), LeafCullingMode::SolidAggressive),
+    ] {
+        let mut worker = MeshScratch::default();
+        let mut mesher = Mesher {
+            nether_shading: false,
+            shader_pack_lighting: false,
+            separate_ao: false,
+            shader_pack: false,
+            looks: false,
+            assets: &f.assets,
+            render: &f.render,
+            tables: &f.tables,
+            biomes: &f.biomes,
+            visibility: f.visibility.clone(),
+            zoom: BiomeZoom::new(0),
+            blend_radius: 0,
+            smooth_lighting: false,
+            cutout_leaves: true,
+            opaque_ice: false,
+            translucent_layers: &[],
+            leaf_culling: mode,
+            hidden_states: &[],
+            part_tables: Default::default(),
+        };
+        let first = mesher.mesh_reusing(&around(&chunk), 0, SectionMesh::default(), &mut worker);
+        assert_eq!(quads(&first), expected);
+        let empty = Chunk::empty(0, 0);
+        let reused = mesher.mesh_reusing(&around(&empty), 0, first, &mut worker);
+        assert!(reused.solid.is_empty());
+        let again = mesher.mesh_reusing(&around(&chunk), 0, reused, &mut worker);
+        assert_eq!(quads(&again), expected);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_partial_leaf_model_keeps_its_internal_faces() {
+    let mut f = fixture();
+    for (_, model) in f.render.model_catalog.models_mut() {
+        for face in &mut model.faces {
+            for position in &mut face.quad.positions {
+                *position = position.map(|value| 0.125 + 0.75 * value);
+            }
+        }
+    }
+    let chunk = leaf_cube(&f, 5, 9, BASE, "minecraft:oak_leaves");
+    let solid = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::Solid);
+    let aggressive = mesh(&f, &chunk, around(&chunk), 0, LeafCullingMode::SolidAggressive);
+    assert_eq!(quads(&solid), (162, 588));
+    assert_eq!(quads(&aggressive), (486, 264));
+}
+
+#[test]
+#[ignore = "daily"]
+fn shader_pack_leaves_keep_the_shared_faces_for_displacement() {
+    let f = fixture();
+    let chunk = leaf_cube(&f, 5, 9, BASE, "minecraft:oak_leaves");
+    for (mode, expected) in [
+        (LeafCullingMode::Solid, (162, 588)),
+        (LeafCullingMode::SolidAggressive, (486, 264)),
+    ] {
+        let mut mesher = Mesher {
+            nether_shading: false,
+            shader_pack_lighting: false,
+            separate_ao: false,
+            shader_pack: true,
+            looks: false,
+            assets: &f.assets,
+            render: &f.render,
+            tables: &f.tables,
+            biomes: &f.biomes,
+            visibility: f.visibility.clone(),
+            zoom: BiomeZoom::new(0),
+            blend_radius: 0,
+            smooth_lighting: false,
+            cutout_leaves: true,
+            opaque_ice: false,
+            translucent_layers: &[],
+            leaf_culling: mode,
+            hidden_states: &[],
+            part_tables: Default::default(),
+        };
+        assert_eq!(quads(&mesher.mesh(&around(&chunk), 0)), expected);
+    }
 }
