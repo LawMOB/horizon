@@ -47,4 +47,36 @@ impl Game<'_> {
                 .write(&super::stats::player_json(&self.world_root, "stats", uuid));
         }
     }
+
+    /// Capture the owner's current records for the autosave FIFO. The values own their
+    /// data; a later live update cannot change the pending write.
+    pub(in crate::game) fn queue_guest_records(
+        &mut self,
+        host: &LanHost,
+        guest: &horizon_client::lan::guest::Guest,
+    ) {
+        if !guest.placed
+            || guest.released
+            || !guest.participates_in_player_simulation()
+            || self.adv.tree.list.is_empty()
+        {
+            return;
+        }
+        let Some(uuid) = self.records_uuid(host, guest.uuid) else {
+            return;
+        };
+        let mut records = vec![(
+            super::stats::player_json(&self.world_root, "advancements", uuid),
+            guest
+                .advancements
+                .to_json(&self.adv.tree, horizon_world::DATA_VERSION),
+        )];
+        if let Some(play) = host.play.get(&guest.conn) {
+            records.push((
+                super::stats::player_json(&self.world_root, "stats", uuid),
+                play.stats.to_json(),
+            ));
+        }
+        self.player_autosaves.enqueue_records(records);
+    }
 }
