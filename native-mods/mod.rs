@@ -3,6 +3,8 @@
 
 #[path = "waypoints/src/lib.rs"]
 mod waypoints;
+#[path = "stretched-resolution/src/lib.rs"]
+mod stretched_resolution;
 
 use mod_api::__private::game::Fields;
 use mod_api::__private::native::BuiltMod;
@@ -13,6 +15,12 @@ const WAYPOINTS: BuiltMod = BuiltMod {
     version: "0.1.3",
     side: Side::Client,
 };
+const STRETCHED: BuiltMod = BuiltMod {
+    id: "horizon_stretched_resolution",
+    version: "0.1.0",
+    side: Side::Client,
+};
+const SOURCES: [BuiltMod; 2] = [WAYPOINTS, STRETCHED];
 
 type Inventory = (Vec<ModEntry>, &'static [BuiltMod]);
 
@@ -20,18 +28,24 @@ pub(crate) fn with_builtins(
     mut entries: Vec<ModEntry>,
     built: &'static [BuiltMod],
 ) -> Result<Inventory, String> {
-    // A library or legacy bundle must not install a second instance of this mod.
-    if entries.iter().any(|entry| entry.fields().id == WAYPOINTS.id)
-        || built.iter().any(|entry| entry.id == WAYPOINTS.id)
-    {
-        return Err(format!(
-            "{} is already linked; remove the duplicate native mod",
-            WAYPOINTS.id
-        ));
+    // Validate every identity before changing the registry or renderer.
+    for source in SOURCES {
+        if entries.iter().any(|entry| entry.fields().id == source.id)
+            || built.iter().any(|entry| entry.id == source.id)
+        {
+            return Err(format!(
+                "{} is already linked; remove the duplicate native mod",
+                source.id
+            ));
+        }
     }
+    // Renderer has no dependency on native mods: the host supplies the aspect
+    // policy. Its callback also respects the ordinary Mods enable switch.
+    horizon_client::viewport::install_aspect_provider(stretched_resolution::requested_aspect);
     entries.push(ModEntry::new(WAYPOINTS.id, waypoints::hooks()));
+    entries.push(ModEntry::new(STRETCHED.id, stretched_resolution::hooks()));
     let mut inventory = built.to_vec();
-    inventory.push(WAYPOINTS);
+    inventory.extend(SOURCES);
     Ok((entries, Box::leak(inventory.into_boxed_slice())))
 }
 
@@ -42,18 +56,22 @@ mod tests {
     #[test]
     fn source_inventory_and_hooks_have_the_same_identity() {
         let (entries, built) = with_builtins(Vec::new(), &[]).unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].fields().id, "horizon_waypoints");
-        assert_eq!(built.len(), 1);
-        assert_eq!(built[0].id, entries[0].fields().id);
-        assert_eq!(built[0].version, "0.1.3");
-        assert_eq!(built[0].side, Side::Client);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(built.len(), 2);
+        for (entry, source) in entries.iter().zip(SOURCES) {
+            assert_eq!(entry.fields().id, source.id);
+            assert!(built.iter().any(|package| package.id == source.id
+                && package.version == source.version && package.side == Side::Client));
+        }
     }
 
     #[test]
     fn duplicate_source_code_or_inventory_refuses_registration() {
         let (entries, _) = with_builtins(Vec::new(), &[]).unwrap();
         assert!(with_builtins(entries, &[]).is_err());
-        assert!(with_builtins(Vec::new(), &[WAYPOINTS]).is_err());
+        for source in SOURCES {
+            let built = Box::leak(vec![source].into_boxed_slice());
+            assert!(with_builtins(Vec::new(), built).is_err());
+        }
     }
 }
