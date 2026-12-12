@@ -137,6 +137,7 @@ fn run_job(batch: &Arc<Batch>, i: usize) {
 }
 
 fn worker_loop(weak_inner: Weak<Inner>) {
+    horizon_threads::save_current();
     let mut release_seen = horizon_threads::release_seen();
     loop {
         let batch = {
