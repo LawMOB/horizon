@@ -2931,6 +2931,12 @@ impl Renderer {
                 .await?
             }
         };
+        // Check the backend of the adapter that owns this device, including resource reloads.
+        // This is a runtime invariant, independent of the saved API and the displayed label.
+        #[cfg(target_os = "ios")]
+        if adapter.get_info().backend != wgpu::Backend::Metal {
+            return Err("the iOS renderer requires a Metal device".into());
+        }
         // A device that is already lost, one `previous` handed over included, makes every
         // resource built below invalid, so building them is work nobody can use (#15464).
         // Report the loss, which the game answers with a renderer on a new device.
