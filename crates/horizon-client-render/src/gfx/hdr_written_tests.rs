@@ -12,7 +12,8 @@ const GAINS: [f32; 4] = [1.6, 2.4, 2.8, 4.0];
 const TERRAIN_VERTEX: &str = r#"
 override TEST_TIER: u32 = 0u;
 override TEST_OVERLAY: u32 = 0u;
-@vertex fn test_vertex(@builtin(vertex_index) i: u32) -> TerrainWire {
+override TEST_OPAQUE: bool = false;
+fn test_terrain(i: u32) -> TerrainOut {
     let p = vec2(f32((i << 1u) & 2u), f32(i & 2u));
     var o: TerrainOut;
     o.clip = vec4(p * 2.0 - 1.0, 0.0, 1.0);
@@ -29,8 +30,15 @@ override TEST_OVERLAY: u32 = 0u;
     o.cylindrical = globals.misc.x;
     o.visibility = globals.misc.y;
     o.emission = TEST_TIER;
+    o.layer = select(0u, 0x8000u, TEST_OPAQUE);
     o.emissive_layer = select(0xffffffffu, 1u, TEST_OVERLAY != 0u);
-    return to_wire(o);
+    return o;
+}
+@vertex fn test_vertex(@builtin(vertex_index) i: u32) -> TerrainWire {
+    return to_wire(test_terrain(i));
+}
+@vertex fn test_cutout_vertex(@builtin(vertex_index) i: u32) -> CutoutWire {
+    return to_cutout_wire(test_terrain(i));
 }
 "#;
 const ENTITY_VERTEX: &str = r#"
@@ -99,6 +107,19 @@ override test_layer_alpha: f32 = 1.0;
 "#;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
+@fragment fn test_cutout_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
+    let in = from_wire(wire);
+    let dx = dpdx(in.local);
+    let dy = dpdy(in.local);
+    if faded(in.fade, in.local, dx, dy) { discard; }
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
+    let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
+    var color = texel * in.color;
+    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    return solid_finish(in, texel, color, du, dv);
+}
 // The original gamma decode/encode writer, independent of hdr_written's fast paths.
 @fragment fn test_hdr_reference(in: TerrainWire) -> @location(0) vec4<f32> {
     let input = globals.colored_lights[0];
@@ -669,6 +690,7 @@ impl<'a> Draw<'a> {
         }
         let vertex = match entry {
             "fs_sky" | "fs_sky_base" => "vs_sky",
+            "fs_cutout_still" => "test_cutout_vertex",
             "fs_sunrise" => "test_sunrise",
             "fs_native_model" => "test_model",
             "fs_native_fluid" => "test_fluid",
@@ -1720,6 +1742,50 @@ fn hdr_surface_fast_path_matches_original_light_and_coverage() {
             assert!(got[..3].iter().all(|&c| (0.0..=1.0).contains(&c)));
         } else if mark >= 1.0 && !debug && rgb[0] > 1.0 {
             assert!(got[0] > 1.0, "unmarked coloured light must not clip at white");
+        }
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn non_dithered_cutout_keeps_fog_light_and_alpha_coverage() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    for (alpha, distance, visibility, opaque, tier, overlay) in [
+        (0, 0.0, 1.0, false, 0, 0),
+        (127, 0.0, 1.0, false, 0, 0),
+        (128, 0.0, 1.0, false, 0, 0),
+        (255, 0.0, 1.0, false, 0, 0),
+        (128, 7.0, 0.35, false, 0, 0),
+        (255, 20.0, 0.0, false, 0, 0),
+        (0, 7.0, 0.35, true, 0, 0),
+        (255, 7.0, 0.35, false, 3, 0),
+        (255, 20.0, 1.0, false, 7, 1),
+    ] {
+        for written in [false, true] {
+            for linear in [false, true] {
+                let globals = super::super::Globals {
+                    misc: [distance, visibility, 0.0, 0.75],
+                    filtering: [0.0, 1.0, 0.0, 0.0],
+                    fog: [2.0, 12.0, 4.0, 18.0],
+                    fog_color: [0.2, 0.3, 0.4, 0.75],
+                    hdr_light: [0.0, 0.0, 1.0, 1.0],
+                    hdr_settings: [5.0, 0.0, 1.0, 0.0],
+                    ..bytemuck::Zeroable::zeroed()
+                };
+                let mut draw = Draw::new(&device, &queue, true, &globals, alpha);
+                draw.constants = vec![
+                    ("FRAME_LINEAR", f64::from(u8::from(linear))),
+                    ("TEST_OPAQUE", f64::from(u8::from(opaque))),
+                ];
+                let background = [0.125, 0.25, 0.5, 0.75];
+                let expected = draw.render(written, "test_cutout_reference", tier, overlay, background);
+                let actual = draw.render(written, "fs_cutout_still", tier, overlay, background);
+                assert_eq!(actual, expected,
+                    "alpha {alpha}, distance {distance}, visibility {visibility}, opaque {opaque}, tier {tier}, overlay {overlay}, HDR {written}, linear {linear}");
+            }
         }
     }
 }
