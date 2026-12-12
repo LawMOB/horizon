@@ -606,7 +606,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         h(
                             H::GraphicsApi,
                             None,
-                            "Vulkan, then DirectX 12 (Windows) or OpenGL (Linux) where it fails. Next start.",
+                            if cfg!(target_os = "ios") {
+                                "horizon.graphics.api.ios"
+                            } else {
+                                "Vulkan, then DirectX 12 (Windows) or OpenGL (Linux) where it fails. Next start."
+                            },
                         ),
                         h(
                             H::TranslucentBatching,
@@ -1034,7 +1038,14 @@ impl H {
             H::RayTracing => labelled("Ray Tracing", g.ray_tracing.label()),
             // A press across the row, as Calibrate...: the list it opens shows the pick.
             H::ShaderPacks => Text::literal(lang::get("Shader Packs...")),
-            H::GraphicsApi => labelled("Graphics API", g.api.label()),
+            H::GraphicsApi => labelled(
+                "Graphics API",
+                if cfg!(target_os = "ios") {
+                    "Metal"
+                } else {
+                    g.api.label()
+                },
+            ),
             // Greyed out where the device can't (`Item::blocked`): Off, as it is there, while
             // the saved value waits for a device that can.
             H::TranslucentBatching => labelled(
@@ -1221,6 +1232,9 @@ impl Item {
             return Some("This feature is not yet available in Horizon.");
         }
         match self {
+            Item::Horizon(H::GraphicsApi) if cfg!(target_os = "ios") => {
+                Some("horizon.graphics.api.ios")
+            }
             Item::Horizon(
                 H::Hdr
                 | H::HdrCalibrate
@@ -2562,6 +2576,22 @@ mod tests {
         assert_eq!(key(&mut ui, &mut s, K::ArrowRight), [CLICK, CHANGED]);
         assert_eq!(s.horizon.entity_culling, EntityCullingMode::Off);
         assert_eq!(ui.focused_row(), Some(Item::Horizon(H::EntityCulling)));
+    }
+
+    #[cfg(target_os = "ios")]
+    #[test]
+    fn ios_api_row_shows_metal_and_preserves_an_imported_desktop_preference() {
+        let item = Item::Horizon(H::GraphicsApi);
+        let mut s = Settings::default();
+        s.horizon.api = GraphicsApi::Vulkan;
+        assert_eq!(item.label(&s, &NONE).plain(), "Graphics API: Metal");
+
+        let mut ui = ui();
+        let [x, y, ..] = row(&mut ui, &s, item);
+        assert!(press(&mut ui, &mut s, (x + 8.0, y + 4.0)).is_empty());
+        item.cycle(&mut s, false, FB, &NONE);
+        assert_eq!(s.horizon.api, GraphicsApi::Vulkan);
+        assert!(!ui.tab_reaches(&s, SIZE, item));
     }
 
     #[test]
