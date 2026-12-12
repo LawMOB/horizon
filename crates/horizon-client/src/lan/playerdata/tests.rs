@@ -1249,3 +1249,123 @@ fn a_saved_impulse_context_comes_back_and_an_ended_one_leaves_no_impact_point() 
     );
     assert_eq!(back.loaded_body.unwrap().impulse, ImpulseContext::default());
 }
+
+fn gated_record_saves() -> (Autosaves, mpsc::Sender<()>) {
+    let (send, receive) = mpsc::channel();
+    let (complete, done) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        gate.recv().unwrap();
+        for job in receive {
+            let _ = complete.send(write_job(job));
+        }
+    });
+    let mut saves = Autosaves::default();
+    saves.writer = Some(PlayerWriter { send, done, thread });
+    (saves, release)
+}
+
+#[test]
+fn record_snapshots_do_not_wait_for_a_busy_writer() {
+    let dir = world("async-record-snapshot");
+    let file = dir.join("players/stats/owner.json");
+    let (mut saves, release) = gated_record_saves();
+    let mut live = serde_json::json!({"stats":{"used":{"minecraft:stone":7}}});
+    saves.enqueue_records(vec![(file.clone(), live.clone())]);
+    live["stats"]["used"]["minecraft:stone"] = 99.into();
+    saves.enqueue(&holding(2, "minecraft:diamond", 5), &dir);
+    assert!(saves.completed(false).is_empty());
+    assert!(!saves.writes_finished().unwrap());
+    assert!(!file.exists(), "record IO stays behind the busy writer");
+    assert!(!path(&dir, 2).exists());
+    release.send(()).unwrap();
+    let completed = saves.completed(true);
+    assert!(saves.writes_finished().unwrap());
+    assert_eq!(completed.iter().map(|p| p.uuid).collect::<Vec<_>>(), [2]);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved["stats"]["used"]["minecraft:stone"], 7);
+    let mut loaded = guest();
+    loaded.uuid = 2;
+    assert!(load(&mut loaded, &dir, &Default::default()));
+    assert_eq!(first_item(&loaded), Some(("minecraft:diamond", 5)));
+    drop(saves);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_player_barrier_keeps_newer_logout_records_and_inventory() {
+    use std::time::Duration;
+    let dir = world("async-record-barrier");
+    let stats = dir.join("players/stats/owner.json");
+    let advancement = dir.join("players/advancements/owner.json");
+    let (mut saves, release) = gated_record_saves();
+    saves.enqueue_records(vec![
+        (stats.clone(), serde_json::json!({"mined":1})),
+        (advancement.clone(), serde_json::json!({"done":false})),
+    ]);
+    saves.enqueue(&holding(1, "minecraft:diamond", 5), &dir);
+    let (finished, done) = mpsc::channel();
+    let root = dir.clone();
+    let stats_new = stats.clone();
+    let advancement_new = advancement.clone();
+    let thread = std::thread::spawn(move || {
+        let (completed, saved) = saves.save_after(&holding(1, "minecraft:iron_ingot", 11), &root);
+        assert!(saved);
+        assert_eq!(completed.iter().map(|p| p.uuid).collect::<Vec<_>>(), [1]);
+        assert!(saves.writes_finished().unwrap());
+        crate::save::write_durable(&stats_new, br#"{"mined":9}"#).unwrap();
+        crate::save::write_durable(&advancement_new, br#"{"done":true}"#).unwrap();
+        drop(saves);
+        finished.send(()).unwrap();
+    });
+    assert!(matches!(
+        done.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    thread.join().unwrap();
+    let saved_stats: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(stats).unwrap()).unwrap();
+    let saved_advancement: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(advancement).unwrap()).unwrap();
+    assert_eq!(saved_stats, serde_json::json!({"mined":9}));
+    assert_eq!(saved_advancement, serde_json::json!({"done":true}));
+    let mut loaded = guest();
+    loaded.uuid = 1;
+    assert!(load(&mut loaded, &dir, &Default::default()));
+    assert_eq!(first_item(&loaded), Some(("minecraft:iron_ingot", 11)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_record_writes_keep_old_files_and_drop_drains_later_records() {
+    let dir = world("async-record-error");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("owner.json");
+    let good = dir.join("other.json");
+    crate::save::write_durable(&file, br#"{"mined":1}"#).unwrap();
+    // Creating the atomic replacement must fail before it can touch the old file.
+    let blocked = dir.join("owner.json_new");
+    std::fs::create_dir(&blocked).unwrap();
+    let mut saves = Autosaves::default();
+    saves.enqueue_records(vec![
+        (file.clone(), serde_json::json!({"mined":7})),
+        (good.clone(), serde_json::json!({"kept":true})),
+    ]);
+    assert!(
+        saves.completed(true).is_empty(),
+        "JSON has no player-save receipt"
+    );
+    let error = saves.writes_finished().unwrap_err().to_string();
+    assert!(error.contains("owner.json"));
+    assert_eq!(std::fs::read(&file).unwrap(), br#"{"mined":1}"#);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(good).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"kept":true}));
+    std::fs::remove_dir(blocked).unwrap();
+    saves.enqueue_records(vec![(file.clone(), serde_json::json!({"mined":9}))]);
+    drop(saves);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::json!({"mined":9}));
+    std::fs::remove_dir_all(dir).unwrap();
+}
