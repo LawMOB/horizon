@@ -423,14 +423,44 @@ fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
         .map_err(|e| format!("{} is not saved: {e}", snapshot.file.display()))
 }
 
+enum Write {
+    Player(Snapshot),
+    Records(Vec<(PathBuf, serde_json::Value)>),
+}
+
+fn write_job(job: Write) -> Result<Option<SavedPlayer>, String> {
+    match job {
+        Write::Player(snapshot) => write_snapshot(snapshot).map(Some),
+        Write::Records(records) => {
+            let mut failed = None;
+            for (file, json) in records {
+                let result = serde_json::to_vec_pretty(&json)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        crate::save::write_durable(&file, &bytes).map_err(|e| e.to_string())
+                    });
+                if let Err(error) = result {
+                    failed.get_or_insert_with(|| {
+                        format!("{} is not saved: {error}", file.display())
+                    });
+                }
+            }
+            match failed {
+                Some(error) => Err(error),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
 struct PlayerWriter {
-    send: std::sync::mpsc::Sender<Snapshot>,
-    done: std::sync::mpsc::Receiver<Result<SavedPlayer, String>>,
+    send: std::sync::mpsc::Sender<Write>,
+    done: std::sync::mpsc::Receiver<Result<Option<SavedPlayer>, String>>,
     thread: std::thread::JoinHandle<()>,
 }
 
-/// One FIFO writer for a server's player autosaves. Synchronous logout writes
-/// must follow a barrier, so an older autosave can never replace them later.
+/// One FIFO writer for player autosaves and their statistics/advancement snapshots.
+/// Synchronous logout writes must follow a barrier, so an older autosave can never replace them.
 #[derive(Default)]
 pub struct Autosaves {
     writer: Option<PlayerWriter>,
@@ -441,20 +471,33 @@ pub struct Autosaves {
 
 impl Autosaves {
     pub fn enqueue(&mut self, guest: &Guest, world: &Path) {
-        let snapshot = Snapshot {
+        self.enqueue_job(Write::Player(Snapshot {
             uuid: guest.uuid,
             name: guest.name.clone(),
             file: path(world, guest.uuid),
             tag: player_tag(guest),
-        };
+        }));
+    }
+
+    /// Immutable record values are formatted, atomically replaced and synced by the same
+    /// FIFO as player snapshots. Call completed(true) before a newer synchronous record save.
+    /// These jobs do not emit player-data save receipts.
+    pub fn enqueue_records(&mut self, records: Vec<(PathBuf, serde_json::Value)>) {
+        if !records.is_empty() {
+            self.enqueue_job(Write::Records(records));
+        }
+    }
+
+    fn enqueue_job(&mut self, snapshot: Write) {
         if self.writer.is_none() {
-            let (send, receive) = std::sync::mpsc::channel::<Snapshot>();
+            let (send, receive) = std::sync::mpsc::channel::<Write>();
             let (complete, done) = std::sync::mpsc::channel();
             match std::thread::Builder::new()
                 .name("horizon-player-writer".into())
                 .spawn(move || {
+                    horizon_threads::save_current();
                     for snapshot in receive {
-                        let _ = complete.send(write_snapshot(snapshot));
+                        let _ = complete.send(write_job(snapshot));
                     }
                 }) {
                 Ok(thread) => self.writer = Some(PlayerWriter { send, done, thread }),
@@ -482,8 +525,9 @@ impl Autosaves {
         } else {
             snapshot
         };
-        match write_snapshot(snapshot) {
-            Ok(player) => self.ready.push(player),
+        match write_job(snapshot) {
+            Ok(Some(player)) => self.ready.push(player),
+            Ok(None) => {}
             Err(error) => {
                 log::warn!("Horizon: {error}");
                 self.error = Some(error);
@@ -514,7 +558,8 @@ impl Autosaves {
                 Ok(result) => {
                     self.pending -= 1;
                     match result {
-                        Ok(player) => saved.push(player),
+                        Ok(Some(player)) => saved.push(player),
+                        Ok(None) => {}
                         Err(error) => {
                             log::warn!("Horizon: {error}");
                             self.error = Some(error);
