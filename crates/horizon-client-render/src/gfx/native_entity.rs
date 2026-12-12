@@ -121,7 +121,8 @@ struct horizon_entity_out {
     @location(3) light_color: vec4<f32>,
     @location(4) proj: vec4<f32>,
     @location(5) fog_distance: vec2<f32>,
-    @location(6) overlay_color: vec4<f32>,
+    // As the vanilla output: the texel is constant for the primitive's overlay.
+    @location(6) @interpolate(flat) overlay_color: vec4<f32>,
     @location(7) @interpolate(flat) overlay: u32,
     @location(8) @interpolate(flat) wrap: vec2<f32>,
     @location(9) glint_uv: vec2<f32>,
