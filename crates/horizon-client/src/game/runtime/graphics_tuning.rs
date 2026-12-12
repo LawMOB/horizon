@@ -589,7 +589,8 @@ fn set_profile(g: &mut Graphics, profile: &Profile) -> bool {
 
 /// Called once a normal title-screen renderer has selected an adapter.
 pub(super) fn ready_at_title(resources: &Path, settings: &Settings) {
-    if TUNING.get().is_some()
+    if cfg!(target_os = "ios")
+        || TUNING.get().is_some()
         || !cfg!(feature = "horizon-extras")
         || worker()
         || std::env::var_os("HORIZON_GRAPHICS_API").is_some()
@@ -637,6 +638,17 @@ pub(super) fn title_redraw() -> Option<(bool, Instant)> {
 }
 
 pub(super) fn view(settings: &Settings) -> Option<Arc<BenchmarkView>> {
+    if cfg!(target_os = "ios") {
+        // Desktop trials require spawning another executable. iOS denies that;
+        // keep the page informative without creating failed trial journals.
+        static VIEW: OnceLock<Arc<BenchmarkView>> = OnceLock::new();
+        return Some(Arc::clone(VIEW.get_or_init(|| {
+            Arc::new(BenchmarkView {
+                status: "horizon.graphics.benchmark.ios_unavailable",
+                ..BenchmarkView::default()
+            })
+        })));
+    }
     let mut tuning = TUNING.get()?.lock().unwrap();
     let g = &settings.horizon;
     let p = &tuning.current;
@@ -733,6 +745,9 @@ pub(super) fn action(action: BenchmarkAction, settings: &mut Settings) -> bool {
 }
 
 fn start(tuning: &mut Tuning, mode: Option<Mode>) {
+    if cfg!(target_os = "ios") {
+        return;
+    }
     let setup = (|| {
         let journal = Journal::lock(&tuning.dir, &tuning.identity)?;
         let current = match Journal::load(&tuning.dir, &tuning.identity) {
