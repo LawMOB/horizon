@@ -1,0 +1,22 @@
+{
+  "key.categories.horizon_stretched_resolution": "Stretched Resolution",
+  "key.horizon_stretched_resolution.open": "Open stretched resolution settings",
+  "gui.horizon_stretched_resolution.title": "Stretched Resolution",
+  "gui.horizon_stretched_resolution.close": "Close",
+  "gui.horizon_stretched_resolution.enabled": "Stretch: On",
+  "gui.horizon_stretched_resolution.disabled": "Stretch: Off",
+  "gui.horizon_stretched_resolution.presets": "Aspect presets",
+  "gui.horizon_stretched_resolution.native": "Native",
+  "gui.horizon_stretched_resolution.width": "Width",
+  "gui.horizon_stretched_resolution.height": "Height",
+  "gui.horizon_stretched_resolution.hint": "World and GUI stretch; touch controls stay native.",
+  "gui.horizon_stretched_resolution.apply": "Apply",
+  "gui.horizon_stretched_resolution.reset": "Reset",
+  "gui.horizon_stretched_resolution.saved": "Saved",
+  "gui.horizon_stretched_resolution.error_numbers": "Enter whole numbers for width and height.",
+  "gui.horizon_stretched_resolution.error_dimensions": "Width and height must be 1 to 16384.",
+  "gui.horizon_stretched_resolution.error_ratio": "Aspect ratio must be between 1:2 and 4:1.",
+  "gui.horizon_stretched_resolution.error_load": "Settings could not be loaded; using Native.",
+  "gui.horizon_stretched_resolution.error_save": "Could not save. Previous settings are still active.",
+  "gui.horizon_stretched_resolution.error_reload": "Invalid settings file; previous settings remain active."
+}
