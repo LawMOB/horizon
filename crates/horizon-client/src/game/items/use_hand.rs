@@ -6,6 +6,7 @@ impl Game<'_> {
     /// transform), so play it locally on the server and forward it to the
     /// other guests on Blocks without leaving it in the broadcast capture.
     pub(super) fn play_block_use_sound(&mut self, sound: &str, at: [f64; 3], pitch: f32) {
+        let _sound = horizon_client::spans::guard("use_sound");
         let blocks = mod_api::SoundSource::Blocks;
         if self.lan_acting.is_some() {
             self.audio.play_unshared(sound, Some(at), 1.0, pitch);
@@ -87,18 +88,21 @@ impl Game<'_> {
             && let Some(hit) = block_hit
         {
             let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-            let mut block_answer =
-                self.use_item_on_block(hit, self.hand, held.as_ref(), mod_api::UsePhase::Block);
+            let mut block_answer = horizon_client::spans::time("use_block_hook", || {
+                self.use_item_on_block(hit, self.hand, held.as_ref(), mod_api::UsePhase::Block)
+            });
             if block_answer.is_none()
                 && mod_api::__private::has_part_hook(mod_api::HookId::UseItemOn)
                 && api_values::block_state::block_listens(mod_api::HookId::UseItemOn, state)
                 && let Ok(snapshot) = held.try_into_api()
             {
+                let _part = horizon_client::spans::guard("use_part_hook");
                 let click = self.block_click(hit, self.hand, snapshot.as_ref());
                 self.native_use_item_on(state, &click, &mut block_answer);
             }
             let mut chains_sign = false;
             if block_answer.is_none() {
+                let _handlers = horizon_client::spans::guard("use_handlers");
                 // TntBlock.useItemOn belongs to the block phase, before
                 // ItemStack.useOn's adventure can_place_on gate. It reads the
                 // hand as the block phase's listeners left it, as
@@ -181,6 +185,7 @@ impl Game<'_> {
             // either hand; only the main hand follows its TRY_WITH_EMPTY_HAND
             // with `useWithoutItem`.
             if !anchor_passed && !chains_sign {
+                let behavior = horizon_client::spans::guard("use_behavior");
                 let face = match hit.face {
                     [0, 1, 0] => Direction::Up,
                     [0, -1, 0] => Direction::Down,
@@ -262,7 +267,9 @@ impl Game<'_> {
                 } else {
                     (InteractionResult::Pass, UseBranch::ItemOn)
                 };
-                self.process_level_events()?;
+                drop(behavior);
+                horizon_client::spans::time("use_level_events", || self.process_level_events())?;
+                let _effects = horizon_client::spans::guard("use_effects");
                 // CakeBlock.useItemOn: the candle is used up and counted.
                 if block_answer.is_none()
                     && adds_candle
