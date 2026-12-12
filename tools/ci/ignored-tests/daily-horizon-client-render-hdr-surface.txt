@@ -1,0 +1,2 @@
+# Common terrain/entity HDR writer versus the original gamma decode/encode path.
+horizon-client-render gfx::hdr::written_tests::hdr_surface_fast_path_matches_original_light_and_coverage lib daily slow
