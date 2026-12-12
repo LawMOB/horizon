@@ -1901,6 +1901,7 @@ pub struct Renderer {
     /// A panorama capture in progress (`cube_capture`).
     cube: cube_capture::Job,
     entity_pipeline: wgpu::RenderPipeline,
+    model_entity_pipeline: wgpu::RenderPipeline,
     static_entity_pipeline: wgpu::RenderPipeline,
     static_entity_group: wgpu::BindGroup,
     static_entity_transform: wgpu::Buffer,
@@ -4371,6 +4372,20 @@ impl Renderer {
             slope_scale: 0.0,
             clamp: 0.0,
         };
+        // Ordinary models retain the same depth, blend and cutout behavior,
+        // with no unused portal, glint or sprite-wrap varyings.
+        let model_entity_pipeline = entity_pipeline_with(EntityPipelineOptions {
+            label: "Entity models",
+            cull_mode: None,
+            depth_write: true,
+            compare: wgpu::CompareFunction::GreaterEqual,
+            bias: entity_bias,
+            blend: alpha_blend,
+            clouds: false,
+            vertex: "vs_entity_model",
+            fragment: "fs_entity_model",
+            write_mask: wgpu::ColorWrites::ALL,
+        });
         let entity_pipeline = entity_pipeline(
             "Entities",
             None,
@@ -5217,6 +5232,7 @@ impl Renderer {
             world_view_side: max_side,
             cube: Default::default(),
             entity_pipeline,
+            model_entity_pipeline,
             static_entity_pipeline,
             weather,
             crumbling_pipeline,
@@ -8303,7 +8319,7 @@ impl Renderer {
         self.asked_world_views(taa_frustum(views.cull().view_proj(bob), size))
     }
     fn screen_view(&self, fov_degrees: f32, yaw: f32, pitch: f32, far: f32) -> View {
-        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let aspect = crate::viewport::aspect(self.config.width as f32 / self.config.height.max(1) as f32);
         View::screen(yaw, pitch, fov_degrees, aspect, far)
     }
     /// The vanilla formula's lightmap (`lightmap.fsh`), per (block, sky) level: the texture when
@@ -9345,10 +9361,18 @@ impl Renderer {
         laps.lap("r_targets");
         // GameRenderer.render3dHud: the hand's projection at hudFov, with the
         // bob in its pose rather than the projection (same product).
+        let hand_height = self.config.height.max(1) as f32;
+        let native_aspect = self.config.width as f32 / hand_height;
+        let hand_aspect = crate::viewport::aspect(native_aspect);
+        let hand_width = if hand_aspect == native_aspect {
+            self.config.width as f32
+        } else {
+            hand_aspect * hand_height
+        };
         let hand_projection = Mat4::from_cols_array(&crate::camera::hand_projection(
             frame.hand_fov_degrees,
-            self.config.width as f32,
-            self.config.height.max(1) as f32,
+            hand_width,
+            hand_height,
             frame.depth_far,
         ));
         let hand_view_proj = hand_projection * frame.bob * view;
@@ -12489,6 +12513,26 @@ impl Renderer {
             // are Horizon's own pipeline throughout, which writes the colour alone.
             let entity_surface = entity_stage.and_then(|e| e.surface);
             let prepared = !self.prepared_draws.is_empty();
+            // Special/custom/prepared draws retain their own shader. A whole
+            // ordinary draw may omit inputs only when every CPU and posed
+            // vertex uses the ordinary model equations; nothing is reordered.
+            let model_pipeline = if entity_stage.is_none()
+                && !pack_entities
+                && !pack_skin
+                && !prepared
+                && self.core_models.is_none()
+                && self.entity_batch.model_only
+                && (posed == 0
+                    || skin.is_some_and(|s| {
+                        s.jobs.iter().all(|job| {
+                            job.count == 0 || entity_batch::model_overlay(job.overlay)
+                        })
+                    }))
+            {
+                &self.model_entity_pipeline
+            } else {
+                &self.entity_pipeline
+            };
             if let Some(target) = entity_surface {
                 drop(pass);
                 pass = terrain_pass(&mut encoder, target, surface.is_none());
@@ -12531,7 +12575,7 @@ impl Renderer {
                 external::set_entity_pipeline(
                     &mut pass,
                     entity_stage.filter(|e| !prepared || e.surface.is_none()),
-                    &self.entity_pipeline,
+                    model_pipeline,
                     false,
                 );
                 pass.set_bind_group(0, &self.entity_group, &[]);
