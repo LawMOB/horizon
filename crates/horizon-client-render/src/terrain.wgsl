@@ -239,6 +239,30 @@ struct TerrainWire {
     // `layer`, `emission`, `fade` and `emissive_layer`.
     @location(4) @interpolate(flat) e: vec4<u32>,
 }
+struct CutoutWire {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    @location(1) uv_fog: vec4<f32>,
+    @location(2) visibility: f32,
+    @location(3) @interpolate(flat) material: vec3<u32>,
+}
+fn to_cutout_wire(out: TerrainOut) -> CutoutWire {
+    return CutoutWire(out.clip, out.color, vec4(out.uv, out.spherical, out.cylindrical),
+        out.visibility, vec3(out.layer, out.emission, out.emissive_layer));
+}
+fn from_cutout_wire(wire: CutoutWire) -> TerrainOut {
+    var out: TerrainOut;
+    out.clip = wire.clip;
+    out.color = wire.color;
+    out.uv = wire.uv_fog.xy;
+    out.spherical = wire.uv_fog.z;
+    out.cylindrical = wire.uv_fog.w;
+    out.visibility = wire.visibility;
+    out.layer = wire.material.x;
+    out.emission = wire.material.y;
+    out.emissive_layer = wire.material.z;
+    return out;
+}
 fn to_wire(o: TerrainOut) -> TerrainWire {
     var w: TerrainWire;
     w.clip = o.clip;
@@ -437,6 +461,15 @@ fn left_out() -> TerrainOut {
     @location(5) origin: vec4<f32>) -> TerrainWire {
     if opaque_quad(layer, origin.w) { return to_wire(left_out()); }
     return to_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+        origin.w));
+}
+
+@vertex fn vs_terrain_cutout_still(
+    @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+    @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
+    @location(5) origin: vec4<f32>) -> CutoutWire {
+    if opaque_quad(layer, origin.w) { return to_cutout_wire(left_out()); }
+    return to_cutout_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
         origin.w));
 }
 @vertex fn vs_terrain_flat_opaque(
@@ -659,6 +692,13 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
     if opaque_quad(corner_layer(s.c), origin.w) { return to_wire(left_out()); }
     return to_wire(corner_vertex(s.c, origin));
 }
+
+@vertex fn vs_section_cutout_still(@builtin(vertex_index) vertex: u32,
+    @location(5) origin: vec4<f32>) -> CutoutWire {
+    let s = section_corner(vertex);
+    if opaque_quad(corner_layer(s.c), origin.w) { return to_cutout_wire(left_out()); }
+    return to_cutout_wire(corner_vertex(s.c, origin));
+}
 @vertex fn vs_section_flat(@builtin(vertex_index) vertex: u32) -> TerrainWire {
     let s = section_corner(vertex);
     let origin = slot_origins[block_slots[s.slot >> 6u]];
@@ -675,6 +715,13 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
     let origin = slot_origins[block_slots[s.slot >> 6u]];
     if opaque_quad(corner_layer(s.c), origin.w) { return to_wire(left_out()); }
     return to_wire(corner_vertex(s.c, origin));
+}
+
+@vertex fn vs_section_flat_cutout_still(@builtin(vertex_index) vertex: u32) -> CutoutWire {
+    let s = section_corner(vertex);
+    let origin = slot_origins[block_slots[s.slot >> 6u]];
+    if opaque_quad(corner_layer(s.c), origin.w) { return to_cutout_wire(left_out()); }
+    return to_cutout_wire(corner_vertex(s.c, origin));
 }
 fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
@@ -727,6 +774,16 @@ fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
     let f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+}
+@fragment fn fs_cutout_still(wire: CutoutWire) -> @location(0) vec4<f32> {
+    let in = from_cutout_wire(wire);
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
+    let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
+    var color = texel * in.color;
+    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
+    if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    return solid_finish(in, texel, color, du, dv);
 }
 @fragment fn fs_solid(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
