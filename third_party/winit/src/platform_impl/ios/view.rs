@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
-use objc2_foundation::{CGFloat, CGPoint, CGRect, MainThreadMarker, NSObject, NSSet, NSString};
+use objc2::{class, declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2_foundation::{CGFloat, CGPoint, CGRect, MainThreadMarker, NSArray, NSObject, NSSet, NSString};
 use objc2_ui_kit::{
     UICoordinateSpace, UIDevice, UIEvent, UIForceTouchCapability, UIGestureRecognizer,
     UIGestureRecognizerDelegate, UIGestureRecognizerState, UIHoverGestureRecognizer, UIKeyInput,
@@ -59,14 +59,19 @@ declare_class!(
         #[method(drawRect:)]
         fn draw_rect(&self, rect: CGRect) {
             let mtm = MainThreadMarker::new().unwrap();
-            let window = self.window().unwrap();
-            app_state::handle_nonuser_event(
-                mtm,
-                EventWrapper::StaticEvent(Event::WindowEvent {
-                    window_id: RootWindowId(window.id()),
-                    event: WindowEvent::RedrawRequested,
-                }),
-            );
+            // GPU surfaces are redrawn from the explicit queue, before UIKit's
+            // drawing observer. A resize/invalidation may still call drawRect:
+            // do not draw the same Metal window a second time in that turn.
+            if !self.gpu_backed() {
+                let window = self.window().unwrap();
+                app_state::handle_nonuser_event(
+                    mtm,
+                    EventWrapper::StaticEvent(Event::WindowEvent {
+                        window_id: RootWindowId(window.id()),
+                        event: WindowEvent::RedrawRequested,
+                    }),
+                );
+            }
             let _: () = unsafe { msg_send![super(self), drawRect: rect] };
         }
 
@@ -409,6 +414,25 @@ declare_class!(
 );
 
 impl WinitView {
+    // wgpu can attach its CAMetalLayer after Window::new. UIView is not a
+    // CALayer: testing the view against layer classes always missed that case.
+    pub(crate) fn gpu_backed(&self) -> bool {
+        // SAFETY: UIView.layer is a non-null CALayer (an NSObject); its optional
+        // sublayers array contains CALayers too. Retains cover every selector call.
+        let layer: Retained<NSObject> = unsafe { msg_send_id![self, layer] };
+        let is_gpu = |layer: &NSObject| {
+            layer.isKindOfClass(class!(CAMetalLayer)) || layer.isKindOfClass(class!(CAEAGLLayer))
+        };
+        if is_gpu(&layer) {
+            return true;
+        }
+        let sublayers: Option<Retained<NSArray<NSObject>>> =
+            unsafe { msg_send_id![&*layer, sublayers] };
+        // raw-window-metal installs its surface layer directly under the view's
+        // backing layer. A regular software UIView keeps setNeedsDisplay/drawRect.
+        sublayers.is_some_and(|layers| layers.iter().any(|layer| is_gpu(&layer)))
+    }
+
     pub(crate) fn new(
         mtm: MainThreadMarker,
         window_attributes: &WindowAttributes,
