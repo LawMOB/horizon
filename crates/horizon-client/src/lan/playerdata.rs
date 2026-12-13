@@ -425,7 +425,7 @@ fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
 
 pub(crate) enum RecordSnapshot {
     Json(PathBuf, serde_json::Value),
-    Stats(PathBuf, horizon_gameplay::stats::SaveSnapshot),
+    DeferredJson(PathBuf, Box<dyn FnOnce() -> serde_json::Value + Send>),
     Advancements(PathBuf, crate::advancements::Progress, Arc<crate::advancements::Tree>),
 }
 
@@ -445,7 +445,7 @@ fn write_json(file: &Path, json: &serde_json::Value) -> Result<(), String> {
 fn write_record(record: RecordSnapshot) -> Result<(), String> {
     match record {
         RecordSnapshot::Json(file, json) => write_json(&file, &json),
-        RecordSnapshot::Stats(file, snapshot) => write_json(&file, &snapshot.to_json()),
+        RecordSnapshot::DeferredJson(file, encode) => write_json(&file, &encode()),
         RecordSnapshot::Advancements(file, progress, tree) => write_json(
             &file,
             &progress.to_json(&tree, horizon_world::DATA_VERSION),
