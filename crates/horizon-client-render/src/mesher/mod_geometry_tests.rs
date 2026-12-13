@@ -258,6 +258,7 @@ impl World {
             blend_radius: 0,
             smooth_lighting: false,
             cutout_leaves: true,
+            no_block_shading: false,
             opaque_ice: false,
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
