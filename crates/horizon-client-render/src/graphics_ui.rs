@@ -113,6 +113,8 @@ pub enum H {
     ParticleCulling,
     LeafCulling,
     OpaqueIce,
+    NoBlockShading,
+    NoEntityShading,
     CacheShulkerBoxes,
     CacheSigns,
     CacheDecoratedPots,
@@ -347,6 +349,21 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         v(Opt::ChunkFade, None, "Fades newly loaded chunks in."),
                         e(crate::extras::Item::DynamicLights, Low),
                         e(crate::extras::Item::Fullbright, None),
+                    ],
+                ),
+                (
+                    "Block & Entity Shading",
+                    vec![
+                        h(
+                            H::NoBlockShading,
+                            Low,
+                            "Disables directional face shading and smooth ambient occlusion on blocks. Light levels, tint and emissive light stay active.",
+                        ),
+                        h(
+                            H::NoEntityShading,
+                            Low,
+                            "Disables normal-based directional shading on entities. Light levels and emissive overlays stay active.",
+                        ),
                     ],
                 ),
                 (
@@ -946,6 +963,8 @@ impl H {
             H::ParticleCulling => labelled("Particle Culling", g.particle_culling.label()),
             H::LeafCulling => labelled("Leaf Culling", g.leaf_culling.label()),
             H::OpaqueIce => labelled("Opaque Ice", on_off(g.opaque_ice)),
+            H::NoBlockShading => labelled("No Block Shading", on_off(g.no_block_shading)),
+            H::NoEntityShading => labelled("No Entity Shading", on_off(g.no_entity_shading)),
             H::ParallelTick => labelled("Parallel Tick", g.parallel_tick.label()),
             H::CacheShulkerBoxes => labelled("Shulker Boxes", on_off(g.cache_shulker_boxes)),
             H::CacheSigns => labelled("Signs", on_off(g.cache_signs)),
@@ -1120,6 +1139,8 @@ impl H {
                 g.leaf_culling = step(&LeafCullingMode::ALL, g.leaf_culling, back);
             }
             H::OpaqueIce => g.opaque_ice = !g.opaque_ice,
+            H::NoBlockShading => g.no_block_shading = !g.no_block_shading,
+            H::NoEntityShading => g.no_entity_shading = !g.no_entity_shading,
             H::ParallelTick => {
                 g.parallel_tick = step(&ParallelTickMode::ALL, g.parallel_tick, back)
             }
@@ -1317,6 +1338,8 @@ impl Item {
         Some(match self {
             Item::Horizon(H::CaveCulling) => g.cave_culling,
             Item::Horizon(H::OpaqueIce) => g.opaque_ice,
+            Item::Horizon(H::NoBlockShading) => g.no_block_shading,
+            Item::Horizon(H::NoEntityShading) => g.no_entity_shading,
             Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
             Item::Horizon(H::CacheSigns) => g.cache_signs,
             Item::Horizon(H::CacheDecoratedPots) => g.cache_decorated_pots,
@@ -2801,6 +2824,46 @@ mod tests {
             .unwrap();
         assert_eq!(group.0, Page::Performance);
         assert!(group.1.iter().any(|r| r.item == item));
+    }
+
+    #[test]
+    fn no_shading_switches_do_not_change_cutout_leaves() {
+        let mut settings = Settings::default();
+        assert!(settings.cutout_leaves);
+        let items = [
+            Item::Horizon(H::NoBlockShading),
+            Item::Horizon(H::NoEntityShading),
+        ];
+        for item in items {
+            assert_eq!(item.switch(&settings), Some(false));
+            item.cycle(&mut settings, false, FB, &NONE);
+            assert_eq!(item.switch(&settings), Some(true));
+            assert!(settings.cutout_leaves);
+            let saved = crate::graphics::Graphics::parse(&settings.horizon.serialize());
+            match item {
+                Item::Horizon(H::NoBlockShading) => assert!(saved.no_block_shading),
+                Item::Horizon(H::NoEntityShading) => assert!(saved.no_entity_shading),
+                _ => unreachable!(),
+            }
+        }
+
+        let group = rows()
+            .into_iter()
+            .find(|(page, groups)| {
+                *page == Page::Quality
+                    && groups
+                        .iter()
+                        .any(|(name, _)| *name == "Block & Entity Shading")
+            })
+            .unwrap();
+        let shading = group
+            .1
+            .iter()
+            .find(|(name, _)| *name == "Block & Entity Shading")
+            .unwrap();
+        for item in items {
+            assert!(shading.1.iter().any(|setting| setting.item == item));
+        }
     }
 
     #[test]
