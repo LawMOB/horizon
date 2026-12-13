@@ -164,6 +164,17 @@ fn dithered(e: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
     return e + noise * min(min(e, 1.0 - e), vec3(1.0 / 1023.0));
 }
 
+fn display_pq(nits: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
+    var signal = pq(nits);
+    if params.black > 0.0 {
+        signal = lift_black(signal);
+    }
+    if pq_dither {
+        signal = dithered(signal, pixel);
+    }
+    return vec4(signal, 1.0);
+}
+
 // Light in units of paper white at the pixel `pos`, as the swapchain takes it: HDR10 or scRGB,
 // the black level lifted.
 fn display(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
@@ -172,13 +183,8 @@ fn display(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
         return display_boosted(light, pos);
     }
     let scrgb = light * params.paper;
-    if params.pq > 0.5 {
-        let e = pq(BT709_TO_BT2020 * scrgb * 80.0);
-        let lifted = select(e, lift_black(e), params.black > 0.0);
-        if pq_dither {
-            return vec4(dithered(lifted, pos.xy), 1.0);
-        }
-        return vec4(lifted, 1.0);
+    if pq_dither || params.pq > 0.5 {
+        return display_pq(BT709_TO_BT2020 * scrgb * 80.0, pos.xy);
     }
     if params.black > 0.0 {
         let lifted = pq_nits(lift_black(pq(BT709_TO_BT2020 * scrgb * 80.0)));
@@ -192,15 +198,13 @@ fn display(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
 // axes, where they go negative past BT.709's gamut, as scRGB allows.
 fn display_boosted(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
     let nits = params.gamut * (light * params.paper) * 80.0;
-    if params.pq > 0.5 {
-        let e = pq(nits);
-        let lifted = select(e, lift_black(e), params.black > 0.0);
-        if pq_dither {
-            return vec4(dithered(lifted, pos.xy), 1.0);
-        }
-        return vec4(lifted, 1.0);
+    if pq_dither || params.pq > 0.5 {
+        return display_pq(nits, pos.xy);
     }
-    let lifted = select(nits, pq_nits(lift_black(pq(nits))), params.black > 0.0);
+    var lifted = nits;
+    if params.black > 0.0 {
+        lifted = pq_nits(lift_black(pq(nits)));
+    }
     return vec4(BT2020_TO_BT709 * lifted / 80.0 * params.scrgb_gain, 1.0);
 }
 
@@ -223,7 +227,7 @@ fn display_boosted(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
 // `params.look`, so the peak stays a value the shader compiler meets at run time. As a bare
 // constant DX12's compiler folds it into PQ's constants, and a display below the scene's peak
 // rounds a few pixels a step apart.
-@fragment fn fs_tonemap(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+fn tone_mapped(pos: vec4<f32>) -> vec4<f32> {
     let g = textureLoad(world, vec2<i32>(pos.xy), 0).rgb;
     if params.look == 0.0 && params.peak <= 1.0 {
         return vec4(min(g, vec3(1.0)), 1.0);
@@ -231,6 +235,21 @@ fn display_boosted(light: vec3<f32>, pos: vec4<f32>) -> vec4<f32> {
     let top = pow(max(max(g.r, max(g.g, g.b)), 0.0), 2.2);
     let s = hdr_tone_scale(top, params.look * HDR_SCENE_PEAK, params.peak, params.paper * 80.0);
     return vec4(select(g * pow(s, 1.0 / 2.2), g, s == 1.0), 1.0);
+}
+
+@fragment fn fs_tonemap(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return tone_mapped(pos);
+}
+
+struct ToneAndBackdrop {
+    @location(0) mapped: vec4<f32>,
+    @location(1) background: vec4<f32>,
+};
+
+@fragment fn fs_tonemap_keep(@builtin(position) pos: vec4<f32>) -> ToneAndBackdrop {
+    let mapped = tone_mapped(pos);
+    let stored = quantizeToF16(mapped.rgb);
+    return ToneAndBackdrop(mapped, vec4(clamp(stored, vec3(0.0), vec3(1.0)), 0.0));
 }
 
 // Hdr::hud_backdrop: the world clipped to white with alpha 0, the frame as the HUD finds it
