@@ -1253,6 +1253,10 @@ struct Game<'a> {
     /// `SpectatorGui`: the menu a spectator opens with the hotbar keys.
     spectator_gui: horizon_client::spectator_menu::SpectatorGui,
     previous: Instant,
+    #[cfg(target_os = "ios")]
+    redraw_requested: Option<horizon_client::spans::Laps>,
+    #[cfg(target_os = "ios")]
+    redraw_finished: Option<horizon_client::spans::Laps>,
     /// FramerateLimitTracker.latestInputTime.
     last_input: Instant,
     /// Controllers (Horizon's own).
@@ -9315,9 +9319,11 @@ impl Game<'_> {
         // Fog hooks may clear particles too. They must run before the final clear
         // boundary, not while constructing Frame after geometry has been extracted.
         let fog = self.frame_fog(camera, &sky, biome, water_fog);
+        let particle_start = entities.len();
         if !title {
             self.client_particle_geometry(camera, alpha, fov_degrees, &mut entities);
         }
+        let particle_vertices = particle_start..entities.len();
         let mut world_geometry = self.world_geometry.take().expect("view storage");
         self.fill_world_geometry(
             title,
@@ -9512,6 +9518,7 @@ impl Game<'_> {
                     self.gpu_pass_detail,
                 );
                 self.native_shaders.hand_over(renderer);
+                renderer.stage_particle_vertices(particle_vertices);
                 renderer.stage_prepared_draws(&prepared_draws);
                 consume(renderer, &frame)
             }
@@ -10993,6 +11000,10 @@ impl Game<'_> {
                     self.mapped_key_event(key, event.state == ElementState::Pressed, event.repeat)?;
                 }
                 WindowEvent::RedrawRequested => {
+                    #[cfg(target_os = "ios")]
+                    if let Some(mut wait) = self.redraw_requested.take() {
+                        wait.lap("ios_redraw_wait");
+                    }
                     horizon_client::spans::time("recover_device", || self.recover_device())?;
                     self.observe_fullscreen();
                     self.sync_ime();
@@ -11274,6 +11285,10 @@ impl Game<'_> {
                             event_loop.exit();
                         }
                     }
+                    #[cfg(target_os = "ios")]
+                    if rendered && self.focused && horizon_client::spans::recording_here() {
+                        self.redraw_finished = Some(horizon_client::spans::laps());
+                    }
                 }
                 _ => {}
             }
@@ -11543,6 +11558,10 @@ impl<'a> Game<'a> {
             started: now,
             spectator_gui: Default::default(),
             previous: now,
+            #[cfg(target_os = "ios")]
+            redraw_requested: None,
+            #[cfg(target_os = "ios")]
+            redraw_finished: None,
             last_input: now,
             pad: Default::default(),
             input_source: play_input::input_source(role),
