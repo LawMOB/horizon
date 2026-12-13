@@ -19,6 +19,12 @@ use super::native_entity::EntityRuns;
 use super::upload::Uploads;
 use crate::mesher::Vertex;
 
+impl super::Renderer {
+    pub fn can_clip_skin_parts(&self) -> bool {
+        self.core_models.is_none() && self.pack_post.is_none() && self.executor.is_none()
+    }
+}
+
 /// A model vertex: position / 16, model UV, the face's normal as an axis (0..2
 /// = +x, +y, +z; 3..5 = -x, -y, -z), the part's index in its model.
 #[repr(C)]
