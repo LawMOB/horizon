@@ -203,6 +203,17 @@ pub(super) struct EntityBatch {
 }
 
 impl EntityBatch {
+    pub(super) fn ordinary_quads(&self, vertices: std::ops::Range<usize>) -> std::ops::Range<u32> {
+        let before = |end: usize| -> u32 {
+            self.runs[0]
+                .iter()
+                .take_while(|&&(first, _)| first < end / 4)
+                .map(|&(first, count)| count.min(end / 4 - first) as u32)
+                .sum()
+        };
+        before(vertices.start)..before(vertices.end)
+    }
+
     /// After `update`: the ray-only quads, then the quads only a native pack's shadow pass draws,
     /// at the buffer's end (it draws them from there).
     pub(super) fn append_shadow_only(&mut self, shadow_only: &[Vertex]) {
@@ -420,6 +431,18 @@ fn ordinary_vertices_before(vertices: &[Vertex], cut: u32, oit: bool) -> u32 {
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn ordinary_particle_range_skips_other_materials_and_stops_before_mod_geometry() {
+        let mut stream = geometry(6, false);
+        stream[0].layer = SHADOW_OVERLAY;
+        stream[12].layer = TRANSLUCENT_PARTICLE_OVERLAY;
+        let mut batch = EntityBatch::default();
+        batch.update(&stream, &[], &[], &[], false);
+        assert_eq!(batch.ordinary_quads(8..20), 1..3);
+        assert_eq!(batch.ordinary_quads(12..16), 2..2);
+        assert_eq!(batch.ordinary_quads(0..24), 0..4);
+    }
 
     #[test]
     fn ordinary_cuts_skip_shadows_and_text() {
