@@ -25,6 +25,10 @@ pub struct GpuBlock {
 }
 
 impl Renderer {
+    pub fn staging_bytes(&self) -> [u64; 2] {
+        [self.section_uploads.bytes(), self.uploads.bytes()]
+    }
+
     /// Sections with GPU buffers, for soak tests watching residency.
     pub fn resident_sections(&self) -> usize {
         self.sections.len()
