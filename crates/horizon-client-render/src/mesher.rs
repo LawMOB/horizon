@@ -28,7 +28,7 @@ use crate::{
     blocks::{BlockFacts, RenderShape},
     chunk::{Chunk, MIN_Y},
     graphics::LeafCullingMode,
-    models::catalog::{BakedFace, CullFlags},
+    models::catalog::{BakedFace, CullFlags, QuadShape},
 };
 use horizon_assets::model::Direction as ModelDirection;
 use horizon_core::{biome::BiomeZoom, geometry::Direction, position::BlockPos};
@@ -1015,6 +1015,11 @@ pub struct MeshFacts {
 }
 pub struct MeshTables {
     info: Vec<Info>,
+    /// Faces present in every resolved leaf model alternative, by state. Extra model geometry is
+    /// preserved; leaf-face culling only drops a classified full-block quad on a guaranteed face.
+    leaf_face_masks: Vec<u8>,
+    /// States whose every resolved leaf alternative is exactly a six-face cube.
+    leaf_full_cubes: Vec<bool>,
     /// `Info::solid` by state, packed apart: the opacity mask of a section
     /// reads 8,000 states, and a few bytes each stay in cache where `Info`
     /// does not.
@@ -1213,6 +1218,8 @@ impl MeshTables {
         }
         let mut covers = std::collections::HashMap::new();
         let mut info = Vec::with_capacity(facts.states.len());
+        let mut leaf_face_masks = Vec::with_capacity(facts.states.len());
+        let mut leaf_full_cubes = Vec::with_capacity(facts.states.len());
         for (id, s) in facts.states.iter().enumerate() {
             let state = assets
                 .registry
@@ -1221,6 +1228,14 @@ impl MeshTables {
             let props = &state.properties;
             let prop = |k: &str| -> u8 { props.get(k).and_then(|v| v.parse().ok()).unwrap_or(0) };
             let name = s.name.strip_prefix("minecraft:").unwrap_or(&s.name);
+            let leaves = s.has_class("LeavesBlock");
+            let (leaf_face_mask, leaf_full_cube) = if leaves {
+                leaf_culling::leaf_geometry_masks(&render.model_catalog, BlockStateId(id as u32))
+            } else {
+                (0, false)
+            };
+            leaf_face_masks.push(leaf_face_mask);
+            leaf_full_cubes.push(leaf_full_cube);
             // BlockColors.createDefault: tint sources by block.
             let (tints, tint_count) = match name {
                 "large_fern" | "tall_grass" => {
@@ -1306,7 +1321,7 @@ impl MeshTables {
                 offset,
                 legacy_solid: s.legacy_solid,
                 overlay: s.has_class("HalfTransparentBlock") || s.has_class("LeavesBlock"),
-                leaves: s.has_class("LeavesBlock"),
+                leaves,
                 pane: s.has_class("IronBarsBlock") && name.ends_with("glass_pane"),
                 opaque_cube: leaf_culling::opaque_cube(
                     s.render_shape,
@@ -1323,6 +1338,8 @@ impl MeshTables {
             });
         }
         let mut tables = Self {
+            leaf_face_masks,
+            leaf_full_cubes,
             solid: info.iter().map(|i| i.solid).collect(),
             full_faces: info
                 .iter()
@@ -2487,6 +2504,8 @@ pub struct Mesher<'a> {
     pub blend_radius: i32,
     /// The `ao` option: smooth lighting for models that allow it.
     pub smooth_lighting: bool,
+    /// Disable cardinal block-face shading and smooth ambient occlusion.
+    pub no_block_shading: bool,
     /// The `cutoutLeaves` option (fancy graphics); off makes leaves opaque.
     pub cutout_leaves: bool,
     /// The `opaqueIce` option: regular ice draws opaque in the solid pass.
@@ -2503,6 +2522,7 @@ pub struct Mesher<'a> {
     /// no part subscribes.
     pub part_tables: &'a part_tables::PartTables,
 }
+
 impl Mesher<'_> {
     /// `region[dz][dx]` are the chunks around the meshed column (centre 1,1).
     #[horizon_mod_api_macros::replaceable]
@@ -2637,6 +2657,8 @@ impl Mesher<'_> {
         )
         .with_colormaps(self.tables);
         let info = &self.tables.info;
+        let leaf_face_masks = &self.tables.leaf_face_masks;
+        let leaf_full_cubes = &self.tables.leaf_full_cubes;
         let full_faces = &self.tables.full_faces;
         let catalog = &self.render.model_catalog;
         let better_grass = self.render.better_grass.as_ref().and_then(|rules| {
@@ -2749,25 +2771,9 @@ impl Mesher<'_> {
                             // between two opaque blocks.
                             let opaque_ice =
                                 self.opaque_ice && state.opaque_ice && other.opaque_ice;
-                            let culled_leaf = match self.leaf_culling {
-                                LeafCullingMode::Hollow | LeafCullingMode::Hidden => {
-                                    state.leaves
-                                        && other.leaves
-                                        && leaf_culling::in_section(x + dx, y + dy, z + dz)
-                                        && (self.leaf_culling == LeafCullingMode::Hollow
-                                            || leaf_culling::backed(
-                                                pad,
-                                                info,
-                                                region,
-                                                base_y,
-                                                [x + 2 * dx, y + 2 * dy, z + 2 * dz],
-                                            ))
-                                }
-                                _ => false,
-                            };
                             let hidden_interior = merge_interior
                                 && leaf.shares_opaque_face(x, y, z, [x + dx, y + dy, z + dz]);
-                            if opaque_leaves || opaque_ice || culled_leaf || hidden_interior {
+                            if opaque_leaves || opaque_ice || hidden_interior {
                                 continue;
                             }
                             let show = (state.leaves && state.face[d as usize] == 0)
@@ -2803,6 +2809,7 @@ impl Mesher<'_> {
                         None => [x as f32, y as f32, z as f32],
                     };
                     let interior_leaf = state.leaves
+                        && leaf_full_cubes.get(id as usize).copied().unwrap_or(false)
                         && self.leaf_culling.is_interior()
                         && leaf.interior(self.leaf_culling, x, y, z);
                     let connected = &self.render.connected;
@@ -2824,6 +2831,49 @@ impl Mesher<'_> {
                                 .quad
                                 .cull
                                 .is_some_and(|d| visible_mask & (1u8 << (d as u8)) == 0)
+                            {
+                                continue;
+                            }
+                            if state.leaves
+                                && leaf_culling::full_leaf_face(face).is_some_and(|direction| {
+                                    let mode = self.leaf_culling;
+                                    if !matches!(mode, LeafCullingMode::Hollow | LeafCullingMode::Hidden)
+                                        || leaf_face_masks
+                                            .get(id as usize)
+                                            .is_none_or(|mask| mask >> direction & 1 == 0)
+                                    {
+                                        return false;
+                                    }
+                                    let [dx, dy, dz] = DIRECTIONS[direction].1;
+                                    let opposite = DIRECTIONS[direction].2 as usize;
+                                    if !leaf_culling::in_section(x + dx, y + dy, z + dz) {
+                                        return false;
+                                    }
+                                    let neighbor =
+                                        pad.blocks[(cell as isize + OFFSETS[direction]) as usize]
+                                            as usize;
+                                    if !info.get(neighbor).is_some_and(|other| other.leaves)
+                                        || leaf_face_masks.get(neighbor).is_none_or(|mask| {
+                                            mask >> opposite & 1 == 0
+                                        })
+                                    {
+                                        return false;
+                                    }
+                                    if mode == LeafCullingMode::Hollow {
+                                        return true;
+                                    }
+                                    let backed_pos = [x + 2 * dx, y + 2 * dy, z + 2 * dz];
+                                    leaf_culling::backed(
+                                        pad, info, region, base_y, backed_pos,
+                                    ) && leaf_culling::backed_face(
+                                        pad,
+                                        info,
+                                        leaf_face_masks,
+                                        full_faces,
+                                        backed_pos,
+                                        opposite,
+                                    )
+                                })
                             {
                                 continue;
                             }
@@ -2957,16 +3007,21 @@ impl Mesher<'_> {
         better_grass: Option<crate::better_grass::Side>,
     ) {
         let q = &face.quad;
+        let positions = q.positions;
+        let facing = q.facing;
+        let cull = q.cull;
+        let no_block_shading = self.no_block_shading && !self.shader_pack && !self.looks;
         // A quad's own light (a model's glowing part) may raise the tier; whether it
         // shines all over stays the block's.
         let tier = (state.tier & !WHOLE).max(hdr_tier("", q.light[0])) | state.tier & WHOLE;
         // A quad's `neoforge_data` ambient occlusion replaces the model's; glowing blocks stay flat.
-        let ao = match q.ambient_occlusion {
-            Some(on) => on && self.smooth_lighting && state.emission == 0,
-            None => ao,
-        };
+        let ao = !no_block_shading
+            && match q.ambient_occlusion {
+                Some(on) => on && self.smooth_lighting && state.emission == 0,
+                None => ao,
+            };
         let shade_face = q.shade_direction_override.unwrap_or(q.facing);
-        let directional = if !q.shade {
+        let directional = if no_block_shading || !q.shade {
             1.0
         } else if self.shader_pack_lighting {
             lighting::pack_flat(self.nether_shading)
@@ -2985,7 +3040,7 @@ impl Mesher<'_> {
                     self.tables.ao_info[id as usize],
                     pos,
                     shape,
-                    q.facing,
+                    facing,
                 )
             } else {
                 lighting::ambient_occlusion_full(
@@ -2994,7 +3049,7 @@ impl Mesher<'_> {
                     state,
                     pos,
                     shape,
-                    q.facing,
+                    facing,
                 )
             };
             let gray = if self.separate_ao {
@@ -3004,9 +3059,9 @@ impl Mesher<'_> {
             };
             (gray, coords, brightness)
         } else {
-            let coords = match q.cull {
+            let coords = match cull {
                 Some(d) => lighting::coords(pad, state, lighting::step(pos, d)),
-                None => lighting::flat_shaped(pad, state, pos, q.facing, shape),
+                None => lighting::flat_shaped(pad, state, pos, facing, shape),
             };
             ([lighting::gray(directional); 4], [coords; 4], [1.0f32; 4])
         };
@@ -3040,7 +3095,7 @@ impl Mesher<'_> {
             true => QuadLook::new(
                 tint.unwrap_or(packed::WHITE),
                 directional,
-                q.facing as u32,
+                facing as u32,
                 ao_factor,
             ),
             false => QuadLook::default(),
@@ -3064,7 +3119,7 @@ impl Mesher<'_> {
                 fusion.pick(
                     rule,
                     id,
-                    CtmFace::ALL[q.facing as usize],
+                    CtmFace::ALL[facing as usize],
                     q.tint_index,
                     neighbour,
                     |s| {
@@ -3097,16 +3152,16 @@ impl Mesher<'_> {
             connected.pick(
                 id,
                 face.layer as u16,
-                CtmFace::ALL[q.facing as usize],
+                CtmFace::ALL[facing as usize],
                 [world.x, world.y, world.z],
                 neighbour,
                 || Some(tints.biome(pos[0], pos[1], pos[2])),
                 // A pane's tiles are drawn with the cube's UVs (below), so that is its texture.
                 || {
                     if state.pane {
-                        Some(CtmAxes::cube(CtmFace::ALL[q.facing as usize]))
+                        Some(CtmAxes::cube(CtmFace::ALL[facing as usize]))
                     } else {
-                        CtmAxes::texture(&q.positions, &q.uv)
+                        CtmAxes::texture(&positions, &q.uv)
                     }
                 },
                 &mut push,
@@ -3118,7 +3173,7 @@ impl Mesher<'_> {
                 Some(t) => [16, 8, 0].map(|shift| g * (t >> shift & 255) / 255),
                 None => [g; 3],
             };
-            let p = q.positions[i];
+            let p = positions[i];
             let color = if self.separate_ao {
                 let ao_byte = (ao_factor[i] * 255.0).round().clamp(0.0, 255.0) as u32;
                 ao_byte << 24 | (pack_rgb(rgb) & 0x00FF_FFFF)
@@ -3141,7 +3196,7 @@ impl Mesher<'_> {
         };
         // Vanilla's pane models mirror some faces' textures; OptiFine's don't, so a tile's borders
         // land where the neighbours are: on a pane, tiles take the cube's own UVs.
-        let standard = || q.positions.map(|p| standard_uv(q.facing, p));
+        let standard = || positions.map(|p| standard_uv(facing, p));
         let tiled = !matches!(pick, Pick::Keep);
         let corners = if better_grass.is_some() || state.pane && tiled {
             vertices(tint, standard())
