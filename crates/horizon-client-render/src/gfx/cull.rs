@@ -70,26 +70,18 @@ pub const TILE: u32 = 1 << 31;
 /// Phase 1's sections are each tested every `RETEST` frames.
 const RETEST: u32 = 8;
 /// Culling runs while the last result read back hid at least this share of
-/// the frame's solid indices: below it the test and the second pass cost
-/// more than they save. Else one frame in `PROBE` tests every section.
+/// both the solid indices and tested sections: hiding a few large sections
+/// can repay drawing, but not testing every other section on a tiled GPU.
+/// Below either share, one frame in `PROBE` tests every section.
 const MIN_SHARE: f32 = 0.1;
 const PROBE: u32 = 64;
-/// The gate, for frame `stamp`, with `share` the newest result's hidden share:
-/// whether the frame culls, and whether it probes (tests every section). GPU
-/// culling's frames take it too.
-pub(super) fn gate(share: f32, stamp: u32) -> (bool, bool) {
-    let probe = share < MIN_SHARE;
+/// The gate, for frame `stamp`, with `section_share` and `index_share` the
+/// newest result's hidden shares: whether the frame culls, and whether it
+/// probes (tests every section).
+pub(super) fn gate(section_share: f32, index_share: f32, stamp: u32) -> (bool, bool) {
+    let probe = section_share < MIN_SHARE || index_share < MIN_SHARE;
     (!probe || stamp.is_multiple_of(PROBE), probe)
 }
-/// On Metal, sections in view from which a frame culls. Apple's GPUs store
-/// and reload the whole frame at each of the passes the test adds, a fixed
-/// cost that the sections it hides repay only at high render distances: on
-/// an M4 Pro at 1080p and render distance 12 (1,000–1,600 draws) culling
-/// added about 0.05 ms of GPU time while hiding 15–30% of the solid
-/// indices; at 32 (over 4,096 draws) it saved 0.25–1.6 ms. Those draws were
-/// 2.2 to 2.5 per section; a section's draw count now depends on the sides
-/// it shows the eye (`mesher::Sides`), so the bar counts sections.
-pub const TILED_MIN_SECTIONS: usize = 1600;
 /// Boxes over more than this share of the screen count as seen untested.
 const BIG: f32 = 0.25;
 /// Results read back at once, some frames late so the CPU never waits.
@@ -1215,9 +1207,16 @@ impl Cull {
         self.test_slots.clear();
         self.test_indices.clear();
         self.total = 0;
+        let section_share = if self.hidden.0[1] == 0 {
+            // Start by testing rather than delaying culling until the first
+            // periodic probe has completed.
+            1.0
+        } else {
+            self.hidden.0[0] as f32 / self.hidden.0[1] as f32
+        };
         let (culls, probe) = match self.always {
             true => (true, false),
-            false => gate(self.hidden.1, self.stamp),
+            false => gate(section_share, self.hidden.1, self.stamp),
         };
         self.probe = probe;
         culls
@@ -1563,13 +1562,14 @@ pub(super) fn occlusion_culling_requested(info: &wgpu::AdapterInfo, env: Option<
 mod tests {
     use super::*;
 
-    /// Culling while the newest result hid enough; else one frame in `PROBE`
-    /// tests every section. GPU culling's frames take the same gate.
+    /// Culling while the newest result hid enough sections and solid indices;
+    /// else one frame in `PROBE` tests every section.
     #[test]
     fn the_gate_culls_while_enough_is_hidden_and_probes_else() {
-        assert_eq!(gate(MIN_SHARE, 3), (true, false));
-        assert_eq!(gate(MIN_SHARE / 2.0, 3), (false, true));
-        assert_eq!(gate(MIN_SHARE / 2.0, PROBE), (true, true));
+        assert_eq!(gate(MIN_SHARE, MIN_SHARE, 3), (true, false));
+        assert_eq!(gate(MIN_SHARE / 2.0, MIN_SHARE, 3), (false, true));
+        assert_eq!(gate(MIN_SHARE, MIN_SHARE / 2.0, 3), (false, true));
+        assert_eq!(gate(MIN_SHARE / 2.0, MIN_SHARE / 2.0, PROBE), (true, true));
     }
 
     fn translate_compute_entry(
