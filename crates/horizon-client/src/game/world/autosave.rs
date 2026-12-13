@@ -56,22 +56,41 @@ impl Game<'_> {
     }
 
     fn save_game_metadata_with(&mut self, wait: bool) -> Result<()> {
+        let owner_saved = self
+            .lan
+            .as_ref()
+            .and_then(|host| host.owner.as_ref())
+            .is_some_and(|o| self.stop_save(o.uuid) != super::lan::StopSave::Unsaved);
         let background = !wait
             && !self.keep_owner_files
             && self.options.execution_role == execution_role::ExecutionRole::IntegratedServer
             && !mod_api::__private::listened(mod_api::HookId::PlayerSaveToFile)
-            && !mod_api::__private::listened(mod_api::HookId::WorldSaved);
-        // Drain older player/JSON snapshots before any synchronous record or player writes.
-        // This also protects a newer explicit save from an autosave still in flight.
-        let _ = span("autosave_player_barrier", || self.finish_player_autosaves(true));
+            && !mod_api::__private::listened(mod_api::HookId::WorldSaved)
+            && !owner_saved;
+        if !background {
+            // Synchronous saves must follow all queued snapshots so a newer write cannot be
+            // replaced by an older autosave still in flight.
+            let _ = span("autosave_player_barrier", || self.finish_player_autosaves(true));
+        }
         self.save_maps();
         self.save_random_sequences();
         self.save_fight();
         self.save_wandering_trader();
         self.save_portal_arrivals();
         if !self.keep_owner_files {
-            self.save_stats();
-            self.save_advancements();
+            if background {
+                let mut records = Vec::with_capacity(2);
+                if let Some(record) = self.stats_record() {
+                    records.push(record);
+                }
+                if let Some(record) = self.advancements_record() {
+                    records.push(record);
+                }
+                self.player_autosaves.enqueue_records(records);
+            } else {
+                self.save_stats();
+                self.save_advancements();
+            }
         }
         self.save_scoreboard();
         self.save_bossbars();
@@ -82,11 +101,6 @@ impl Game<'_> {
         // (`save_leaving_guests`): level.dat keeps that, and no player file follows it. An
         // owner a panic displaced is unplaced, which `store_owner` skips, and `keep_owner_files`
         // keeps their files.
-        let owner_saved = self
-            .lan
-            .as_ref()
-            .and_then(|host| host.owner.as_ref())
-            .is_some_and(|o| self.stop_save(o.uuid) != super::lan::StopSave::Unsaved);
         let stored_owner = if owner_saved {
             None
         } else {
@@ -98,7 +112,6 @@ impl Game<'_> {
                 }
             })
         };
-        let background = background && !owner_saved;
         if background {
             let clocks = self.world_clock_snapshot();
             span("autosave_metadata_snapshot", || {
