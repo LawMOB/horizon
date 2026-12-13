@@ -994,7 +994,11 @@ impl Default for Graphics {
             entity_culling: EntityCullingMode::Off,
             entity_culling_precheck: 64,
             particle_culling: ParticleCullingMode::Off,
-            leaf_culling: LeafCullingMode::Off,
+            leaf_culling: if cfg!(target_os = "ios") {
+                LeafCullingMode::Hollow
+            } else {
+                LeafCullingMode::Off
+            },
             opaque_ice: false,
             cache_shulker_boxes: false,
             // Sign text has used its renderer cache independently of the new model caches.
@@ -1119,6 +1123,8 @@ impl Graphics {
         let mut g = Self::default();
         // UI Brightness: `hdrUiNits`, else an older file's share of Paper White.
         let (mut ui_nits, mut ui_share) = (None, None);
+        let mut migrate_leaf_culling = false;
+        let mut leaf_culling_migration_seen = false;
         // The look: `hdrLook`, else an older file's `hdrLighting`, whose off was Vanilla.
         let (mut look, mut lighting) = (None, None);
         for line in text.lines() {
@@ -1145,7 +1151,11 @@ impl Graphics {
                     g.entity_culling_precheck = number(g.entity_culling_precheck).min(512)
                 }
                 "particleCulling" => g.particle_culling = ParticleCullingMode::parse(value),
-                "leafCulling" => g.leaf_culling = LeafCullingMode::parse(value),
+                "leafCulling" => {
+                    g.leaf_culling = LeafCullingMode::parse(value);
+                    migrate_leaf_culling = value == "off";
+                }
+                "leafCullingMigration" => leaf_culling_migration_seen = value == "1",
                 "opaqueIce" => g.opaque_ice = flag(g.opaque_ice),
                 "parallelTick" => g.parallel_tick = ParallelTickMode::parse(value),
                 "blockEntityCache" => {
@@ -1256,6 +1266,13 @@ impl Graphics {
             Some(false) => HdrLook::Vanilla,
             _ => HdrLook::Horizon,
         });
+        if cfg!(target_os = "ios")
+            && migrate_leaf_culling
+            && !leaf_culling_migration_seen
+            && g.leaf_culling == LeafCullingMode::Off
+        {
+            g.leaf_culling = LeafCullingMode::Hollow;
+        }
         // 4x MSAA replaces FXAA and TAA, and TAA's upscaling with it: a file naming them too
         // (edited by hand) keeps it, as the Anti-aliasing button would.
         if g.msaa4x {
@@ -1265,7 +1282,7 @@ impl Graphics {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nleafCullingMigration:1\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1916,7 +1933,14 @@ mod tests {
 
     #[test]
     fn leaf_culling_round_trips_its_stable_names() {
-        assert_eq!(Graphics::default().leaf_culling, LeafCullingMode::Off);
+        assert_eq!(
+            Graphics::default().leaf_culling,
+            if cfg!(target_os = "ios") {
+                LeafCullingMode::Hollow
+            } else {
+                LeafCullingMode::Off
+            }
+        );
         for mode in LeafCullingMode::ALL {
             let g = Graphics {
                 leaf_culling: mode,
@@ -1924,7 +1948,11 @@ mod tests {
             };
             assert_eq!(Graphics::parse(&g.serialize()), g, "{mode:?}");
             assert_eq!(
-                Graphics::parse(&format!("leafCulling:{}\n", mode.name())).leaf_culling,
+                Graphics::parse(&format!(
+                    "leafCulling:{}\nleafCullingMigration:1\n",
+                    mode.name()
+                ))
+                .leaf_culling,
                 mode
             );
         }
