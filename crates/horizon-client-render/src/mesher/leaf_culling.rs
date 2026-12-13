@@ -296,24 +296,19 @@ impl LeafMask {
     }
 }
 
-fn full_leaf_cube(model: &crate::models::catalog::BakedModel) -> bool {
-    if model.faces.len() != 6 {
-        return false;
-    }
-    let mut sides = 0u8;
-    for face in &model.faces {
+pub(super) fn full_leaf_face(face: &crate::models::catalog::BakedFace) -> Option<usize> {
         let quad = &face.quad;
         let Some(direction) = quad.cull else {
-            return false;
+            return None;
         };
         let side = direction as usize;
         if quad.facing != direction
-            || sides >> side & 1 != 0
             || face.fusion.is_some()
+            || face.translucent
             || quad.render_type.is_some()
             || quad.material.force_translucent
         {
-            return false;
+            return None;
         }
         let (axis, horizontal, vertical) = match side {
             0 | 1 => (1, 2, 0),
@@ -329,7 +324,7 @@ fn full_leaf_cube(model: &crate::models::catalog::BakedModel) -> bool {
                     .into_iter()
                     .all(|value| value == 0.0 || value == 1.0)
             {
-                return false;
+                return None;
             }
             corners |= 1u8 << (position[horizontal] as u8 + 2 * position[vertical] as u8);
         }
@@ -345,12 +340,58 @@ fn full_leaf_cube(model: &crate::models::catalog::BakedModel) -> bool {
                 cross < 0.0
             }
         };
-        if corners != 15 || !triangle(1, 2) || !triangle(2, 3) {
-            return false;
+        (corners == 15 && triangle(1, 2) && triangle(2, 3)).then_some(side)
+}
+
+pub(super) fn full_leaf_face_mask(model: &crate::models::catalog::BakedModel) -> u8 {
+    model.faces.iter().fold(0, |mask, face| {
+        mask | full_leaf_face(face).map_or(0, |side| 1 << side)
+    })
+}
+
+pub(super) fn full_leaf_cube(model: &crate::models::catalog::BakedModel) -> bool {
+    model.faces.len() == 6 && full_leaf_face_mask(model) == 0b11_1111
+}
+
+/// Return faces common to all weighted alternatives; multipart parts combine by union.
+pub(super) fn leaf_geometry_masks(
+    catalog: &crate::models::StateModels,
+    state: horizon_world::registry::BlockStateId,
+) -> (u8, bool) {
+    let mut guaranteed_faces = 0u8;
+    let mut groups = 0usize;
+    let mut every_model_is_cube = true;
+    let complete = catalog.for_each_alternative_group(state, |models| {
+        groups += 1;
+        let mut group_faces = 0b11_1111;
+        for model in models {
+            group_faces &= full_leaf_face_mask(model);
+            every_model_is_cube &= full_leaf_cube(model);
         }
-        sides |= 1u8 << side;
+        guaranteed_faces |= group_faces;
+    });
+    if !complete || groups == 0 {
+        return (0, false);
     }
-    sides == 63
+    (guaranteed_faces, groups == 1 && every_model_is_cube)
+}
+
+/// Whether the backed block presents a full face toward the leaf being culled.
+#[inline]
+pub(super) fn backed_face(
+    pad: &Padded,
+    info: &[Info],
+    leaf_face_masks: &[u8],
+    full_faces: &[u8],
+    [x, y, z]: [i32; 3],
+    direction: usize,
+) -> bool {
+    let id = pad.blocks[pi(x, y, z)] as usize;
+    if info.get(id).is_some_and(|state| state.leaves) {
+        leaf_face_masks.get(id).is_some_and(|mask| mask >> direction & 1 != 0)
+    } else {
+        full_faces.get(id).is_some_and(|mask| mask >> direction & 1 != 0)
+    }
 }
 
 /// The cells this section's mesh owns. A face on this boundary belongs to the
