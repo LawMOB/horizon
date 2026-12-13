@@ -156,6 +156,8 @@ fn fixture() -> (Scratch, Assets, RenderAssets, MeshTables, Biomes) {
     ];
     let ao_info = lighting::AoInfo::build_table(&info);
     let tables = MeshTables {
+        leaf_face_masks: vec![0; 3],
+        leaf_full_cubes: vec![false; 3],
         info,
         solid: vec![false; 3],
         full_faces: vec![0; 3],
@@ -292,6 +294,7 @@ fn terrain_source_cpu_multipart_and_waterlogged_faces_keep_their_owner() {
         blend_radius: 0,
         smooth_lighting: false,
         cutout_leaves: true,
+        no_block_shading: false,
         opaque_ice: false,
         translucent_layers: &[],
         leaf_culling: LeafCullingMode::Off,
@@ -604,6 +607,8 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
         cover: [0.0; 6],
     };
     let make_tables = |info: Vec<Info>, with_ao_table: bool| MeshTables {
+        leaf_face_masks: vec![0; info.len()],
+        leaf_full_cubes: vec![false; info.len()],
         solid: info.iter().map(|i| i.solid).collect(),
         full_faces: info
             .iter()
@@ -732,6 +737,7 @@ fn smooth_lighting_compact_ao_and_precomputed_cull_match_fallback_byte_for_byte(
             blend_radius: 0,
             smooth_lighting: true,
             cutout_leaves: true,
+            no_block_shading: false,
             opaque_ice: false,
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
@@ -990,6 +996,8 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
         },
     ];
     let tables = MeshTables {
+        leaf_face_masks: vec![0; info.len()],
+        leaf_full_cubes: vec![false; info.len()],
         solid: info.iter().map(|i| i.solid).collect(),
         full_faces: info
             .iter()
@@ -1041,6 +1049,7 @@ fn models_mut_face_cull_direction_edit_refreshes_mesher_culling() {
             blend_radius: 0,
             smooth_lighting: true,
             cutout_leaves: true,
+            no_block_shading: false,
             opaque_ice: false,
             translucent_layers: &[],
             leaf_culling: LeafCullingMode::Off,
