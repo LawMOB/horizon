@@ -505,7 +505,7 @@ impl Visbuffer {
         flat: &Flat,
         vertices: impl Fn(u32) -> wgpu::BufferSlice<'a> + Copy,
     ) {
-        let [opaque, cutout, _] = flat.pass_calls;
+        let [opaque, cutout, ..] = flat.pass_calls;
         pass.set_pipeline(&self.opaque);
         flat.draw_paged(pass, &flat.calls[..opaque], vertices);
         pass.set_pipeline(&self.cutout);
