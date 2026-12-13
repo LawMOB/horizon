@@ -4,6 +4,7 @@
 use super::Game;
 use horizon_client::mobs::{Mob, Who};
 use horizon_core::nbt::{JavaString, Tag};
+use std::collections::HashMap;
 
 impl Game<'_> {
     /// `LivingEntity.addAdditionalSaveData`'s `last_hurt_by_mob` and
@@ -55,16 +56,29 @@ impl Game<'_> {
     /// reference to the mob itself resolves like any other (`getEntity` looks
     /// up the UUID and does not exclude the holder).
     pub(in crate::game) fn resolve_last_hurt_by_refs(&mut self) {
-        let resolved: Vec<(usize, Who)> = self
+        let player = if self.player.is_some() {
+            self.level.player_uuid
+        } else {
+            None
+        };
+        let mob_by_uuid: HashMap<[i32; 4], u32> = self
             .mobs
             .iter()
-            .enumerate()
-            .filter_map(|(i, m)| Some((i, self.who_by_uuid(m.ai.last_hurt_by_ref?)?)))
+            .filter_map(|mob| self.persist.uuid_of(mob.id).map(|uuid| (uuid, mob.id)))
             .collect();
-        for (i, who) in resolved {
-            let ai = &mut self.mobs[i].ai;
-            ai.last_hurt_by = Some(who);
-            ai.last_hurt_by_ref = None;
+        for mob in &mut self.mobs {
+            let Some(uuid) = mob.ai.last_hurt_by_ref else {
+                continue;
+            };
+            let who = if player == Some(uuid) {
+                Some(Who::Player)
+            } else {
+                mob_by_uuid.get(&uuid).copied().map(Who::Mob)
+            };
+            if let Some(who) = who {
+                mob.ai.last_hurt_by = Some(who);
+                mob.ai.last_hurt_by_ref = None;
+            }
         }
     }
 }
