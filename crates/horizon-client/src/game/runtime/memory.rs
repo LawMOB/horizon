@@ -257,6 +257,8 @@ struct Gpu {
 struct Renderer {
     section_arenas_mb: f64,
     section_vertices_mb: f64,
+    section_staging_mb: f64,
+    frame_staging_mb: f64,
     cpu: BTreeMap<String, f64>,
     gpu: Option<Gpu>,
 }
@@ -631,6 +633,7 @@ impl Game<'_> {
         });
         let renderer = self.renderer.as_ref().map(|r| {
             let [arenas, vertices] = r.section_vertex_bytes();
+            let [section_staging, frame_staging] = r.staging_bytes();
             let cpu = r.cpu_census();
             let cpu_bytes: usize = cpu.iter().map(|(_, v)| *v).sum();
             let gpu = r.gpu_memory_by_label().map(|m| {
@@ -654,6 +657,8 @@ impl Game<'_> {
             let renderer = Renderer {
                 section_arenas_mb: mb(arenas),
                 section_vertices_mb: mb(vertices),
+                section_staging_mb: mb(section_staging),
+                frame_staging_mb: mb(frame_staging),
                 cpu: cpu
                     .into_iter()
                     .map(|(k, v)| (format!("{k}_mb"), mb(v)))
