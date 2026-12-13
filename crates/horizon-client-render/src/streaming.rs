@@ -282,6 +282,7 @@ struct MeshSettings {
     zoom: BiomeZoom,
     blend_radius: i32,
     smooth_lighting: bool,
+    no_block_shading: bool,
     cutout_leaves: bool,
     better_grass_mode: horizon_optifine::better_grass::Mode,
     opaque_ice: bool,
@@ -978,6 +979,8 @@ pub struct Streaming {
     /// The `ao` and `cutoutLeaves` options.
     pub smooth_lighting: bool,
     pub cutout_leaves: bool,
+    /// Disable directional block shade and smooth ambient occlusion.
+    pub no_block_shading: bool,
     /// Optional resource-pack smoothing of exposed terrain block sides.
     pub better_grass_mode: horizon_optifine::better_grass::Mode,
     /// Draw regular ice opaque in the solid pass (`Mesher::opaque_ice`).
@@ -1599,6 +1602,7 @@ impl Streaming {
             biome_blend: 2,
             smooth_lighting: true,
             cutout_leaves: true,
+            no_block_shading: false,
             better_grass_mode: Default::default(),
             opaque_ice: false,
             translucent_layers: Arc::from([]),
@@ -5212,6 +5216,7 @@ mod tests {
             blend_radius: 0,
             smooth_lighting: true,
             cutout_leaves: true,
+            no_block_shading: false,
             better_grass_mode: Default::default(),
             opaque_ice: false,
             translucent_layers: Arc::from([]),
