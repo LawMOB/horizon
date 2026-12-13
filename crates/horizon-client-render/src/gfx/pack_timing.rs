@@ -229,6 +229,8 @@ pub struct PassTiming {
     timed_at: Option<Instant>,
     /// Whether timed frames are kept for `take_frames`.
     keep_frames: bool,
+    capture_sample: u32,
+    split_world: bool,
     frames: VecDeque<TimedFrame>,
 }
 
@@ -286,6 +288,8 @@ impl PassTiming {
             gap: Duration::ZERO,
             timed_at: None,
             keep_frames: false,
+            capture_sample: 0,
+            split_world: false,
             frames: VecDeque::new(),
         })
     }
@@ -348,8 +352,20 @@ impl PassTiming {
     pub fn keep_frames(&mut self, on: bool) {
         if !on {
             self.frames.clear();
+            self.capture_sample = 0;
         }
         self.keep_frames = on;
+    }
+
+    pub(super) fn sample_world_stages(&mut self) -> bool {
+        if !self.recording() {
+            return false;
+        }
+        self.split_world = self.parts_mode == PartsMode::SeparatePasses
+            && self.keep_frames
+            && self.kind != FrameKind::Counters
+            && self.capture_sample.is_multiple_of(if self.want_detail { 8 } else { 32 });
+        self.split_world
     }
 
     /// The frames timed since the last call, oldest first.
@@ -411,6 +427,10 @@ impl PassTiming {
                 (true, ..) => FrameKind::Parts,
             };
             self.stage = Stage::Recording;
+            self.split_world = false;
+            if self.keep_frames && self.kind != FrameKind::Counters {
+                self.capture_sample = self.capture_sample.wrapping_add(1);
+            }
             self.timed_at = Some(Instant::now());
         }
     }
@@ -572,8 +592,12 @@ impl PassTiming {
             }
             return;
         }
+        self.collect_times(&stamps);
+    }
+
+    fn collect_times(&mut self, stamps: &[u64]) {
         let layout: Vec<_> = self.entries.iter().map(|e| (e.stamp, e.parent)).collect();
-        let times = entry_times(&stamps, &layout, self.period_ns);
+        let times = entry_times(stamps, &layout, self.period_ns);
         let mut passes: Vec<(String, f32)> = Vec::new();
         let mut parts: Vec<(String, Vec<(String, f32)>)> = Vec::new();
         for (entry, ms) in self.entries.iter().zip(times) {
@@ -595,10 +619,12 @@ impl PassTiming {
                 }
             }
         }
-        record(
-            &mut self.samples,
-            passes.iter().map(|(name, ms)| (name, Some(*ms))),
-        );
+        if !self.split_world {
+            record(
+                &mut self.samples,
+                passes.iter().map(|(name, ms)| (name, Some(*ms))),
+            );
+        }
         for (pass, list) in &parts {
             for (part, ms) in list {
                 let i = match self
@@ -624,7 +650,7 @@ impl PassTiming {
             }
             self.frames.push_back(TimedFrame {
                 at,
-                total_ms: frame_span(&stamps, &layout, self.period_ns),
+                total_ms: frame_span(stamps, &layout, self.period_ns),
                 passes,
                 parts,
             });
@@ -1272,6 +1298,35 @@ mod tests {
         for (g, w) in got.iter().zip(want) {
             assert!((g.expect("timed") - w).abs() < 1e-4, "{got:?} vs {want:?}");
         }
+    }
+
+    #[test]
+    fn split_world_samples_reach_the_capture_without_doubling_overlay_times() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut timing = PassTiming::with_parts_mode(&device, &queue, PartsMode::SeparatePasses)
+            .unwrap();
+        timing.keep_frames(true);
+        for _ in 0..32 {
+            timing.begin(&device, &queue);
+            if timing.sample_world_stages() {
+                let _ = timing.writes("World terrain + sky");
+                let _ = timing.writes("World entities");
+                timing.collect_times(&[100, 200, 200, 300]);
+            } else {
+                let _ = timing.writes("World");
+                timing.collect_times(&[100, 300]);
+            }
+        }
+        let frames = timing.take_frames();
+        assert_eq!(frames.len(), 32);
+        assert_eq!(frames.iter().filter(|frame| frame.passes.len() == 2).count(), 1);
+        assert_eq!(frames[31].passes[1].0, "World entities");
+        let medians = timing.medians();
+        assert_eq!(medians.len(), 1);
+        assert_eq!(medians[0].0, "World");
     }
 
     #[test]
