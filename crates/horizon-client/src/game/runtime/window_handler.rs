@@ -460,6 +460,10 @@ impl Game<'_> {
     /// winit's `about_to_wait`: what happens between frames (stop requests, the closing
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
+        #[cfg(target_os = "ios")]
+        if let Some(mut wait) = self.redraw_finished.take() {
+            wait.lap("ios_redraw_to_idle");
+        }
         super::loading_screen::follow_window_size(self.window.as_deref(), self.renderer.as_mut());
         #[cfg(target_os = "ios")]
         self.notify_window_resize();
@@ -583,6 +587,10 @@ impl Game<'_> {
                     input_trace::InputOrigin::Game,
                 );
             } else {
+                #[cfg(target_os = "ios")]
+                if self.focused && horizon_client::spans::recording_here() {
+                    self.redraw_requested.get_or_insert_with(horizon_client::spans::laps);
+                }
                 w.request_redraw();
             }
         } else if self.options.headless {
@@ -687,6 +695,8 @@ impl ApplicationHandler for Game<'_> {
     }
     #[cfg(target_os = "ios")]
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.redraw_requested = None;
+        self.redraw_finished = None;
         // A system interruption may suspend before UIKit cancels every finger.
         // Use the window's normal focus-loss cleanup even on the legacy lifecycle.
         if self.focused
