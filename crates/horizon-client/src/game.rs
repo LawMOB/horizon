@@ -5095,12 +5095,7 @@ impl Game<'_> {
         self.frame_graph
             .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
-        // Only touch controls bypass the stretched viewport. Their geometry and
-        // hitboxes stay in native screen coordinates, over every stretched HUD.
-        batch.with_native_metrics(size, self.settings.gui_scale_inputs(), |batch| {
-            self.draw_touch_controls(batch);
-            self.draw_touch_close(batch);
-        });
+        self.draw_native_touch_overlay(batch, size);
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
@@ -9887,6 +9882,7 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::Resized(size) => {
+                    self.pad.touch_layout = None;
                     if let Some(r) = &mut self.renderer {
                         r.resize(size.width, size.height);
                     }
@@ -10099,6 +10095,7 @@ impl Game<'_> {
                     horizon_client::preedit::set_preedit(None)
                 }
                 WindowEvent::Resized(size) => {
+                    self.pad.touch_layout = None;
                     if let Some(r) = &mut self.renderer {
                         r.resize(size.width, size.height);
                     }
