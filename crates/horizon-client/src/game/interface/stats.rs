@@ -134,6 +134,12 @@ impl Game<'_> {
             self.stats.write(&path);
         }
     }
+    pub(super) fn stats_record(&self) -> Option<(PathBuf, serde_json::Value)> {
+        if !self.stats.loaded || self.remote.is_some() || self.no_player_here() {
+            return None;
+        }
+        Some((self.stats_path()?, self.stats.to_json()))
+    }
     /// `ServerPlayer.awardStat`: `n` more of the statistic `ty` (a bare type
     /// such as `used`) and `key`, unless a native mod cancels the award.
     pub(super) fn award_stat(&mut self, ty: &str, key: &str, n: i32) {
