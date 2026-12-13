@@ -152,10 +152,8 @@ fn horizon_entity_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: 
         var shade = vec2(1.0);
         if abs(normal.w) >= 0.5 {
             let nether = horizon_vanilla_globals.time.y != 0.0;
-            shade = vec2(horizon_vanilla_entity_light(normal.xyz, nether));
-            if normal.w < 0.0 {
-                shade.y = horizon_vanilla_entity_light(-normal.xyz, nether);
-            }
+            let sides = horizon_vanilla_entity_light(normal.xyz, nether);
+            shade = select(sides.xx, sides, normal.w < 0.0);
         }
         out.color = color;
         out.back_color = vec4(shade, 0.0, 0.0);
