@@ -65,18 +65,21 @@ impl Game<'_> {
         let Some(uuid) = self.records_uuid(host, guest.uuid) else {
             return;
         };
-        let mut records = vec![(
-            super::stats::player_json(&self.world_root, "advancements", uuid),
-            guest
-                .advancements
-                .to_json(&self.adv.tree, horizon_world::DATA_VERSION),
-        )];
+        let mut records = vec![
+            horizon_client::lan::playerdata::RecordSnapshot::Advancements(
+                super::stats::player_json(&self.world_root, "advancements", uuid),
+                guest.advancements.clone(),
+                std::sync::Arc::clone(&self.adv.tree),
+            ),
+        ];
         if let Some(play) = host.play.get(&guest.conn) {
-            records.push((
-                super::stats::player_json(&self.world_root, "stats", uuid),
-                play.stats.to_json(),
-            ));
+            records.push(
+                horizon_client::lan::playerdata::RecordSnapshot::Stats(
+                    super::stats::player_json(&self.world_root, "stats", uuid),
+                    play.stats.save_snapshot(),
+                ),
+            );
         }
-        self.player_autosaves.enqueue_records(records);
+        self.player_autosaves.enqueue_record_snapshots(records);
     }
 }
