@@ -8262,6 +8262,19 @@ impl Game<'_> {
         let viewer = self.player_team();
         self.rendered_mobs.set(0);
         let (skinning, hooks) = (self.skinning(), self.mob_render_listened());
+        let part_view = self.view_frustum.as_ref().filter(|view| {
+            cfg!(target_os = "ios")
+                && skinning
+                && !self.settings.horizon.taa
+                && !view.has_views()
+                && !self.occlusion.shadow_casters.0
+                && self.pack_ids.is_none()
+                && self.native_shaders.picked.is_empty()
+                && self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|renderer| renderer.can_clip_skin_parts())
+        });
         let mob_data = self.res.mob_data();
         // What custom entity model animations read of the frame (only when CEM packs are loaded).
         if !mob_data
@@ -8303,7 +8316,8 @@ impl Game<'_> {
             let (w, h, _) = mob.dims();
             let edge = (w + h + w) / 3.0 * if is_player { 10.0 } else { 1.0 };
             let range = edge * 64.0 * scale;
-            if d.length_squared() >= range * range {
+            let distance_sq = d.length_squared();
+            if distance_sq >= range * range {
                 continue;
             }
             let beam = horizon_client::mobs::guardian::beam(mob, alpha as f32);
@@ -8314,6 +8328,7 @@ impl Game<'_> {
                 camera: true,
                 rays: false,
             };
+            let mut clip_view = None;
             if beam.is_none() {
                 let (lo, hi) = super::entity_culling::cull_box(mob, alpha);
                 let (lo, hi) = (
@@ -8324,6 +8339,9 @@ impl Game<'_> {
                     Some(seen) => sight = seen,
                     None => continue,
                 }
+                clip_view = part_view.filter(|view| {
+                    distance_sq <= 16.0 * 16.0 && !view.contains(lo, hi)
+                });
             }
             let outline = self.mob_outline(mob).filter(|_| sight.camera);
             // Entity.DATA_SHARED_FLAGS_ID invisible (the flag the invisibility
@@ -8473,7 +8491,8 @@ impl Game<'_> {
                 let mut models = self.skin_models.borrow_mut();
                 let mut frame = self.skin_frame.borrow_mut();
                 let mark = frame.mark();
-                let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
+                let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame)
+                    .with_part_view(clip_view.filter(|_| outline.is_none()));
                 horizon_client::mobs::render::render_skinned(
                     mob,
                     alpha as f32,
