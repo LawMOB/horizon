@@ -89,6 +89,8 @@ impl QuadShape {
 }
 pub struct BakedFace {
     pub quad: ModelQuad,
+    /// Cached direction when this face is an exact full-block square with matching cull metadata.
+    pub full_block_face: Option<u8>,
     pub layer: u32,
     /// The texels under the quad's UVs are all opaque (`SpriteContents.computeTransparency`):
     /// drawn in the solid layer without an alpha test.
@@ -113,10 +115,12 @@ impl BakedFace {
         translucent: bool,
         fusion: Option<std::num::NonZeroU16>,
     ) -> Self {
+        let full_block_face = full_block_face(&quad);
         let shapes = [false, true].map(|full| QuadShape::new(&quad.positions, quad.facing, full));
         let uv_fixed = crate::mesher::baked_uv(quad.uv);
         Self {
             quad,
+            full_block_face,
             layer,
             opaque,
             translucent,
@@ -125,6 +129,48 @@ impl BakedFace {
             uv_fixed,
         }
     }
+}
+
+fn full_block_face(quad: &ModelQuad) -> Option<u8> {
+    let direction = quad.cull?;
+    let side = direction as usize;
+    if quad.facing != direction
+        || quad.render_type.is_some()
+        || quad.material.force_translucent
+    {
+        return None;
+    }
+    let (axis, horizontal, vertical) = match side {
+        0 | 1 => (1, 2, 0),
+        2 | 3 => (2, 0, 1),
+        _ => (0, 1, 2),
+    };
+    let positive = side % 2 == 1;
+    let plane = f32::from(u8::from(positive));
+    let mut corners = 0u8;
+    for position in quad.positions {
+        if position[axis] != plane
+            || ![position[horizontal], position[vertical]]
+                .into_iter()
+                .all(|value| value == 0.0 || value == 1.0)
+        {
+            return None;
+        }
+        corners |= 1u8 << (position[horizontal] as u8 + 2 * position[vertical] as u8);
+    }
+    let origin = quad.positions[0];
+    let triangle = |first: usize, second: usize| {
+        let a = quad.positions[first];
+        let b = quad.positions[second];
+        let cross = (a[horizontal] - origin[horizontal]) * (b[vertical] - origin[vertical])
+            - (a[vertical] - origin[vertical]) * (b[horizontal] - origin[horizontal]);
+        if positive {
+            cross > 0.0
+        } else {
+            cross < 0.0
+        }
+    };
+    (corners == 15 && triangle(1, 2) && triangle(2, 3)).then_some(side as u8)
 }
 pub struct BakedModel {
     pub ambient_occlusion: bool,
@@ -760,6 +806,47 @@ impl StateModels {
             return Ok(());
         }
         self.each_seeded(state, position_seed(position), |(_, model)| out.push(model))
+    }
+    /// Visit the resolved model alternatives that contribute to a state. A variant is one group
+    /// of weighted alternatives; multipart selectors are separate groups whose geometry combines.
+    /// Returns false when the state or any selected model is missing.
+    pub fn for_each_alternative_group(
+        &self,
+        state: BlockStateId,
+        mut visit: impl FnMut(&[&BakedModel]),
+    ) -> bool {
+        let Some((choice, selected)) = self.state(state) else {
+            return false;
+        };
+        let choices = &self.choices[*choice];
+        let mut visit_group = |selected: &SelectedModels| {
+            let mut group = Vec::new();
+            let mut complete = true;
+            choices.for_each_alternative(selected, |slot| {
+                if let Some(model) = self.model_by_slot(*slot) {
+                    group.push(model);
+                } else {
+                    complete = false;
+                }
+            });
+            if complete && !group.is_empty() {
+                visit(&group);
+                true
+            } else {
+                false
+            }
+        };
+        match selected {
+            SelectedModels::Variant(_) => visit_group(selected),
+            SelectedModels::Multipart(parts) if !parts.is_empty() => {
+                let mut complete = true;
+                for &part in parts {
+                    complete &= visit_group(&SelectedModels::Multipart(vec![part]));
+                }
+                complete
+            }
+            SelectedModels::Multipart(_) => false,
+        }
     }
     /// Like [`Self::models_at`], writing baked-model slot indices into a stack-backed
     /// `SmallVec` so single-variant and small multipart blocks avoid heap allocation
