@@ -10,6 +10,7 @@
 
 use super::{ModelNormals, Part, anim::Poses};
 use crate::fast_hash::FxHashMap;
+use crate::gfx::JoinedFrusta;
 use crate::gfx::entity_skin::{SkinFrame, SkinJob, SkinPart, SkinVertex};
 use horizon_assets::item_bake::BakedItemModel;
 use std::sync::Arc;
@@ -384,6 +385,7 @@ pub struct Skin<'a> {
     pub frame: &'a mut SkinFrame,
     /// Camera-relative bounds of what this mob drew here (for culling).
     pub bounds: Option<(glam::Vec3, glam::Vec3)>,
+    part_view: Option<&'a JoinedFrusta>,
     /// The last walk, for a draw that repeats it.
     last: Option<Walked>,
 }
@@ -403,8 +405,15 @@ impl<'a> Skin<'a> {
             models,
             frame,
             bounds: None,
+            part_view: None,
             last: None,
         }
+    }
+
+    pub fn with_part_view(mut self, view: Option<&'a JoinedFrusta>) -> Self {
+        self.part_view = view;
+        self.last = None;
+        self
     }
 
     /// Grows the bounds of what this entity drew here by `lo..hi` posed by `m`.
@@ -473,6 +482,7 @@ impl<'a> Skin<'a> {
                 jobs: &mut self.frame.jobs,
                 vertices: &mut self.frame.vertices,
                 bounds: &mut self.bounds,
+                part_view: self.part_view,
                 first_part,
                 paint,
                 index: 0,
@@ -486,11 +496,15 @@ impl<'a> Skin<'a> {
                 jobs: &mut self.frame.jobs,
                 vertices: &mut self.frame.vertices,
                 bounds: &mut self.bounds,
+                part_view: self.part_view,
                 first_part,
                 paint,
                 index: 0,
             };
             walk.part(model, base, ModelNormals::new(base));
+        }
+        if self.frame.jobs.len() == jobs {
+            self.frame.parts.truncate(first_part as usize);
         }
         // The walk's first job never extends an earlier draw's: those have
         // other parts.
@@ -526,6 +540,47 @@ impl Paint {
     }
 }
 
+impl Stored {
+    fn include_part(
+        &self,
+        index: u32,
+        matrix: glam::Mat4,
+        bounds: &mut Option<(glam::Vec3, glam::Vec3)>,
+        view: Option<&JoinedFrusta>,
+    ) -> bool {
+        let Some((lo, hi)) = self.bounds[index as usize] else {
+            return true;
+        };
+        let (lo, hi) = (glam::Vec3::from_array(lo), glam::Vec3::from_array(hi));
+        let center = matrix.transform_point3((lo + hi) * 0.5);
+        let half = (hi - lo) * 0.5;
+        let basis = glam::Mat3::from_mat4(matrix);
+        let extent = basis.x_axis.abs() * half.x
+            + basis.y_axis.abs() * half.y
+            + basis.z_axis.abs() * half.z;
+        let (min, max) = (center - extent, center + extent);
+        *bounds = Some(match *bounds {
+            Some((lower, upper)) => (lower.min(min), upper.max(max)),
+            None => (min, max),
+        });
+        let Some(view) = view else {
+            return true;
+        };
+        let pad = glam::Vec3::splat(1.0 / 32.0);
+        if !min.is_finite() || !max.is_finite() || view.intersects(min - pad, max + pad) {
+            return true;
+        }
+        #[cfg(target_os = "ios")]
+        {
+            static FIRST_SKIP: std::sync::Once = std::sync::Once::new();
+            FIRST_SKIP.call_once(|| {
+                log::info!("Horizon renderer: iOS skipped an offscreen mob part before GPU skinning");
+            });
+        }
+        false
+    }
+}
+
 struct Walk<'a> {
     stored: &'a Stored,
     poses: &'a Poses,
@@ -533,6 +588,7 @@ struct Walk<'a> {
     jobs: &'a mut Vec<SkinJob>,
     vertices: &'a mut u32,
     bounds: &'a mut Option<(glam::Vec3, glam::Vec3)>,
+    part_view: Option<&'a JoinedFrusta>,
     first_part: u32,
     paint: Paint,
     /// The pre-order index of the part being walked.
@@ -566,21 +622,11 @@ impl Walk<'_> {
             matrix: m.to_cols_array(),
             normal: n.to_cols_array(),
         };
-        if !self.poses.skips(part) && stored.count > 0 {
+        if stored.count > 0
+            && !self.poses.skips(part)
+            && self.stored.include_part(index, m, self.bounds, self.part_view)
+        {
             self.emit(stored);
-            if let Some((lo, hi)) = self.stored.bounds[index as usize] {
-                let (lo, hi) = (glam::Vec3::from_array(lo), glam::Vec3::from_array(hi));
-                let center = m.transform_point3((lo + hi) * 0.5);
-                let half = (hi - lo) * 0.5;
-                let r = glam::Mat3::from_mat4(m);
-                let extent =
-                    r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z;
-                let (a, b) = (center - extent, center + extent);
-                *self.bounds = Some(match *self.bounds {
-                    Some((l, h)) => (l.min(a), h.max(b)),
-                    None => (a, b),
-                });
-            }
         }
         self.index += 1;
         for child in &part.children {
@@ -621,6 +667,7 @@ struct CachedWalk<'a> {
     jobs: &'a mut Vec<SkinJob>,
     vertices: &'a mut u32,
     bounds: &'a mut Option<(glam::Vec3, glam::Vec3)>,
+    part_view: Option<&'a JoinedFrusta>,
     first_part: u32,
     paint: Paint,
     /// The pre-order index of the part being walked.
@@ -655,21 +702,11 @@ impl CachedWalk<'_> {
             matrix: m.to_cols_array(),
             normal: n.to_cols_array(),
         };
-        if !self.poses.skips(part) && stored.count > 0 {
+        if stored.count > 0
+            && !self.poses.skips(part)
+            && self.stored.include_part(index, m, self.bounds, self.part_view)
+        {
             self.emit(stored);
-            if let Some((lo, hi)) = self.stored.bounds[index as usize] {
-                let (lo, hi) = (glam::Vec3::from_array(lo), glam::Vec3::from_array(hi));
-                let center = m.transform_point3((lo + hi) * 0.5);
-                let half = (hi - lo) * 0.5;
-                let r = glam::Mat3::from_mat4(m);
-                let extent =
-                    r.x_axis.abs() * half.x + r.y_axis.abs() * half.y + r.z_axis.abs() * half.z;
-                let (a, b) = (center - extent, center + extent);
-                *self.bounds = Some(match *self.bounds {
-                    Some((l, h)) => (l.min(a), h.max(b)),
-                    None => (a, b),
-                });
-            }
         }
         self.index += 1;
         for child in &part.children {
@@ -707,6 +744,59 @@ mod tests {
     use super::*;
     use crate::gfx::entity_skin::expand;
     use crate::mobs::{Mob, MobData, MobTypes, render};
+
+    #[test]
+    fn offscreen_parts_keep_visible_children_layers_and_edge_vertices() {
+        let face = |name: &str| {
+            Part::parse(
+                name,
+                &serde_json::json!({
+                    "pose": [0, 0, 0, 0, 0, 0, 1, 1, 1],
+                    "polygons": [[[0, 0, 0, 0, 0], [0, 16, 0, 0, 1],
+                                  [0, 16, 16, 1, 1], [0, 0, 16, 1, 0]]],
+                    "normals": [[1, 0, 0]]
+                }),
+            )
+        };
+        let mut root = face("root");
+        let mut parent = face("outside");
+        parent.children.push(face("inside"));
+        root.children.push(parent);
+        root.children.push(face("edge"));
+        let model = Arc::new(root);
+        let mut poses = Poses::new(&model);
+        poses.get("outside")[0] = 32.0;
+        poses.get("inside")[0] = -24.0;
+        poses.get("edge")[0] = 16.25;
+        let view = JoinedFrusta::from(crate::gfx::Frustum::boxed(-glam::Vec3::ONE, glam::Vec3::ONE));
+        let paint = Paint {
+            uv: [0.0, 0.0, 1.0, 1.0],
+            scroll: 0.0,
+            color: u32::MAX,
+            light: 0x70a0,
+            overlay: 0,
+        };
+        for cached in [false, true] {
+            let mut models = SkinModels::default();
+            let mut frame = SkinFrame::default();
+            models.set_rotation_cache_enabled(cached);
+            let mut skin = Skin::new(&mut models, &mut frame).with_part_view(Some(&view));
+            let away = glam::Mat4::from_translation(glam::Vec3::X * 4.0);
+            assert!(skin.draw(&model, away, &poses, paint));
+            assert!(skin.frame.parts.is_empty());
+            assert!(skin.frame.jobs.is_empty());
+            for overlay in [0, 1] {
+                assert!(skin.draw(&model, glam::Mat4::IDENTITY, &poses, Paint { overlay, ..paint }));
+            }
+            let drawn = expand(&frame.new_model, &frame);
+            assert_eq!(drawn.len(), 24);
+            for (layer, vertices) in drawn.chunks_exact(12).enumerate() {
+                assert!(vertices.iter().all(|vertex| vertex.layer == layer as u32));
+                let positions: Vec<_> = vertices.chunks_exact(4).map(|quad| quad[0].pos[0]).collect();
+                assert_eq!(positions, [0.0, 0.5, 1.015625]);
+            }
+        }
+    }
 
     #[test]
     fn rotation_cache_can_be_bypassed_between_frames() {
