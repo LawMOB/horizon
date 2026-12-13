@@ -310,6 +310,8 @@ fn faded(code: u32, local: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> bool {
     let start = f32((h ^ (h >> 15u)) & 1023u) / 2048.0;
     let ramp = clamp((progress - start) * 2.0, 0.0, 1.0);
     let shown = select(ramp, 1.0 - ramp, out);
+    if shown <= 0.0 { return true; }
+    if shown >= 1.0 { return false; }
     let n = abs(cross(dx, dy));
     var plane = local.xy;
     if n.x >= n.y && n.x >= n.z {
@@ -725,6 +727,7 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
 }
 fn emissive_overlay_layer(sprite_layer: u32, count: u32) -> u32 {
     let limit = min(count, 128u);
+    if limit == 0u { return 0xffffffffu; }
     if limit <= 8u {
         for (var i = 0u; i < limit; i++) {
             let pair = globals.emissive_layers[i];
@@ -737,9 +740,13 @@ fn emissive_overlay_layer(sprite_layer: u32, count: u32) -> u32 {
         }
         return 0xffffffffu;
     }
+    if sprite_layer < globals.emissive_layers[0].x ||
+       sprite_layer > globals.emissive_layers[limit - 1u].x {
+        return 0xffffffffu;
+    }
     var low = 0u;
     var high = limit;
-    for (var step = 0u; step < 7u && low < high; step++) {
+    for (var step = 0u; step < 8u && low < high; step++) {
         let middle = low + (high - low) / 2u;
         if globals.emissive_layers[middle].x < sprite_layer {
             low = middle + 1u;
@@ -798,10 +805,11 @@ fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
-    var color = texel * in.color;
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
-    if color.a < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
-    return solid_finish(in, texel, color, du, dv);
+    let alpha = texel.a * in.color.a;
+    let coverage = mix(globals.fog_color.a * alpha, alpha, in.visibility);
+    if coverage < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
+    let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
+    return solid_finish(in, texel, vec4(rgb, coverage), du, dv);
 }
 @fragment fn fs_solid(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
