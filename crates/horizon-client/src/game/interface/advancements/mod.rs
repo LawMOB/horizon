@@ -668,16 +668,17 @@ impl Game<'_> {
             log::warn!("{e}");
         }
     }
-    pub(super) fn advancements_record(&self) -> Option<(std::path::PathBuf, Value)> {
+    pub(super) fn advancements_save_snapshot(
+        &self,
+    ) -> Option<(std::path::PathBuf, Progress, Arc<Tree>)> {
         if !self.adv.loaded || self.remote.is_some() || self.no_player_here() {
             return None;
         }
-        let path = self.adv_path()?;
-        let json = self
-            .adv
-            .progress
-            .to_json(&self.adv.tree, horizon_world::DATA_VERSION);
-        Some((path, json))
+        Some((
+            self.adv_path()?,
+            self.adv.progress.clone(),
+            Arc::clone(&self.adv.tree),
+        ))
     }
     /// The player as predicates see it.
     /// The predicate view of a command target.
