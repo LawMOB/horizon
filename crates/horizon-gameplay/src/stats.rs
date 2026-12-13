@@ -49,6 +49,14 @@ pub struct Stats {
     dirty: BTreeMap<String, BTreeSet<String>>,
 }
 
+/// Immutable values needed to encode a statistics file off the tick thread.
+#[derive(Clone)]
+pub struct SaveSnapshot {
+    values: BTreeMap<String, BTreeMap<String, i32>>,
+    tick_counters: [i32; 5],
+    tick_present: u8,
+}
+
 /// `minecraft:` and `name`, given to `f` from the stack when short: some
 /// counters go up every tick for every player, and they are found without
 /// a string made for each.
@@ -309,49 +317,75 @@ impl Stats {
     /// `ServerStatsCounter.toJson`: what `write` puts in the file, and what a
     /// hand-over's record carries (`player-export`).
     pub fn to_json(&self) -> serde_json::Value {
-        const CUSTOM_TY: &str = "minecraft:custom";
-        let mut stats = serde_json::Map::new();
-        let insert_custom = |stats: &mut serde_json::Map<String, serde_json::Value>,
-                             existing: Option<&BTreeMap<String, i32>>| {
-            let mut entries = serde_json::Map::new();
-            if let Some(m) = existing {
-                for (k, v) in m {
-                    entries.insert(k.clone(), (*v).into());
-                }
-            }
-            for (idx, key) in TICK_KEYS.iter().enumerate() {
-                if self.tick_present & (1 << idx) != 0 {
-                    entries.insert((*key).to_owned(), self.tick_counters[idx].into());
-                }
-            }
-            if !entries.is_empty() {
-                stats.insert(CUSTOM_TY.to_owned(), serde_json::Value::Object(entries));
-            }
-        };
-        let mut custom_written = false;
-        for (ty, m) in &self.values {
-            if self.tick_present != 0 && !custom_written && ty.as_str() >= CUSTOM_TY {
-                custom_written = true;
-                if ty == CUSTOM_TY {
-                    insert_custom(&mut stats, Some(m));
-                    continue;
-                }
-                insert_custom(&mut stats, None);
-            }
-            if !m.is_empty() {
-                let entries: serde_json::Map<String, serde_json::Value> =
-                    m.iter().map(|(k, v)| (k.clone(), (*v).into())).collect();
-                stats.insert(ty.clone(), serde_json::Value::Object(entries));
+        stats_json(&self.values, &self.tick_counters, self.tick_present)
+    }
+    /// Copy only save data, leaving tick events and dirty-tracking state on the game thread.
+    pub fn save_snapshot(&self) -> SaveSnapshot {
+        SaveSnapshot {
+            values: self.values.clone(),
+            tick_counters: self.tick_counters,
+            tick_present: self.tick_present,
+        }
+    }
+}
+
+impl SaveSnapshot {
+    /// Encodes the same JSON as [`Stats::to_json`].
+    pub fn to_json(&self) -> serde_json::Value {
+        stats_json(&self.values, &self.tick_counters, self.tick_present)
+    }
+}
+
+fn stats_json(
+    values: &BTreeMap<String, BTreeMap<String, i32>>,
+    tick_counters: &[i32; 5],
+    tick_present: u8,
+) -> serde_json::Value {
+    const CUSTOM_TY: &str = "minecraft:custom";
+    let mut stats = serde_json::Map::new();
+    let insert_custom = |stats: &mut serde_json::Map<String, serde_json::Value>,
+                         existing: Option<&BTreeMap<String, i32>>| {
+        let mut entries = serde_json::Map::new();
+        if let Some(m) = existing {
+            for (k, v) in m {
+                entries.insert(k.clone(), (*v).into());
             }
         }
-        if self.tick_present != 0 && !custom_written {
+        for (idx, key) in TICK_KEYS.iter().enumerate() {
+            if tick_present & (1 << idx) != 0 {
+                entries.insert((*key).to_owned(), tick_counters[idx].into());
+            }
+        }
+        if !entries.is_empty() {
+            stats.insert(CUSTOM_TY.to_owned(), serde_json::Value::Object(entries));
+        }
+    };
+    let mut custom_written = false;
+    for (ty, m) in values {
+        if tick_present != 0 && !custom_written && ty.as_str() >= CUSTOM_TY {
+            custom_written = true;
+            if ty == CUSTOM_TY {
+                insert_custom(&mut stats, Some(m));
+                continue;
+            }
             insert_custom(&mut stats, None);
         }
-        serde_json::json!({
-            "stats": stats,
-            "DataVersion": horizon_world::DATA_VERSION,
-        })
+        if !m.is_empty() {
+            let entries: serde_json::Map<String, serde_json::Value> =
+                m.iter().map(|(k, v)| (k.clone(), (*v).into())).collect();
+            stats.insert(ty.clone(), serde_json::Value::Object(entries));
+        }
     }
+    if tick_present != 0 && !custom_written {
+        insert_custom(&mut stats, None);
+    }
+    serde_json::json!({
+        "stats": stats,
+        "DataVersion": horizon_world::DATA_VERSION,
+    })
+}
+
+impl Stats {
     /// `ServerStatsCounter.save`: written whole (`save::write_durable`), so a crash or a full disk
     /// leaves the old file; a failure is logged.
     pub fn write(&self, path: &Path) {
@@ -451,6 +485,14 @@ pub fn phantom_group_size(random: &mut impl RandomSource, difficulty_id: i32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_snapshot_encodes_the_same_values_as_live_stats() {
+        let mut stats = Stats::default();
+        stats.add("mined", "minecraft:stone", 3);
+        stats.add_tick_mask(0b10101, false);
+        assert_eq!(stats.save_snapshot().to_json(), stats.to_json());
+    }
 
     /// `PlayerList.locateStatsFile`: a stats file an older version named after the player is moved
     /// to the uuid file the first time it is asked for; a uuid file that is already there wins, and
