@@ -81,10 +81,13 @@ struct Out {
     @location(13) @interpolate(flat) tier: u32,
 }
 // Shipped light.glsl; normals are already transformed and RGBA8_SNORM packed.
-fn entity_light(normal: vec3<f32>, nether: bool) -> f32 {
+fn entity_light(normal: vec3<f32>, nether: bool) -> vec2<f32> {
     let l0 = normalize(vec3(0.2, 1.0, -0.7));
     let l1 = normalize(vec3(-0.2, select(1.0, -1.0, nether), 0.7));
-    return min(1.0, (max(0.0, dot(l0, normal)) + max(0.0, dot(l1, normal))) * 0.6 + 0.4);
+    let first = dot(l0, normal);
+    let second = dot(l1, normal);
+    let sides = max(vec2(0.0), vec2(first, -first)) + max(vec2(0.0), vec2(second, -second));
+    return min(vec2(1.0), sides * 0.6 + vec2(0.4));
 }
 // The OverlayTexture texel entity.vsh fetches (constants from overlay.rs):
 // the hurt red for overlays 1 and 8, the white row at column 15 for the
@@ -151,9 +154,10 @@ fn entity_vertex(position: vec3<f32>, uv: vec2<f32>,
     // -126/127 shades like -127 and also culls (entityCutoutCull models such as the bat, and the
     // entitySolid decorated pot).
     out.cull = select(0u, 1u, (normal.w > 0.0 && normal.w < 0.5) || (normal.w < 0.0 && normal.w > -0.996));
-    if abs(normal.w) >= 0.5 {
-        c = vec4(c.rgb * entity_light(normal.xyz, globals.time.y != 0.0), c.a);
-        back = select(c, vec4(back.rgb * entity_light(-normal.xyz, globals.time.y != 0.0), back.a), normal.w < 0.0);
+    if abs(normal.w) >= 0.5 && globals.hdr_light.x < 0.5 {
+        let shade = entity_light(normal.xyz, globals.time.y != 0.0);
+        c = vec4(c.rgb * shade.x, c.a);
+        back = select(c, vec4(back.rgb * shade.y, back.a), normal.w < 0.0);
     }
     out.color = c;
     out.back_color = back;
