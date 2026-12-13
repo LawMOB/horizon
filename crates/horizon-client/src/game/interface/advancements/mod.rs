@@ -668,6 +668,17 @@ impl Game<'_> {
             log::warn!("{e}");
         }
     }
+    pub(super) fn advancements_record(&self) -> Option<(std::path::PathBuf, Value)> {
+        if !self.adv.loaded || self.remote.is_some() || self.no_player_here() {
+            return None;
+        }
+        let path = self.adv_path()?;
+        let json = self
+            .adv
+            .progress
+            .to_json(&self.adv.tree, horizon_world::DATA_VERSION);
+        Some((path, json))
+    }
     /// The player as predicates see it.
     /// The predicate view of a command target.
     pub(super) fn entity_view_of(&self, t: super::commands::Target) -> EntityView {
