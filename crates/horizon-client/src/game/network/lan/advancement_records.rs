@@ -74,9 +74,12 @@ impl Game<'_> {
         ];
         if let Some(play) = host.play.get(&guest.conn) {
             records.push(
-                horizon_client::lan::playerdata::RecordSnapshot::Stats(
+                horizon_client::lan::playerdata::RecordSnapshot::DeferredJson(
                     super::stats::player_json(&self.world_root, "stats", uuid),
-                    play.stats.save_snapshot(),
+                    Box::new({
+                        let snapshot = play.stats.save_snapshot();
+                        move || snapshot.to_json()
+                    }),
                 ),
             );
         }
