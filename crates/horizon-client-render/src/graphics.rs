@@ -860,6 +860,10 @@ pub struct Graphics {
     pub leaf_culling: LeafCullingMode,
     /// Draw regular ice opaque in the solid pass, without its see-through texture.
     pub opaque_ice: bool,
+    /// Disable directional face shading of vanilla block models.
+    pub no_block_shading: bool,
+    /// Disable normal-based directional shading of vanilla entities.
+    pub no_entity_shading: bool,
     /// Cache settled shulker-box models.
     pub cache_shulker_boxes: bool,
     /// Cache sign-text geometry.
@@ -1000,6 +1004,8 @@ impl Default for Graphics {
                 LeafCullingMode::Off
             },
             opaque_ice: false,
+            no_block_shading: false,
+            no_entity_shading: false,
             cache_shulker_boxes: false,
             // Sign text has used its renderer cache independently of the new model caches.
             cache_signs: true,
@@ -1157,6 +1163,8 @@ impl Graphics {
                 }
                 "leafCullingMigration" => leaf_culling_migration_seen = value == "1",
                 "opaqueIce" => g.opaque_ice = flag(g.opaque_ice),
+                "noBlockShading" => g.no_block_shading = flag(g.no_block_shading),
+                "noEntityShading" => g.no_entity_shading = flag(g.no_entity_shading),
                 "parallelTick" => g.parallel_tick = ParallelTickMode::parse(value),
                 "blockEntityCache" => {
                     let enabled = flag(false);
@@ -1282,7 +1290,7 @@ impl Graphics {
     }
     pub fn serialize(&self) -> String {
         let mut text = format!(
-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nleafCullingMigration:1\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
+            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nleafCullingMigration:1\nopaqueIce:{}\nnoBlockShading:{}\nnoEntityShading:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\npbrBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrColorBoost:{}\nhdrLook:{}\nbatteryMode:{}\nshadowCache:{}\nrayTracing:{}\ngraphicsApi:{}\npickedShaderPack:{}\nbatchTranslucent:{}\ngpuCulling:{}\nparallelTick:{}\n",
             self.preset.name(),
             self.lod_distance,
             self.far_detail.name(),
@@ -1292,6 +1300,8 @@ impl Graphics {
             self.particle_culling.name(),
             self.leaf_culling.name(),
             bool_text(self.opaque_ice),
+            bool_text(self.no_block_shading),
+            bool_text(self.no_entity_shading),
             bool_text(self.cache_shulker_boxes),
             bool_text(self.cache_signs),
             bool_text(self.cache_decorated_pots),
@@ -1700,6 +1710,8 @@ mod tests {
             particle_culling: ParticleCullingMode::Asynchronous,
             leaf_culling: LeafCullingMode::SolidAggressive,
             opaque_ice: true,
+            no_block_shading: true,
+            no_entity_shading: true,
             cache_shulker_boxes: true,
             cache_signs: true,
             cache_decorated_pots: true,
@@ -1893,12 +1905,31 @@ mod tests {
         let old = Graphics::parse("hdr:true\nhdrKey:key.keyboard.h\nhdrPeak:1000\n");
         assert_eq!((old.hdr, old.hdr_peak), (HdrMode::On, 1000));
         assert!(!old.serialize().contains("hdrKey"));
-        assert_eq!(
-            Graphics::parse(
-                "workers:abc\nsky:maybe\ncullLeaves:true\nentityCulling:maybe\nleafCulling:maybe\n"
-            ),
-            Graphics::default()
+        let invalid = Graphics::parse(
+            "workers:abc\nsky:maybe\ncullLeaves:true\nentityCulling:maybe\nleafCulling:maybe\n",
         );
+        assert_eq!(invalid.preset, Graphics::default().preset);
+        assert!(!invalid.sky);
+        assert_eq!(invalid.entity_culling, Graphics::default().entity_culling);
+        assert_eq!(invalid.leaf_culling, LeafCullingMode::Off);
+    }
+
+    #[test]
+    fn shading_options_default_off_and_round_trip() {
+        let defaults = Graphics::default();
+        assert!(!defaults.no_block_shading);
+        assert!(!defaults.no_entity_shading);
+        assert_eq!(Graphics::parse(""), defaults);
+
+        let settings = Graphics {
+            no_block_shading: true,
+            no_entity_shading: true,
+            ..defaults
+        };
+        assert_eq!(Graphics::parse(&settings.serialize()), settings);
+        let legacy = Graphics::parse("bushyLeaves:true\n");
+        assert_eq!(legacy, defaults);
+        assert!(!legacy.serialize().contains("bushyLeaves"));
     }
 
     #[test]
