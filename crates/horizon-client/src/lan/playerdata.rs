@@ -423,10 +423,34 @@ fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
         .map_err(|e| format!("{} is not saved: {e}", snapshot.file.display()))
 }
 
+pub(crate) enum RecordSnapshot {
+    Json(PathBuf, serde_json::Value),
+    Stats(PathBuf, horizon_gameplay::stats::SaveSnapshot),
+    Advancements(PathBuf, crate::advancements::Progress, Arc<crate::advancements::Tree>),
+}
+
 enum Write {
     Player(Snapshot),
-    Records(Vec<(PathBuf, serde_json::Value)>),
+    Records(Vec<RecordSnapshot>),
     Metadata(Box<crate::save::metadata::Snapshot>, Option<SavedPlayer>),
+}
+
+fn write_json(file: &Path, json: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(json)
+        .map_err(|error| format!("{} is not saved: {error}", file.display()))?;
+    crate::save::write_durable(file, &bytes)
+        .map_err(|error| format!("{} is not saved: {error}", file.display()))
+}
+
+fn write_record(record: RecordSnapshot) -> Result<(), String> {
+    match record {
+        RecordSnapshot::Json(file, json) => write_json(&file, &json),
+        RecordSnapshot::Stats(file, snapshot) => write_json(&file, &snapshot.to_json()),
+        RecordSnapshot::Advancements(file, progress, tree) => write_json(
+            &file,
+            &progress.to_json(&tree, horizon_world::DATA_VERSION),
+        ),
+    }
 }
 
 fn write_job(job: Write) -> Result<Option<SavedPlayer>, String> {
@@ -438,16 +462,9 @@ fn write_job(job: Write) -> Result<Option<SavedPlayer>, String> {
             .map_err(|error| format!("the world metadata is not saved: {error}")),
         Write::Records(records) => {
             let mut failed = None;
-            for (file, json) in records {
-                let result = serde_json::to_vec_pretty(&json)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| {
-                        crate::save::write_durable(&file, &bytes).map_err(|e| e.to_string())
-                    });
-                if let Err(error) = result {
-                    failed.get_or_insert_with(|| {
-                        format!("{} is not saved: {error}", file.display())
-                    });
+            for record in records {
+                if let Err(error) = write_record(record) {
+                    failed.get_or_insert(error);
                 }
             }
             match failed {
@@ -498,10 +515,20 @@ impl Autosaves {
         }));
     }
 
-    /// Immutable record values are formatted, atomically replaced and synced by the same
-    /// FIFO as player snapshots. Call completed(true) before a newer synchronous record save.
-    /// These jobs do not emit player-data save receipts.
+    /// Immutable records are encoded, atomically replaced and synced by the same FIFO as player
+    /// snapshots. Call completed(true) before a newer synchronous record save.
     pub fn enqueue_records(&mut self, records: Vec<(PathBuf, serde_json::Value)>) {
+        if !records.is_empty() {
+            self.enqueue_record_snapshots(
+                records
+                    .into_iter()
+                    .map(|(file, json)| RecordSnapshot::Json(file, json))
+                    .collect(),
+            );
+        }
+    }
+
+    pub(crate) fn enqueue_record_snapshots(&mut self, records: Vec<RecordSnapshot>) {
         if !records.is_empty() {
             self.enqueue_job(Write::Records(records));
         }
