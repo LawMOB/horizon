@@ -81,9 +81,12 @@ impl Game<'_> {
             if background {
                 let mut records = Vec::with_capacity(2);
                 if let Some((file, snapshot)) = self.stats_save_snapshot() {
-                    records.push(horizon_client::lan::playerdata::RecordSnapshot::Stats(
-                        file, snapshot,
-                    ));
+                    records.push(
+                        horizon_client::lan::playerdata::RecordSnapshot::DeferredJson(
+                            file,
+                            Box::new(move || snapshot.to_json()),
+                        ),
+                    );
                 }
                 if let Some((file, progress, tree)) = self.advancements_save_snapshot() {
                     records.push(
