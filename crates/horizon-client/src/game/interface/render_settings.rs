@@ -164,6 +164,9 @@ impl Game<'_> {
 
     pub(super) fn apply_settings(&mut self) {
         self.bind_mod_mappings();
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_no_entity_shading(self.settings.horizon.no_entity_shading);
+        }
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
         let abilities = self.chat_abilities();
         self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
@@ -180,6 +183,7 @@ impl Game<'_> {
             s.better_grass_mode(),
             s.horizon.opaque_ice,
             leaf_culling,
+            s.horizon.no_block_shading,
         ) != (
             st.biome_blend,
             st.smooth_lighting,
@@ -187,6 +191,7 @@ impl Game<'_> {
             st.better_grass_mode,
             st.opaque_ice,
             st.leaf_culling,
+            st.no_block_shading,
         );
         self.streaming.biome_blend = self.settings.biome_blend;
         self.streaming.smooth_lighting = self.settings.smooth_lighting;
@@ -194,6 +199,7 @@ impl Game<'_> {
         self.streaming.better_grass_mode = self.settings.better_grass_mode();
         self.streaming.opaque_ice = self.settings.horizon.opaque_ice;
         self.streaming.leaf_culling = leaf_culling;
+        self.streaming.no_block_shading = self.settings.horizon.no_block_shading;
         if reload {
             self.all_sections_changed();
         }
