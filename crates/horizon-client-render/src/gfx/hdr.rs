@@ -265,6 +265,7 @@ impl Targets {
 /// (`composite`).
 struct Layered {
     tonemap: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
+    tonemap_backdrop: wgpu::RenderPipeline,
     keep: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
     composite: (wgpu::BindGroupLayout, wgpu::RenderPipeline),
     /// Compiled only when a screenshot needs it, for its readback format and HUD mode.
@@ -323,6 +324,7 @@ pub struct Hdr {
     targets: Option<Targets>,
     /// `HORIZON_HDR_DEBUG=1`: grey what isn't expanded, tint what is magenta.
     debug: bool,
+    coverage_debug: bool,
     layered: Option<Layered>,
     /// Paper white and peak brightness, in nits.
     pub paper_white: f32,
@@ -456,12 +458,26 @@ impl Hdr {
         };
         // One full-screen pass of hdr.wgsl's `entry` into `format`, reading `layout`; `dither`
         // for the last pass into the HDR10 swapchain (`pq_dither`).
-        let pass = |label, layout: &wgpu::BindGroupLayout, entry, format, dither: bool| {
+        let pass = |label,
+                    layout: &wgpu::BindGroupLayout,
+                    entry,
+                    formats: &[wgpu::TextureFormat],
+                    dither: bool| {
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(layout)],
                 ..Default::default()
             });
+            let targets = formats
+                .iter()
+                .map(|format| {
+                    Some(wgpu::ColorTargetState {
+                        format: *format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })
+                })
+                .collect::<Vec<_>>();
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -481,11 +497,7 @@ impl Hdr {
                         constants: &[("pq_dither", f64::from(u8::from(dither)))],
                         ..Default::default()
                     },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
+                    targets: &targets,
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -494,7 +506,7 @@ impl Hdr {
         let layout_bindings: &[u32] = if coverage { &[0, 3, 4, 5] } else { &[0, 3] };
         let display = layout("Horizon HDR bindings", layout_bindings, true);
         let pipeline_for =
-            |format, dither| pass("Horizon HDR", &display, entry_point, format, dither);
+            |format, dither| pass("Horizon HDR", &display, entry_point, &[format], dither);
         let params = || {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Horizon HDR parameters"),
@@ -504,21 +516,28 @@ impl Hdr {
             })
         };
         let layered = coverage.then(|| {
-            let with = |label, textures: &[u32], params, entry, format| {
+            let with = |label, textures: &[u32], params, entry, formats: &[wgpu::TextureFormat]| {
                 let layout = layout(label, textures, params);
-                let pipeline = pass(label, &layout, entry, format, false);
+                let pipeline = pass(label, &layout, entry, formats, false);
                 (layout, pipeline)
             };
             let hud = super::hud_coverage::HUD_FORMAT;
             Layered {
-                tonemap: with("Horizon HDR tone curve", &[1], true, "fs_tonemap", format),
-                keep: with("Horizon HDR HUD backdrop", &[0], false, "fs_keep", hud),
+                tonemap: with("Horizon HDR tone curve", &[1], true, "fs_tonemap", &[format]),
+                tonemap_backdrop: pass(
+                    "Horizon HDR tone curve and HUD backdrop",
+                    &layout("Horizon HDR tone curve and HUD backdrop", &[1], true),
+                    "fs_tonemap_keep",
+                    &[format, hud],
+                    false,
+                ),
+                keep: with("Horizon HDR HUD backdrop", &[0], false, "fs_keep", &[hud]),
                 composite: with(
                     "Horizon HDR composite",
                     &[0, 4, 5],
                     true,
                     "fs_composite",
-                    format,
+                    &[format],
                 ),
                 screenshot: None,
                 params: params(),
@@ -535,6 +554,7 @@ impl Hdr {
             format,
             targets: None,
             debug: debug == Some("1"),
+            coverage_debug,
             layered,
             paper_white: 200.0,
             peak: 1000.0,
@@ -860,6 +880,56 @@ impl Hdr {
             "HDR tone curve",
             timing,
         );
+        t.swap_frames();
+        Some(t.frame.clone())
+    }
+
+    pub fn tonemap_and_backdrop(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        timing: Option<&mut super::pack_timing::PassTiming>,
+    ) -> Option<wgpu::Texture> {
+        if self.coverage_debug {
+            return None;
+        }
+        let l = self.layered.as_ref()?;
+        let t = self.targets.as_mut()?;
+        let group = t.passes.as_ref()?.first()?;
+        let alternate = t.alternate.as_ref()?;
+        let hud = t.hud.as_ref()?;
+        let frame = alternate.frame.create_view(&Default::default());
+        let hud = hud.create_view(&Default::default());
+        let attachments = [
+            Some(wgpu::RenderPassColorAttachment {
+                view: &frame,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            }),
+            Some(wgpu::RenderPassColorAttachment {
+                view: &hud,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            }),
+        ];
+        let label = "HDR tone curve and HUD backdrop";
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            timestamp_writes: timing.and_then(|t| t.writes(label)),
+            color_attachments: &attachments,
+            ..Default::default()
+        });
+        pass.set_pipeline(&l.tonemap_backdrop);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
         t.swap_frames();
         Some(t.frame.clone())
     }
