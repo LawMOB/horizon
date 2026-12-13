@@ -80,13 +80,19 @@ impl Game<'_> {
         if !self.keep_owner_files {
             if background {
                 let mut records = Vec::with_capacity(2);
-                if let Some(record) = self.stats_record() {
-                    records.push(record);
+                if let Some((file, snapshot)) = self.stats_save_snapshot() {
+                    records.push(horizon_client::lan::playerdata::RecordSnapshot::Stats(
+                        file, snapshot,
+                    ));
                 }
-                if let Some(record) = self.advancements_record() {
-                    records.push(record);
+                if let Some((file, progress, tree)) = self.advancements_save_snapshot() {
+                    records.push(
+                        horizon_client::lan::playerdata::RecordSnapshot::Advancements(
+                            file, progress, tree,
+                        ),
+                    );
                 }
-                self.player_autosaves.enqueue_records(records);
+                self.player_autosaves.enqueue_record_snapshots(records);
             } else {
                 self.save_stats();
                 self.save_advancements();
