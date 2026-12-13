@@ -39,6 +39,84 @@ const SHADE: u32 = 0xc000_0000;
 const MENU_FACE: u32 = 0xffc6_c6c6;
 const MENU_OFF: u32 = 0xff60_6060;
 
+/// UIKit reports physical pixels of the full view, including safe-area margins.
+/// The Metal surface can still have its previous size during a resize. Keep
+/// this conversion independent of the aspect used by menu cursor events.
+#[cfg(any(target_os = "ios", test))]
+fn touch_on_surface(
+    at: winit::dpi::PhysicalPosition<f64>,
+    view: winit::dpi::PhysicalSize<u32>,
+    surface: [u32; 2],
+) -> winit::dpi::PhysicalPosition<f64> {
+    if surface == [view.width, view.height]
+        || view.width == 0
+        || view.height == 0
+        || surface.contains(&0)
+    {
+        return at;
+    }
+    winit::dpi::PhysicalPosition::new(
+        at.x * f64::from(surface[0]) / f64::from(view.width),
+        at.y * f64::from(surface[1]) / f64::from(view.height),
+    )
+}
+
+/// Both the close controls and the gameplay/editor layout use native GUI units.
+fn native_touch_point(at: winit::dpi::PhysicalPosition<f64>, scale: f32) -> (f32, f32) {
+    (at.x as f32 / scale, at.y as f32 / scale)
+}
+
+#[cfg(test)]
+#[test]
+fn native_icon_hits_follow_the_displayed_surface_during_resize() {
+    use horizon_client_input::touch::TouchControls;
+    use horizon_client_render::hud::GuiScale;
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
+
+    let surface = [1920, 1080];
+    let inputs = GuiScale {
+        requested: 0,
+        unicode: false,
+    };
+    let native = HudBatch::native(surface, inputs);
+    // A 1:1 HUD on the same screen would be 360 units wide at scale 3.
+    // The controls still occupy 480 by 270 units at scale 4.
+    let safe = Area {
+        x: 20.0,
+        y: 0.0,
+        w: 440.0,
+        h: 262.0,
+    };
+    let mut controls = TouchControls::default();
+    let layout = controls.layout(native.width, native.height, safe);
+    for (view, x, y) in [
+        (PhysicalSize::new(1920, 1080), 1764.0, 972.0),
+        (PhysicalSize::new(2560, 1200), 2352.0, 1080.0),
+    ] {
+        let pixel = touch_on_surface(PhysicalPosition::new(x, y), view, surface);
+        let at = native_touch_point(pixel, native.scale);
+        assert_eq!(layout.button_at(at), Some(TouchButton::Jump));
+        assert_eq!(
+            layout.control_at(at),
+            Some(Control::Button(TouchButton::Jump))
+        );
+    }
+    let view = PhysicalSize::new(2560, 1200);
+    let point = |x, y| {
+        let pixel = touch_on_surface(PhysicalPosition::new(x, y), view, surface);
+        native_touch_point(pixel, native.scale)
+    };
+    let now = Instant::now();
+    controls.touch(&layout, 1, TouchPhase::Started, point(448.0, 916.0), now);
+    controls.touch(&layout, 2, TouchPhase::Started, point(2352.0, 1080.0), now);
+    assert!(controls.stick(&layout).is_some());
+    assert!(controls.pressed(TouchButton::Jump));
+    let close = controls.settings.close_button(safe).area;
+    let chat_close = controls.settings.chat_close_button(safe).area;
+    assert!(close.contains(point(208.0, 84.0)));
+    assert!(chat_close.contains(point(389.0, 84.0)));
+}
+
 fn migrate_legacy_touch_layout(
     legacy: &horizon_client_render::touch::Settings,
     width: f32,
@@ -160,28 +238,66 @@ impl Game<'_> {
         }
     }
 
-    /// The controls' layout on this window, in GUI units, and the GUI scale.
-    fn touch_layout(&self) -> Option<(Layout, f32)> {
-        let batch = self.gui_batch()?;
-        let safe = self.touch_safe(batch.width, batch.height, batch.scale);
-        Some((
-            self.pad.touch.layout(batch.width, batch.height, safe),
-            batch.scale,
-        ))
+    /// Touch controls stay in physical window proportions even when the game
+    /// and its screens use a stretched logical viewport.
+    fn native_touch_batch(&self) -> Option<HudBatch> {
+        self.renderer.as_ref().map(|renderer| {
+            HudBatch::native(
+                [renderer.config.width, renderer.config.height],
+                self.settings.gui_scale_inputs(),
+            )
+        })
     }
 
-    /// The layout for a finger that is already down (it moves or lifts): the
-    /// one of the last frame, so a drag costs no window queries and no layout
-    /// per event. A finger coming down always gets a fresh one.
-    fn touch_layout_for(&mut self, phase: TouchPhase) -> Option<(Layout, f32)> {
-        if phase != TouchPhase::Started
-            && let Some(cached) = self.pad.touch_layout.clone()
-        {
-            return Some(cached);
+    fn native_control_layout(&self, batch: &HudBatch) -> Layout {
+        let safe = self.touch_safe(batch.width, batch.height, batch.scale);
+        let layout = self.pad.touch.layout(batch.width, batch.height, safe);
+        self.touch_hud_hotbar(layout, batch.scale)
+    }
+
+    fn touch_layout(&self) -> Option<(Layout, f32)> {
+        let batch = self.native_touch_batch()?;
+        Some((self.native_control_layout(&batch), batch.scale))
+    }
+
+    /// Before the first frame or after a resize there is no drawn layout yet.
+    fn ensure_touch_layout(&mut self) {
+        if self.pad.touch_layout.is_none() {
+            self.pad.touch_layout = self.touch_layout();
         }
-        let fresh = self.touch_layout()?;
-        self.pad.touch_layout = Some(fresh.clone());
-        Some(fresh)
+    }
+
+    /// Only the hotbar is part of the stretched HUD. Its touch slots follow
+    /// that artwork, while every button and stick stays in native proportions.
+    fn touch_hud_hotbar(&self, mut layout: Layout, native_scale: f32) -> Layout {
+        let Some(renderer) = &self.renderer else {
+            return layout;
+        };
+        let size = [renderer.config.width, renderer.config.height];
+        let viewport = horizon_client::viewport::gui_size(size);
+        if viewport == size {
+            return layout;
+        }
+        let gui = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let ratio = gui.scale / native_scale;
+        let scale_x = size[0] as f32 / viewport[0].max(1) as f32 * ratio;
+        let scale_y = size[1] as f32 / viewport[1].max(1) as f32 * ratio;
+        let safe = layout.safe;
+        for item in &mut layout.items {
+            if item.control != Control::Hotbar {
+                continue;
+            }
+            let (cx, cy) = item.area.centre();
+            let w = item.area.w * scale_x;
+            let h = item.area.h * scale_y;
+            item.area = Area {
+                x: (cx - w / 2.0).min(safe.x + safe.w - w).max(safe.x),
+                y: (cy - h / 2.0).min(safe.y + safe.h - h).max(safe.y),
+                w,
+                h,
+            };
+        }
+        layout
     }
 
     /// The saved layout, read once.
@@ -200,7 +316,7 @@ impl Game<'_> {
                 if !legacy_path.is_file() {
                     return;
                 }
-                let Some(batch) = self.gui_batch() else {
+                let Some(batch) = self.native_touch_batch() else {
                     log::warn!("Horizon: touch controls: cannot migrate {} before the renderer is ready", legacy_path.display());
                     return;
                 };
@@ -232,6 +348,7 @@ impl Game<'_> {
             return;
         }
         self.touch_load();
+        self.pad.touch_layout = None;
         self.pad.touch.open_editor();
     }
 
@@ -247,28 +364,15 @@ impl Game<'_> {
         }
     }
 
-    fn touch_close_button(&self, batch: &HudBatch) -> Option<Area> {
-        let control = self.touch_close_control()?;
+    fn touch_close_button(&self, control: Control, batch: &HudBatch) -> Area {
         let mut safe = self.touch_safe(batch.width, batch.height, batch.scale);
         if control == Control::ChatClose {
-            // The same area drives drawing and hit-testing, including saved
-            // placements near the bottom while the software keyboard is up.
+            // Keep the close button above the software keyboard.
             let bottom = self.chat_height(batch.height, batch.scale);
             safe.h = safe.h.min((bottom - safe.y).max(1.0));
-        }
-        Some(if control == Control::ChatClose {
             self.pad.touch.settings.chat_close_button(safe).area
         } else {
             self.pad.touch.settings.close_button(safe).area
-        })
-    }
-
-    pub(super) fn draw_touch_close(&self, batch: &mut HudBatch) {
-        if let (Some(control), Some(area)) =
-            (self.touch_close_control(), self.touch_close_button(batch))
-        {
-            let opacity = self.pad.touch.settings.placement(control).opacity;
-            draw_inventory_close(batch, &self.gui.atlas, area, opacity);
         }
     }
 
@@ -309,6 +413,21 @@ impl Game<'_> {
     /// The mouse events `touch` stands for: a finger over a menu, or one that
     /// came down while a menu was open. A finger on the controls gives none.
     pub(super) fn touch_event(&mut self, touch: Touch) -> Vec<WindowEvent> {
+        #[cfg(target_os = "ios")]
+        let touch = {
+            let mut touch = touch;
+            if let (Some(window), Some(renderer)) = (&self.window, &self.renderer) {
+                // Use the same view for every phase, even for a drag that
+                // starts before the first frame at a new orientation.
+                let view = window.inner_size();
+                touch.location = touch_on_surface(
+                    touch.location,
+                    view,
+                    [renderer.config.width, renderer.config.height],
+                );
+            }
+            touch
+        };
         if self.touch_input_blocked() {
             // Do not start a new click behind loading, but always relinquish
             // the finger that opened it, even if UIKit cancels its touch.
@@ -338,54 +457,37 @@ impl Game<'_> {
             self.pad.touch.end_touch(touch.id, cancelled, Instant::now());
             return Vec::new();
         }
-        // The layout editor takes every finger, over whatever screen it was
-        // opened from.
-        if !mouse
-            && self.pad.touch.editing()
-            && let Some((layout, scale)) = self.touch_layout_for(touch.phase)
-        {
-            let at = (
-                touch.location.x as f32 / scale,
-                touch.location.y as f32 / scale,
-            );
-            self.pad
-                .touch
-                .touch(&layout, touch.id, touch.phase, at, Instant::now());
-            self.last_input = Instant::now();
-            return Vec::new();
-        }
-        // The inventory close button uses the normal back action.
+        // Native close buttons take precedence over stretched menu widgets.
         if !mouse
             && touch.phase == TouchPhase::Started
-            && let Some(batch) = self.gui_batch()
-            && let Some(close) = self.touch_close_button(&batch)
-            && close.contains((
-                touch.location.x as f32 / batch.scale,
-                touch.location.y as f32 / batch.scale,
-            ))
+            && let Some(control) = self.touch_close_control()
+            && let Some(batch) = self.native_touch_batch()
+            && self
+                .touch_close_button(control, &batch)
+                .contains(native_touch_point(touch.location, batch.scale))
         {
             if let Err(e) = self.pad_back() {
                 log::warn!("Horizon: closing the menu: {e}");
             }
             return Vec::new();
         }
-        if !mouse
-            && self.touch_playing()
-            && let Some((layout, scale)) = self.touch_layout_for(touch.phase)
-        {
-            let at = (
-                touch.location.x as f32 / scale,
-                touch.location.y as f32 / scale,
-            );
-            if touch.phase == TouchPhase::Started {
-                // A finger on the controls is not a controller: a menu it opens
-                // (the inventory, chat) is the finger's, not a pad's focus.
-                self.pad.in_use = false;
+        let editing = self.pad.touch.editing();
+        if !mouse && (editing || self.touch_playing()) {
+            // A tap and the drag that follows use the same layout as the icons.
+            self.ensure_touch_layout();
+            if let Some((layout, scale)) = &self.pad.touch_layout {
+                if !editing && touch.phase == TouchPhase::Started {
+                    self.pad.in_use = false;
+                }
+                let at = native_touch_point(touch.location, *scale);
+                self.pad
+                    .touch
+                    .touch(layout, touch.id, touch.phase, at, Instant::now());
+                self.last_input = Instant::now();
+                if editing && !self.pad.touch.editing() {
+                    self.pad.touch_layout = None;
+                }
             }
-            self.pad
-                .touch
-                .touch(&layout, touch.id, touch.phase, at, Instant::now());
-            self.last_input = Instant::now();
             return Vec::new();
         }
         self.pad.touch_mouse.translate(WindowEvent::Touch(touch))
@@ -412,33 +514,25 @@ impl Game<'_> {
         if self.pad.touch.editing() {
             // The editor is open: no controls act, and its long press ticks.
             self.pad.touch.editor_tick(Instant::now());
-            self.pad.touch_layout = self.touch_layout();
             self.pad.touch_state = PadState::default();
             self.touch_sneak(false);
             self.touch_keys(&[]);
             return;
         }
-        let layout = self
-            .touch_layout()
-            .filter(|_| self.touch_playing())
-            .map(|(layout, scale)| {
-                self.pad.touch_layout = Some((layout.clone(), scale));
-                layout
-            });
-        let Some(layout) = layout else {
-            // A quick tap can leave a pulse after its last finger lifted.
-            // Discard those too, so closing a menu cannot replay an old tap.
-            self.pad.touch.release_all();
-            self.pad.touch_layout = None;
-            self.pad.touch_state = PadState::default();
-            self.touch_sneak(false);
-            self.touch_keys(&[]);
+        if !self.touch_playing() {
+            // Never replay a queued tap after closing a menu.
+            self.release_touch_controls();
+            return;
+        }
+        self.ensure_touch_layout();
+        let Some((layout, _)) = &self.pad.touch_layout else {
+            self.release_touch_controls();
             return;
         };
         // Sneak follows the game's own Sneak option (Toggle or Hold), not the
         // controller's toggle sneak: the touch button is a key, not a pad.
         self.pad.touch.sneak_taps = self.settings.toggle_crouch;
-        let frame = self.pad.touch.frame(&layout, Instant::now());
+        let frame = self.pad.touch.frame(layout, Instant::now());
         self.touch_sneak(frame.held.contains(&TouchButton::Sneak));
         // The player's own buttons press their keys as the keyboard does.
         let mut keys: Vec<KeyCode> = frame
@@ -619,9 +713,27 @@ impl Game<'_> {
         if !TOUCH_CONTROLS {
             return;
         }
-        let safe = self.touch_safe(batch.width, batch.height, batch.scale);
-        let layout = self.pad.touch.layout(batch.width, batch.height, safe);
-        let (dx, dy) = layout.hotbar_offset();
+        let Some((layout, scale)) = self.touch_layout() else {
+            return;
+        };
+        let (dx, dy) = if let Some(renderer) = &self.renderer {
+            let size = [renderer.config.width, renderer.config.height];
+            if horizon_client::viewport::gui_size(size) == size {
+                layout.hotbar_offset()
+            } else {
+                let (cx, cy) = layout.hotbar().centre();
+                let at = horizon_client::viewport::physical_to_gui(
+                    [f64::from(cx * scale), f64::from(cy * scale)],
+                    size,
+                );
+                (
+                    at[0] as f32 / batch.scale - 91.0 - ((batch.width - 182.0) / 2.0).floor(),
+                    at[1] as f32 / batch.scale - 11.0 - (batch.height - 22.0),
+                )
+            }
+        } else {
+            return;
+        };
         if (dx, dy) == (0.0, 0.0) {
             return;
         }
@@ -631,16 +743,38 @@ impl Game<'_> {
         }
     }
 
-    /// The controls over the HUD while playing, or the layout editor.
-    pub(super) fn draw_touch_controls(&self, batch: &mut HudBatch) {
-        if !TOUCH_CONTROLS || !(self.pad.touch.editing() || self.touch_playing()) {
+    /// Project the controls into the stretched batch once. Keep the exact native
+    /// rectangles and scale that produced the visible icons for the next tap.
+    pub(super) fn draw_native_touch_overlay(&mut self, batch: &mut HudBatch, size: [u32; 2]) {
+        if !TOUCH_CONTROLS {
             return;
         }
+        let controls = self.pad.touch.editing() || self.touch_playing();
+        let close = self.touch_close_control();
+        if !controls {
+            self.pad.touch_layout = None;
+            if close.is_none() {
+                return;
+            }
+        }
+        self.touch_load();
+        batch.with_native_metrics(size, self.settings.gui_scale_inputs(), |native| {
+            if controls {
+                let layout = self.native_control_layout(native);
+                self.draw_touch_controls(native, &layout);
+                self.pad.touch_layout = Some((layout, native.scale));
+            } else if let Some(control) = close {
+                let area = self.touch_close_button(control, native);
+                let opacity = self.pad.touch.settings.placement(control).opacity;
+                draw_inventory_close(native, &self.gui.atlas, area, opacity);
+            }
+        });
+    }
+
+    fn draw_touch_controls(&self, batch: &mut HudBatch, layout: &Layout) {
         let atlas = &self.gui.atlas;
-        let safe = self.touch_safe(batch.width, batch.height, batch.scale);
-        let layout = self.pad.touch.layout(batch.width, batch.height, safe);
         if let Some(view) = self.pad.touch.editor() {
-            self.draw_touch_editor(batch, &layout, view);
+            self.draw_touch_editor(batch, layout, view);
             return;
         }
         for item in layout.items.iter().filter(|i| !i.hidden) {
@@ -661,7 +795,7 @@ impl Game<'_> {
                 }
                 Control::Stick => {
                     let r = layout.stick_radius;
-                    let (origin, knob, k) = match self.pad.touch.stick(&layout) {
+                    let (origin, knob, k) = match self.pad.touch.stick(layout) {
                         Some((origin, knob)) => (origin, knob, item.opacity),
                         // At rest it shows faintly where it sits.
                         None => (layout.stick_home, layout.stick_home, item.opacity * 0.6),
@@ -1016,4 +1150,3 @@ fn fit(atlas: &HudAtlas, text: &str, width: f32) -> String {
     }
     out
 }
-
