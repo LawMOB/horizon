@@ -138,7 +138,7 @@ impl GpuTimer {
             resolved: Vec::new(),
         })
     }
-    pub fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    pub fn begin(&mut self, encoder: &mut wgpu::CommandEncoder, sample_markers: bool) {
         if self
             .slots
             .iter()
@@ -152,6 +152,10 @@ impl GpuTimer {
                 if self.slots[slot].state.load(Ordering::Acquire) == DONE {
                     self.resolve(encoder, slot);
                 }
+            }
+            if !sample_markers {
+                self.current = None;
+                return;
             }
         }
         let slot = self.next;
@@ -173,6 +177,10 @@ impl GpuTimer {
         pass.set_pipeline(&markers.start);
         pass.dispatch_workgroups(1, 1, 1);
     }
+    pub fn recording(&self) -> bool {
+        self.current.is_some()
+    }
+
     /// After the frame's last pass into `target` (the frame's own, of `format`).
     pub fn end(
         &mut self,
@@ -373,7 +381,7 @@ mod tests {
         assert_eq!(timer.slots[0].state.load(Ordering::Acquire), FAILED);
         // Later frames must not resolve or copy into the failed readback buffer.
         let mut encoder = device.create_command_encoder(&Default::default());
-        timer.begin(&mut encoder);
+        timer.begin(&mut encoder, true);
         assert!(timer.current.is_none());
         assert!(timer.resolved.is_empty());
         queue.submit([encoder.finish()]);
