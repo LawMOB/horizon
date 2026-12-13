@@ -28,7 +28,7 @@ use crate::{
     blocks::{BlockFacts, RenderShape},
     chunk::{Chunk, MIN_Y},
     graphics::LeafCullingMode,
-    models::catalog::{BakedFace, CullFlags, QuadShape},
+    models::catalog::{BakedFace, CullFlags},
 };
 use horizon_assets::model::Direction as ModelDirection;
 use horizon_core::{biome::BiomeZoom, geometry::Direction, position::BlockPos};
