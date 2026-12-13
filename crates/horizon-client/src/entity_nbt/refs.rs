@@ -31,10 +31,9 @@ pub fn who_by_uuid(
     }
     // Only a loaded mob: the map also holds projectiles, vehicles and items,
     // whose ids mean nothing to `Who`.
-    uuids
-        .iter()
-        .find(|(id, u)| **u == uuid && mobs.iter().any(|m| m.id == **id))
-        .map(|(id, _)| Who::Mob(*id))
+    mobs.iter().find_map(|mob| {
+        (uuids.get(&mob.id) == Some(&uuid)).then_some(Who::Mob(mob.id))
+    })
 }
 
 #[cfg(test)]
