@@ -14144,10 +14144,20 @@ impl Renderer {
         // The layered frame's light eases into the peak, before the camera overlays draw on it,
         // unless a 0.2 pack's own `[tonemap]` did.
         let pack_tonemap = self.executor.is_some_and(|c| c.tone_curve);
+        let mut backdrop_drawn_with_tone = false;
         let tone_mapped = if horizon_tone_curve(layered, world, pack_tonemap) {
             self.hdr
                 .as_mut()
-                .and_then(|hdr| hdr.tonemap(encoder, timing.as_mut()))
+                .and_then(|hdr| {
+                    if frame.screen.is_empty() {
+                        let tone_mapped = hdr.tonemap_and_backdrop(encoder, timing.as_mut());
+                        if tone_mapped.is_some() {
+                            backdrop_drawn_with_tone = true;
+                            return tone_mapped;
+                        }
+                    }
+                    hdr.tonemap(encoder, timing.as_mut())
+                })
         } else {
             None
         };
@@ -14184,8 +14194,10 @@ impl Renderer {
                 pass.draw_indexed(0..6, (i * 4) as i32, 0..1);
             }
         }
-        if let Some(hdr) = &self.hdr {
-            hdr.hud_backdrop(encoder, timing.as_mut());
+        if !backdrop_drawn_with_tone {
+            if let Some(hdr) = &self.hdr {
+                hdr.hud_backdrop(encoder, timing.as_mut());
+            }
         }
         // What the HUD and menus draw on: the layered frame's HUD target, else the frame.
         let hud = self
