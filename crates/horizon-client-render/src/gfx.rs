@@ -2209,6 +2209,7 @@ pub struct Renderer {
     hdr_driver: Option<String>,
     /// Whether the Look setting is Horizon's, kept for the HDR output made when HDR turns on.
     hdr_lighting_setting: bool,
+    no_entity_shading: bool,
     /// Player's hardware ray tracing setting (`Graphics::ray_tracing`).
     ray_tracing_mode: crate::graphics::RayTracingMode,
     /// The shader pack's post-processing, and the dimension (legacy id) it was loaded for.
@@ -5114,9 +5115,6 @@ impl Renderer {
             .and_then(|depth_test| {
                 let mut cull = cull::Cull::pick(&adapter, &device, frame_format, depth_test)?;
                 cull.always = cull_env.as_deref() == Ok("all");
-                if !cull.always && tiled_solid_gpu(&adapter_info) {
-                    cull.min_sections = cull::TILED_MIN_SECTIONS;
-                }
                 Some(cull)
             });
         let depth = Self::depth(&device, &config);
@@ -5426,6 +5424,7 @@ impl Renderer {
             entity_atlas: atlas_view.clone(),
             hdr: None,
             hdr_lighting_setting: true,
+            no_entity_shading: settings.no_entity_shading,
             ray_tracing_mode: settings.ray_tracing,
             emission_stats,
             output_caps,
@@ -7308,6 +7307,10 @@ impl Renderer {
         if let Some(hdr) = &mut self.hdr {
             hdr.look = on;
         }
+    }
+    /// Whether entity normals contribute directional shading.
+    pub fn set_no_entity_shading(&mut self, on: bool) {
+        self.no_entity_shading = on;
     }
     /// Applies the player's `rayTracing` setting (`Graphics::ray_tracing`), dropping or building
     /// `RayScene` immediately when the device supports hardware ray queries.
@@ -9342,7 +9345,7 @@ impl Renderer {
                 self.mipmaps,
             ),
             hdr_light: [
-                0.0,
+                f32::from(self.no_entity_shading),
                 0.0,
                 // HDR output is on.
                 if self.hdr.is_some() { 1.0 } else { 0.0 },
@@ -11624,7 +11627,7 @@ impl Renderer {
                     view_proj: mirrored.to_cols_array_2d(),
                     inverse_view,
                     fog_ends,
-                    hdr_light: [0.0, 0.0, globals.hdr_light[2], 0.0],
+                    hdr_light: [globals.hdr_light[0], 0.0, globals.hdr_light[2], 0.0],
                     ..globals
                 };
                 self.uploads.buffer(
@@ -13680,9 +13683,6 @@ impl Renderer {
                 gpu.copy_stats(&mut encoder, serial, cpu);
             }
         }
-        if let Some(timer) = &mut self.gpu_timer {
-            timer.end(&self.device, &mut encoder, (&view_target, overlay_format));
-        }
         laps.lap("r_passes");
         // The clipped picture for offscreen SDR presentation. Layered screenshots reconstruct
         // their SDR picture in take_readback without changing this or the HDR display targets.
@@ -13744,6 +13744,14 @@ impl Renderer {
                 }
             }
             (None, _) => {}
+        }
+        if let Some(timer) = &mut self.gpu_timer {
+            if let Some(target) = shown {
+                let view = target.create_view(&Default::default());
+                timer.end(&self.device, &mut encoder, (&view, self.config.format));
+            } else {
+                timer.end(&self.device, &mut encoder, (&view_target, overlay_format));
+            }
         }
         // With HDR on, a full-frame screenshot gets an HDR10 copy beside it.
         let hdr_readback = readback
