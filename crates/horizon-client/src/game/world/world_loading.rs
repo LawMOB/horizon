@@ -1453,6 +1453,7 @@ pub(super) fn make_streaming(
     streaming.cutout_leaves = settings.cutout_leaves;
     streaming.better_grass_mode = settings.better_grass_mode();
     streaming.opaque_ice = settings.horizon.opaque_ice;
+    streaming.no_block_shading = settings.horizon.no_block_shading;
     streaming.leaf_culling = settings
         .horizon
         .leaf_culling_effective(&settings.resource_packs);
