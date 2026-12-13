@@ -58,7 +58,7 @@ struct Plan {
     marks: [usize; MARKS],
     /// Where Metal's opaque pass ends and its cutout pass begins in phase 1's calls,
     /// and where its cutout pass begins in phase 2's.
-    pass_calls: [usize; 3],
+    pass_calls: [usize; 5],
     total: u64,
 }
 const QUADS: u32 = u32::MAX;
@@ -161,7 +161,7 @@ pub struct Flat {
     /// Metal's two solid passes over phase 1: the opaque one draws
     /// `calls[..pass_calls[0]]`, the cutout one `calls[pass_calls[1]..phase1_calls]`;
     /// over phase 2, `calls[phase1_calls..pass_calls[2]]` and the rest.
-    pub pass_calls: [usize; 3],
+    pub pass_calls: [usize; 5],
     /// Where a shader pack's shadow camera's solid and translucent calls
     /// begin (`calls.len()` without them): the camera's translucent calls
     /// end at the first.
@@ -360,7 +360,7 @@ fn plan(
     phase1_draws: usize,
     solid_draws: usize,
     marks: [usize; MARKS],
-    passes: [usize; 3],
+    passes: [usize; 5],
     skip: std::ops::Range<usize>,
     align: u64,
     key: impl Fn(u32, Option<u32>) -> u32,
@@ -373,7 +373,7 @@ fn plan(
     segments.clear();
     let (mut phase1_calls, mut solid_calls) = (None, None);
     let mut mark_calls = [None; MARKS];
-    let mut pass_calls = [None; 3];
+    let mut pass_calls = [None; 5];
     let mut total = 0u64;
     let mut by_source: Vec<(Source, Vec<Range>)> = Vec::new();
     for (i, (d, &(page, sorted))) in draws.iter().zip(pages).enumerate() {
@@ -383,21 +383,22 @@ fn plan(
         if i == solid_draws {
             solid_calls = Some(calls.len());
         }
+        let mut starts = i == phase1_draws || i == solid_draws;
         for (k, &from) in marks.iter().enumerate() {
             if i == from {
+                starts = true;
                 mark_calls[k].get_or_insert(calls.len());
             }
         }
         for (k, &from) in passes.iter().enumerate() {
             if i == from {
+                starts = true;
                 pass_calls[k].get_or_insert(calls.len());
             }
         }
         if skip.contains(&i) {
             continue;
         }
-        let starts =
-            i == phase1_draws || i == solid_draws || marks.contains(&i) || passes.contains(&i);
         let page = key(page, sorted);
         match calls.last_mut() {
             Some(last) if last.page == page && !starts => last.count += d[0],
@@ -439,11 +440,14 @@ fn plan(
         solid_calls,
         marks: mark_calls.map(|c| c.unwrap_or(calls.len())),
         pass_calls: {
-            let [opaque, cutout, phase2] = pass_calls.map(|c| c.unwrap_or(calls.len()));
+            let [opaque, cutout, phase2, fade, phase2_fade] =
+                pass_calls.map(|call| call.unwrap_or(calls.len()));
             [
                 opaque.min(phase1_calls),
                 cutout.min(phase1_calls),
                 phase2.clamp(phase1_calls, solid_calls),
+                fade.min(phase1_calls),
+                phase2_fade.clamp(phase1_calls, solid_calls),
             ]
         },
         total,
@@ -649,7 +653,7 @@ impl Flat {
             calls: Vec::new(),
             phase1_calls: 0,
             solid_calls: 0,
-            pass_calls: [0; 3],
+            pass_calls: [0; 5],
             shadow_calls: [0; 2],
             marks: [0; MARKS],
             min_sections,
@@ -816,7 +820,7 @@ impl Flat {
         self.solid_calls = 0;
         self.shadow_calls = [0; 2];
         self.marks = [0; MARKS];
-        self.pass_calls = [0; 3];
+        self.pass_calls = [0; 5];
     }
     /// Builds the frame's index list from `draws` (`DrawIndexedIndirectArgs`:
     /// index count, instances, first index, base vertex, first instance),
@@ -841,7 +845,7 @@ impl Flat {
         phase1_draws: usize,
         solid_draws: usize,
         marks: [usize; MARKS],
-        passes: [usize; 3],
+        passes: [usize; 5],
         skip: std::ops::Range<usize>,
         phase2: Option<&wgpu::Buffer>,
         translucent_arena: bool,
@@ -1457,7 +1461,7 @@ mod tests {
             solid,
             solid,
             [draws.len(); MARKS],
-            [draws.len(), 0, solid],
+            [draws.len(), 0, solid, solid, solid],
             0..0,
             4,
             |page, _| page,
@@ -1507,7 +1511,7 @@ mod tests {
             solid,
             solid,
             [draws.len(); MARKS],
-            [3, 1, solid],
+            [3, 1, solid, solid, solid],
             0..0,
             4,
             |page, _| page,
@@ -1515,7 +1519,7 @@ mod tests {
             &mut ranges,
             &mut segments,
         );
-        assert_eq!((plan.pass_calls, plan.solid_calls), ([3, 1, 4], 4));
+        assert_eq!((plan.pass_calls, plan.solid_calls), ([3, 1, 4, 4, 4], 4));
         let call = |page, first, count| Call { page, first, count };
         assert_eq!(
             calls,
@@ -1527,6 +1531,31 @@ mod tests {
                 call(0, 60, 18)
             ]
         );
+    }
+
+    #[test]
+    fn still_and_fading_cutouts_on_one_page_keep_distinct_calls_in_both_phases() {
+        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
+        let layout = plan(
+            &[[6, 1, 0, 0, 0]; 8],
+            &[(0, None); 8],
+            4,
+            8,
+            [usize::MAX; MARKS],
+            [1, 1, 5, 3, 7],
+            0..0,
+            4,
+            |page, _| page,
+            &mut calls,
+            &mut ranges,
+            &mut segments,
+        );
+        assert_eq!((layout.phase1_calls, layout.solid_calls), (3, 6));
+        assert_eq!(layout.pass_calls, [1, 1, 4, 2, 5]);
+        let counts: Vec<_> = calls.iter().map(|call| call.count).collect();
+        assert_eq!(counts, [6, 12, 6, 6, 12, 6]);
+        let seen: Vec<_> = ranges[4..8].iter().map(|range| range[3]).collect();
+        assert_eq!(seen, [0, 1, 1, 2]);
     }
 
     /// A shader pack's shadow draws follow the camera's, and a world view's follow them, in
@@ -1547,7 +1576,7 @@ mod tests {
             solid,
             solid,
             marks,
-            [camera, 0, solid],
+            [camera, 0, solid, solid, solid],
             0..0,
             4,
             |page, _| page,
@@ -1594,7 +1623,7 @@ mod tests {
             solid,
             solid,
             marks,
-            [camera, 0, solid],
+            [camera, 0, solid, solid, solid],
             camera..camera + 2,
             4,
             |page, _| page,
@@ -1634,7 +1663,7 @@ mod tests {
             2,
             solid,
             [draws.len(); MARKS],
-            [draws.len(), 0, solid],
+            [draws.len(), 0, solid, 2, solid],
             0..0,
             4,
             |page, _| page,
@@ -1648,7 +1677,7 @@ mod tests {
                 phase1_calls: 1,
                 solid_calls: 3,
                 marks: [4; MARKS],
-                pass_calls: [1, 0, 3],
+                pass_calls: [1, 0, 3, 1, 3],
                 total: 6 * 13
             }
         );
@@ -1754,7 +1783,7 @@ mod tests {
                 phase1,
                 solid,
                 [draws.len(); MARKS],
-                [draws.len(), 0, solid],
+                [draws.len(), 0, solid, phase1, solid],
                 0..0,
                 align,
                 |page, _| page,
