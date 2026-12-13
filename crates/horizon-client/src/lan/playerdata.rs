@@ -423,7 +423,7 @@ fn write_snapshot(snapshot: Snapshot) -> Result<SavedPlayer, String> {
         .map_err(|e| format!("{} is not saved: {e}", snapshot.file.display()))
 }
 
-pub(crate) enum RecordSnapshot {
+pub enum RecordSnapshot {
     Json(PathBuf, serde_json::Value),
     DeferredJson(PathBuf, Box<dyn FnOnce() -> serde_json::Value + Send>),
     Advancements(PathBuf, crate::advancements::Progress, Arc<crate::advancements::Tree>),
@@ -528,7 +528,7 @@ impl Autosaves {
         }
     }
 
-    pub(crate) fn enqueue_record_snapshots(&mut self, records: Vec<RecordSnapshot>) {
+    pub fn enqueue_record_snapshots(&mut self, records: Vec<RecordSnapshot>) {
         if !records.is_empty() {
             self.enqueue_job(Write::Records(records));
         }
