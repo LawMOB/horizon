@@ -11,7 +11,8 @@
 //! title artwork loaded, and the world renderer staged it again beside the
 //! block sprites (#15608). Phones share that memory with the game.
 use std::num::NonZeroU64;
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Large enough for a tick of animated sprites at 16x16 with every mip level.
@@ -25,6 +26,7 @@ const IDLE_REGULAR_FINISHES: u64 = 240;
 /// Wall-clock idle time after which stale chunks are also eligible for release
 /// (covers `section_uploads`, whose `finish` only runs when terrain changes).
 const IDLE_WALL_TIME: Duration = Duration::from_secs(5);
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum chunks released in one `finish` call so post-burst reclamation stays smooth.
 const MAX_TRIM_PER_FINISH: usize = 2;
 /// D3D12 needs `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT` (512) for the start of a
@@ -35,9 +37,16 @@ const TEXTURE_COPY_OFFSET_ALIGNMENT: u64 = 512;
 
 struct Chunk {
     buffer: wgpu::Buffer,
+    pool_bytes: Arc<AtomicU64>,
     offset: u64,
     last_used_epoch: u64,
     last_used_at: Instant,
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        self.pool_bytes.fetch_sub(self.buffer.size(), Ordering::Relaxed);
+    }
 }
 
 impl Chunk {
@@ -62,12 +71,13 @@ impl Chunk {
 pub struct Uploads {
     device: wgpu::Device,
     chunk: u64,
+    pool_bytes: Arc<AtomicU64>,
     active_chunks: Vec<Chunk>,
     free_chunks: Vec<Chunk>,
     sender: Mutex<mpsc::Sender<Chunk>>,
     receiver: Mutex<mpsc::Receiver<Chunk>>,
     epoch: u64,
-    last_finish_at: Instant,
+    last_check_at: Instant,
 }
 
 impl Uploads {
@@ -85,13 +95,17 @@ impl Uploads {
         Self {
             device: device.clone(),
             chunk,
+            pool_bytes: Arc::new(AtomicU64::new(0)),
             active_chunks: Vec::new(),
             free_chunks: Vec::new(),
             sender: Mutex::new(sender),
             receiver: Mutex::new(receiver),
             epoch: 0,
-            last_finish_at: Instant::now(),
+            last_check_at: Instant::now(),
         }
+    }
+    pub(super) fn bytes(&self) -> u64 {
+        self.pool_bytes.load(Ordering::Relaxed)
     }
     /// Power-of-two capacity for an oversized write, or `self.chunk` for regular writes.
     /// Rounding oversized buffers prevents #2826 (one permanent buffer per frame while a
@@ -149,16 +163,19 @@ impl Uploads {
                 self.free_chunks.swap_remove(i)
             } else {
                 let capacity = self.bucket_size(size);
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("Horizon staging upload buffer"),
+                    size: capacity,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
+                    mapped_at_creation: true,
+                });
+                self.pool_bytes.fetch_add(buffer.size(), Ordering::Relaxed);
                 Chunk {
-                    buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("Horizon staging upload buffer"),
-                        size: capacity,
-                        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::MAP_WRITE,
-                        mapped_at_creation: true,
-                    }),
+                    buffer,
+                    pool_bytes: Arc::clone(&self.pool_bytes),
                     offset: 0,
                     last_used_epoch: self.epoch,
-                    last_used_at: self.last_finish_at,
+                    last_used_at: self.last_check_at,
                 }
             };
             self.active_chunks.push(chunk);
@@ -178,6 +195,14 @@ impl Uploads {
             chunk.offset = 0;
             self.free_chunks.push(chunk);
         }
+    }
+    pub(super) fn reclaim_idle(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_check_at) < IDLE_CHECK_INTERVAL {
+            return;
+        }
+        self.last_check_at = now;
+        self.receive_chunks();
+        self.trim_idle(now);
     }
     /// Releases idle oversized chunks and excess regular burst chunks a couple at
     /// a time so memory returns after world load, cloud rebuilds, or mob spikes
@@ -207,18 +232,17 @@ impl Uploads {
                 IDLE_REGULAR_FINISHES
             };
             let stale = idle_finishes >= finish_limit
-                || (idle_finishes >= 2
-                    && now.saturating_duration_since(chunk.last_used_at) >= IDLE_WALL_TIME);
+                || now.saturating_duration_since(chunk.last_used_at) >= IDLE_WALL_TIME;
             if stale {
                 if !oversized {
                     regular_count -= 1;
                 }
-                trimmed.push(self.free_chunks.swap_remove(i).buffer);
+                trimmed.push(self.free_chunks.swap_remove(i));
             } else {
                 i += 1;
             }
         }
-        if !trimmed.is_empty() && trimmed.iter().any(|b| b.size() >= CHUNK) {
+        if trimmed.iter().any(|chunk| chunk.buffer.size() >= CHUNK) {
             super::arena::free_later(trimmed);
         }
     }
@@ -301,7 +325,7 @@ impl Uploads {
     /// gradually released.
     pub fn finish(&mut self, encoder: &wgpu::CommandEncoder) {
         let now = Instant::now();
-        self.last_finish_at = now;
+        self.last_check_at = now;
         let sender = self
             .sender
             .get_mut()
@@ -699,6 +723,43 @@ mod tests {
                 "{edge} px, {mips} mips"
             );
         }
+    }
+
+    #[test]
+    fn terrain_burst_is_reclaimed_without_another_submission() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        const BLOCK: u64 = 4096;
+        let target = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 2 * BLOCK,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut uploads = Uploads::with_chunk(&device, BLOCK);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let payload = [0u8; 2 * BLOCK as usize];
+        for _ in 0..5 {
+            uploads.buffer(&mut encoder, &target, 0, &payload[..BLOCK as usize]);
+        }
+        uploads.buffer(&mut encoder, &target, 0, &payload);
+        assert_eq!(uploads.bytes(), 7 * BLOCK);
+        uploads.finish(&encoder);
+        let submitted = uploads.last_check_at;
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        uploads.reclaim_idle(submitted + Duration::from_secs(4));
+        assert_eq!(uploads.bytes(), 7 * BLOCK);
+        let settled = submitted + Duration::from_secs(5);
+        uploads.reclaim_idle(settled);
+        assert_eq!(uploads.free_chunks.len(), 4);
+        uploads.reclaim_idle(settled + Duration::from_millis(16));
+        assert_eq!(uploads.free_chunks.len(), 4);
+        uploads.reclaim_idle(settled + Duration::from_millis(250));
+        assert_eq!(uploads.bytes(), 2 * BLOCK);
     }
 
     #[test]
