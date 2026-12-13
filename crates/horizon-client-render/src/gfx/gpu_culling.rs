@@ -1409,7 +1409,11 @@ impl GpuCulling {
         let mut occl = 0;
         if self.test.is_some() && input.occlude {
             self.stamp = self.stamp.wrapping_add(1).max(1);
-            let (occludes, probe) = super::cull::gate(self.share.1, self.stamp);
+            let section_share = self.hidden.map_or(1.0, |[hidden, tested]| {
+                hidden as f32 / tested.max(1) as f32
+            });
+            let (occludes, probe) =
+                super::cull::gate(section_share, self.share.1, self.stamp);
             if occludes && ids > 0 {
                 self.occluding = true;
                 occl = OCCLUDE | if probe { PROBE } else { 0 };
