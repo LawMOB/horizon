@@ -82,6 +82,46 @@ pub(super) fn gate(section_share: f32, index_share: f32, stamp: u32) -> (bool, b
     let probe = section_share < MIN_SHARE || index_share < MIN_SHARE;
     (!probe || stamp.is_multiple_of(PROBE), probe)
 }
+
+#[derive(Default)]
+pub(super) struct TiledGate {
+    active: bool,
+    weak: u8,
+    cooldown: u8,
+}
+
+impl TiledGate {
+    fn observe(&mut self, probe: bool, sections: f32, hidden: f32, redrawn: f32) {
+        if probe {
+            self.active = sections >= MIN_SHARE && hidden >= 0.14;
+            self.weak = 0;
+        } else if self.active {
+            let costly = redrawn > 0.33 && hidden < 0.25;
+            if sections < MIN_SHARE || hidden < MIN_SHARE || costly {
+                self.weak += 1;
+                if self.weak >= 3 || costly {
+                    self.active = false;
+                    self.cooldown = if costly { 8 } else { 32 };
+                }
+            } else {
+                self.weak = 0;
+            }
+        }
+    }
+
+    fn next_frame(&mut self) -> (bool, bool) {
+        if self.active {
+            (true, false)
+        } else if self.cooldown == 0 {
+            self.cooldown = 32;
+            (true, true)
+        } else {
+            self.cooldown -= 1;
+            (false, false)
+        }
+    }
+}
+
 /// Boxes over more than this share of the screen count as seen untested.
 const BIG: f32 = 0.25;
 /// Results read back at once, some frames late so the CPU never waits.
@@ -118,9 +158,10 @@ struct Readback {
     stamp: u32,
     /// The resident slot of each test, and its section's solid indices.
     slots: Vec<u32>,
-    indices: Vec<u32>,
+    indices: Vec<(u32, bool)>,
     /// The frame's solid indices.
     total: u64,
+    probe: bool,
 }
 
 /// The bind group and the buffers from outside it was made with.
@@ -691,6 +732,7 @@ pub struct Cull {
     test_slots: Vec<u32>,
     test_indices: Vec<u32>,
     total: u64,
+    pub(super) tiled_gate: Option<TiledGate>,
     /// The frame tests every section, as culling was off.
     probe: bool,
     results: wgpu::Buffer,
@@ -1134,6 +1176,7 @@ impl Cull {
             test_slots: Vec::new(),
             test_indices: Vec::new(),
             total: 0,
+            tiled_gate: None,
             probe: false,
             results: buffer(device, "Section test results", 4, RESULTS_USAGE),
             readbacks: (0..READBACKS)
@@ -1145,6 +1188,7 @@ impl Cull {
                     slots: Vec::new(),
                     indices: Vec::new(),
                     total: 0,
+                    probe: false,
                 })
                 .collect(),
             next: 0,
@@ -1167,7 +1211,14 @@ impl Cull {
     /// Start a frame: take in the results that came back, and tell whether
     /// the frame culls.
     pub fn begin(&mut self, device: &wgpu::Device) -> bool {
-        let _ = device.poll(wgpu::PollType::Poll);
+        if self
+            .readbacks
+            .iter()
+            .any(|readback| readback.state.load(Ordering::Acquire) == PENDING)
+        {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+        let untested_visible = self.tiled_gate.is_some();
         for i in 0..READBACKS {
             let r = &mut self.readbacks[(self.next + i) % READBACKS];
             if r.state.load(Ordering::Acquire) != MAPPED {
@@ -1175,28 +1226,42 @@ impl Cull {
             }
             let mapped = r.buffer.slice(..r.slots.len() as u64 * 4);
             if let Ok(data) = mapped.get_mapped_range() {
-                // The mapping isn't guaranteed to be 4-byte aligned (a Vega 11
-                // on Windows panicked in cast_slice), so copy the words out.
-                let results: Vec<u32> = bytemuck::pod_collect_to_vec(&data);
+                let results = data.as_chunks::<4>().0;
                 let (mut hidden, mut indices) = (0, 0u64);
-                for (&result, &n) in results.iter().zip(&r.indices) {
-                    if result != r.stamp {
+                let (mut saved, mut redrawn) = (0u64, 0u64);
+                for ((&bytes, &(count, deferred)), &slot) in
+                    results.iter().zip(&r.indices).zip(&r.slots)
+                {
+                    let visible = u32::from_ne_bytes(bytes) == r.stamp;
+                    if !visible {
                         hidden += 1;
-                        indices += u64::from(n);
+                        indices += u64::from(count);
+                        if deferred || r.probe {
+                            saved += u64::from(count);
+                        }
+                    } else if deferred {
+                        redrawn += u64::from(count);
                     }
-                }
-                let share = indices as f32 / r.total.max(1) as f32;
-                self.hidden = ([hidden, results.len()], share);
-                for (&slot, &result) in r.slots.iter().zip(&results) {
                     let (seen, slot) = if slot & TILE != 0 {
                         (&mut self.seen_tiles, (slot & !TILE) as usize)
                     } else {
                         (&mut self.seen, slot as usize)
                     };
                     if slot >= seen.len() {
-                        seen.resize(slot + 1, false);
+                        seen.resize(slot + 1, untested_visible);
                     }
-                    seen[slot] = result == r.stamp;
+                    seen[slot] = visible;
+                }
+                let total = r.total.max(1) as f32;
+                let share = indices as f32 / total;
+                self.hidden = ([hidden, results.len()], share);
+                if let Some(adaptive) = &mut self.tiled_gate {
+                    adaptive.observe(
+                        r.probe,
+                        hidden as f32 / results.len().max(1) as f32,
+                        saved as f32 / total,
+                        redrawn as f32 / total,
+                    );
                 }
             }
             r.buffer.unmap();
@@ -1214,25 +1279,32 @@ impl Cull {
         } else {
             self.hidden.0[0] as f32 / self.hidden.0[1] as f32
         };
-        let (culls, probe) = match self.always {
-            true => (true, false),
-            false => gate(section_share, self.hidden.1, self.stamp),
+        let (culls, probe) = match (self.always, &mut self.tiled_gate) {
+            (true, _) => (true, false),
+            (false, Some(adaptive)) => adaptive.next_frame(),
+            (false, None) => gate(section_share, self.hidden.1, self.stamp),
         };
         self.probe = probe;
         culls
     }
 
+    pub(super) fn has_tests(&self) -> bool {
+        !self.test_data.is_empty()
+    }
+
     /// Whether phase 1 draws the section in resident `slot` (or the far tile
     /// in its `TILE` slot).
     pub fn first(&self, slot: u32) -> bool {
-        if slot & TILE != 0 {
-            return self
-                .seen_tiles
-                .get((slot & !TILE) as usize)
-                .copied()
-                .unwrap_or(false);
+        let tiled = self.tiled_gate.is_some();
+        if tiled && self.probe {
+            return true;
         }
-        self.seen.get(slot as usize).copied().unwrap_or(false)
+        let seen = if slot & TILE != 0 {
+            self.seen_tiles.get((slot & !TILE) as usize)
+        } else {
+            self.seen.get(slot as usize)
+        };
+        seen.copied().unwrap_or(tiled)
     }
 
     /// A section phase 1 draws, `index` in the visible list, with `indices`
@@ -1474,8 +1546,14 @@ impl Cull {
         r.slots.clear();
         r.slots.extend_from_slice(&self.test_slots);
         r.indices.clear();
-        r.indices.extend_from_slice(&self.test_indices);
+        r.indices.extend(
+            self.test_indices
+                .iter()
+                .zip(&self.test_data)
+                .map(|(&count, test)| (count, test.data[2] != 0)),
+        );
         r.total = self.total;
+        r.probe = self.probe;
         self.current = Some(self.next);
     }
 
@@ -1570,6 +1648,28 @@ mod tests {
         assert_eq!(gate(MIN_SHARE / 2.0, MIN_SHARE, 3), (false, true));
         assert_eq!(gate(MIN_SHARE, MIN_SHARE / 2.0, 3), (false, true));
         assert_eq!(gate(MIN_SHARE / 2.0, MIN_SHARE / 2.0, PROBE), (true, true));
+    }
+
+    #[test]
+    fn tiled_culling_waits_for_the_probe_and_filters_brief_dips() {
+        let mut adaptive = TiledGate::default();
+        assert_eq!(adaptive.next_frame(), (true, true));
+        assert_eq!(adaptive.next_frame(), (false, false));
+        adaptive.observe(true, 0.5, 0.4, 0.0);
+        for _ in 0..2 {
+            adaptive.observe(false, 0.4, 0.08, 0.2);
+            assert_eq!(adaptive.next_frame(), (true, false));
+        }
+        adaptive.observe(false, 0.4, 0.12, 0.2);
+        assert_eq!(adaptive.next_frame(), (true, false));
+        adaptive.observe(false, 0.4, 0.12, 0.7);
+        adaptive.observe(false, 0.8, 0.7, 0.8);
+        for _ in 0..8 {
+            assert_eq!(adaptive.next_frame(), (false, false));
+        }
+        assert_eq!(adaptive.next_frame(), (true, true));
+        adaptive.observe(true, 0.6, 0.12, 0.0);
+        assert_eq!(adaptive.next_frame(), (false, false));
     }
 
     fn translate_compute_entry(
