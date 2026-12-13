@@ -723,6 +723,35 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
     if opaque_quad(corner_layer(s.c), origin.w) { return to_cutout_wire(left_out()); }
     return to_cutout_wire(corner_vertex(s.c, origin));
 }
+fn emissive_overlay_layer(sprite_layer: u32, count: u32) -> u32 {
+    let limit = min(count, 128u);
+    if limit <= 8u {
+        for (var i = 0u; i < limit; i++) {
+            let pair = globals.emissive_layers[i];
+            if pair.x == sprite_layer {
+                return pair.y;
+            }
+            if pair.x > sprite_layer {
+                break;
+            }
+        }
+        return 0xffffffffu;
+    }
+    var low = 0u;
+    var high = limit;
+    for (var step = 0u; step < 7u && low < high; step++) {
+        let middle = low + (high - low) / 2u;
+        if globals.emissive_layers[middle].x < sprite_layer {
+            low = middle + 1u;
+        } else {
+            high = middle;
+        }
+    }
+    if low < limit && globals.emissive_layers[low].x == sprite_layer {
+        return globals.emissive_layers[low].y;
+    }
+    return 0xffffffffu;
+}
 fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
@@ -731,19 +760,8 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     out.local = position;
     out.uv = uv;
     out.layer = layer;
-    out.emissive_layer = 0xffffffffu;
-    // The pairs are sorted by base layer: stop at the first past this one.
     let sprite_layer = layer & 0x7fffu;
-    for (var i = 0u; i < min(globals.emissive_count.x, 128u); i++) {
-        let pair = globals.emissive_layers[i];
-        if pair.x == sprite_layer {
-            out.emissive_layer = pair.y;
-            break;
-        }
-        if pair.x > sprite_layer {
-            break;
-        }
-    }
+    out.emissive_layer = emissive_overlay_layer(sprite_layer, globals.emissive_count.x);
     let block = max(f32(light.y), dynamic_block_light(pos));
     out.color = vec4(color.rgb, 1.0) * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
     if globals.colored_count.x > 0u {
