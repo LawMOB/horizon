@@ -134,11 +134,13 @@ impl Game<'_> {
             self.stats.write(&path);
         }
     }
-    pub(super) fn stats_record(&self) -> Option<(PathBuf, serde_json::Value)> {
+    pub(super) fn stats_save_snapshot(
+        &self,
+    ) -> Option<(PathBuf, horizon_gameplay::stats::SaveSnapshot)> {
         if !self.stats.loaded || self.remote.is_some() || self.no_player_here() {
             return None;
         }
-        Some((self.stats_path()?, self.stats.to_json()))
+        Some((self.stats_path()?, self.stats.save_snapshot()))
     }
     /// `ServerPlayer.awardStat`: `n` more of the statistic `ty` (a bare type
     /// such as `used`) and `key`, unless a native mod cancels the award.
