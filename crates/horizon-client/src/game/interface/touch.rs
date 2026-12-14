@@ -403,6 +403,10 @@ impl Game<'_> {
     }
 
     fn release_touch_controls(&mut self) {
+        #[cfg(target_os = "ios")]
+        if let Some(renderer) = &mut self.renderer {
+            renderer.ios_touch_received = None;
+        }
         self.pad.touch.release_all();
         self.pad.touch_layout = None;
         self.pad.touch_state = PadState::default();
@@ -413,6 +417,8 @@ impl Game<'_> {
     /// The mouse events `touch` stands for: a finger over a menu, or one that
     /// came down while a menu was open. A finger on the controls gives none.
     pub(super) fn touch_event(&mut self, touch: Touch) -> Vec<WindowEvent> {
+        #[cfg(target_os = "ios")]
+        let received = self.profile.perf.capturing().then(Instant::now);
         #[cfg(target_os = "ios")]
         let touch = {
             let mut touch = touch;
@@ -480,6 +486,12 @@ impl Game<'_> {
                     self.pad.in_use = false;
                 }
                 let at = native_touch_point(touch.location, *scale);
+                #[cfg(target_os = "ios")]
+                if !editing
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.ios_touch_received = received;
+                }
                 self.pad
                     .touch
                     .touch(layout, touch.id, touch.phase, at, Instant::now());
@@ -574,21 +586,33 @@ impl Game<'_> {
             }
         }
         self.pad.touch_state = state;
-        if frame.look != (0.0, 0.0) {
+        self.apply_touch_look(frame.look);
+        if let Some(slot) = frame.slot
+            && !self.spectator()
+        {
+            self.hotbar_presses.push(slot);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(super) fn late_touch_look(&mut self) {
+        let delta = self.pad.touch.take_look();
+        if delta != (0.0, 0.0) && !self.pad.touch.editing() && self.touch_playing() {
+            self.apply_touch_look(delta);
+        }
+    }
+
+    fn apply_touch_look(&mut self, delta: (f32, f32)) {
+        if delta != (0.0, 0.0) {
             // Like the mouse: Mouse Sensitivity (and the spyglass's slower
             // turn) scale the drag, and Invert Mouse flips it.
             let look = self.look_options();
             let scale = horizon_client::mouse::degrees_per_count(look) / 0.15;
             let flip = |inverted: bool| if inverted { -1.0 } else { 1.0 };
             self.look_turn(
-                f64::from(frame.look.0) * LOOK_SPEED * scale * flip(look.invert_x),
-                f64::from(frame.look.1) * LOOK_SPEED * scale * flip(look.invert_y),
+                f64::from(delta.0) * LOOK_SPEED * scale * flip(look.invert_x),
+                f64::from(delta.1) * LOOK_SPEED * scale * flip(look.invert_y),
             );
-        }
-        if let Some(slot) = frame.slot
-            && !self.spectator()
-        {
-            self.hotbar_presses.push(slot);
         }
     }
 
