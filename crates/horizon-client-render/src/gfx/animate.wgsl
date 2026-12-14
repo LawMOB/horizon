@@ -20,6 +20,34 @@ fn channels(rgba: u32) -> vec4<u32> {
     return vec4(rgba & 0xffu, (rgba >> 8u) & 0xffu, (rgba >> 16u) & 0xffu, rgba >> 24u);
 }
 
+fn frame_pixel(job: Job, pixel: vec2<u32>, size: u32) -> vec4<f32> {
+    // mipmap::generate: the levels at least as large as the chain's first
+    // repeat it by whole pixels, the smaller ones are the chain's own.
+    var texel: u32;
+    if size >= job.edge {
+        var source = pixel;
+        if size != job.edge {
+            if (size & (size - 1u)) == 0u && (job.edge & (job.edge - 1u)) == 0u {
+                let shift = countTrailingZeros(size) - countTrailingZeros(job.edge);
+                source = pixel >> vec2(shift);
+            } else {
+                source = pixel / vec2(size / job.edge);
+            }
+        }
+        texel = source.y * job.edge + source.x;
+    } else {
+        // Every level above this one, each a quarter of the one before.
+        texel = 4u * (job.edge * job.edge - size * size) / 3u + pixel.y * size + pixel.x;
+    }
+    let current = frames[job.current + texel];
+    if job.millis == 0u {
+        return unpack4x8unorm(current);
+    }
+    let next = channels(frames[job.next + texel]);
+    let color = (channels(current) * (1000u - job.millis) + next * job.millis + 500u) / 1000u;
+    return vec4<f32>(color) / 255.0;
+}
+
 @compute @workgroup_size(8, 8)
 fn animate(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(level).x;
@@ -27,22 +55,24 @@ fn animate(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let job = jobs[id.z];
-    // mipmap::generate: the levels at least as large as the chain's first
-    // repeat it by whole pixels, the smaller ones are the chain's own.
-    var texel: u32;
-    if size >= job.edge {
-        let scale = size / job.edge;
-        texel = id.y / scale * job.edge + id.x / scale;
-    } else {
-        // Every level above this one, each a quarter of the one before.
-        texel = 4u * (job.edge * job.edge - size * size) / 3u + id.y * size + id.x;
+    textureStore(level, id.xy, job.layer, frame_pixel(job, id.xy, size));
+}
+
+@group(0) @binding(3) var mip4: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(4) var mip2: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(5) var mip1: texture_storage_2d_array<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn animate_tail(@builtin(global_invocation_id) id: vec3<u32>) {
+    let job = jobs[id.z];
+    textureStore(level, id.xy, job.layer, frame_pixel(job, id.xy, 8u));
+    if id.x < 4u && id.y < 4u {
+        textureStore(mip4, id.xy, job.layer, frame_pixel(job, id.xy, 4u));
+        if id.x < 2u && id.y < 2u {
+            textureStore(mip2, id.xy, job.layer, frame_pixel(job, id.xy, 2u));
+            if id.x == 0u && id.y == 0u {
+                textureStore(mip1, id.xy, job.layer, frame_pixel(job, id.xy, 1u));
+            }
+        }
     }
-    var color = channels(frames[job.current + texel]);
-    if job.millis > 0u {
-        // mix(current, next, millis / 1000), rounded to the nearest 8-bit
-        // value (halves up) in integers: the same on every GPU.
-        let next = channels(frames[job.next + texel]);
-        color = (color * (1000u - job.millis) + next * job.millis + 500u) / 1000u;
-    }
-    textureStore(level, id.xy, job.layer, vec4<f32>(color) / 255.0);
 }
