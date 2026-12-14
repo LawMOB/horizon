@@ -399,6 +399,7 @@ fn plan(
         if skip.contains(&i) {
             continue;
         }
+        debug_assert!(d[0].is_multiple_of(6));
         let page = key(page, sorted);
         match calls.last_mut() {
             Some(last) if last.page == page && !starts => last.count += d[0],
@@ -555,7 +556,7 @@ impl Flat {
                 &layout,
                 "Terrain solid opaque (flat)",
                 "vs_section_flat_opaque",
-                "fs_opaque",
+                "fs_opaque_still",
                 wgpu::Face::Back,
             ),
             solid_cutout: solid(
@@ -1715,7 +1716,10 @@ mod tests {
             return;
         };
         use wgpu::util::DeviceExt;
-        let (draws, pages, solid) = sample();
+        let (mut draws, pages, solid) = sample();
+        draws[0][0] = 6 * 65;
+        draws[3][0] = 6 * 257;
+        draws[4][2] = 5;
         let align = (u64::from(device.limits().min_storage_buffer_offset_alignment) / 16).max(1);
         let sorted: [Vec<u32>; 2] = [
             (0..32).map(|i| (i * 7) % 32).collect(),
