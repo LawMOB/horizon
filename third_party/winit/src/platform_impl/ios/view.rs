@@ -16,7 +16,7 @@ use objc2_ui_kit::{
 
 use super::app_state::{self, EventWrapper};
 use super::window::WinitUIWindow;
-use crate::dpi::PhysicalPosition;
+use crate::dpi::{PhysicalPosition, PhysicalSize};
 use crate::event::{ElementState, Event, Force, KeyEvent, Touch, TouchPhase, WindowEvent};
 use crate::keyboard::{
     Key, KeyCode, KeyLocation, ModifiersState, NamedKey, PhysicalKey,
@@ -24,6 +24,14 @@ use crate::keyboard::{
 use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
 use crate::window::{WindowAttributes, WindowId as RootWindowId};
+
+#[derive(Clone, Copy, PartialEq)]
+struct ViewLayout {
+    size: PhysicalSize<u32>,
+    scale: f64,
+    screen: usize,
+    safe_area: [CGFloat; 4],
+}
 
 pub struct WinitViewState {
     pinch_gesture_recognizer: RefCell<Option<Retained<UIPinchGestureRecognizer>>>,
@@ -35,6 +43,7 @@ pub struct WinitViewState {
     rotation_last_delta: Cell<CGFloat>,
     pinch_last_delta: Cell<CGFloat>,
     pan_last_delta: Cell<CGPoint>,
+    last_layout: Cell<Option<ViewLayout>>,
     ime_allowed: Cell<bool>,
     hidden_input: Retained<UIView>,
     held_keys: RefCell<HashMap<usize, KeyEvent>>,
@@ -80,7 +89,7 @@ declare_class!(
             let mtm = MainThreadMarker::new().unwrap();
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
 
-            let window = self.window().unwrap();
+            let Some(window) = self.window() else { return };
             let window_bounds = window.bounds();
             // If the app is started in landscape, the view frame and window bounds can be mismatched.
             // The view frame will be in portrait and the window bounds in landscape. So apply the
@@ -92,18 +101,16 @@ declare_class!(
 
             // Match Window::inner_size, the Metal layer, and view-local input.
             // Query after correcting the frame so rotation cannot report old bounds.
-            let bounds = self.bounds();
-            let size = crate::dpi::LogicalSize {
-                width: bounds.size.width as f64,
-                height: bounds.size.height as f64,
+            let layout = self.view_layout(&window);
+            if self.ivars().last_layout.replace(Some(layout)) == Some(layout) {
+                return;
             }
-            .to_physical(self.contentScaleFactor() as f64);
 
             app_state::handle_nonuser_event(
                 mtm,
                 EventWrapper::StaticEvent(Event::WindowEvent {
                     window_id: RootWindowId(window.id()),
-                    event: WindowEvent::Resized(size),
+                    event: WindowEvent::Resized(layout.size),
                 }),
             );
         }
@@ -111,6 +118,7 @@ declare_class!(
         #[method(setContentScaleFactor:)]
         fn set_content_scale_factor(&self, untrusted_scale_factor: CGFloat) {
             let mtm = MainThreadMarker::new().unwrap();
+            let previous_layout = self.ivars().last_layout.get();
             let _: () =
                 unsafe { msg_send![super(self), setContentScaleFactor: untrusted_scale_factor] };
 
@@ -124,7 +132,8 @@ declare_class!(
             // `setContentScaleFactor` may be called with a value of 0, which means "reset the
             // content scale factor to a device-specific default value", so we can't use the
             // parameter here. We can query the actual factor using the getter
-            let scale_factor = self.contentScaleFactor();
+            let layout = self.view_layout(&window);
+            let scale_factor = layout.scale;
             assert!(
                 !scale_factor.is_nan()
                     && scale_factor.is_finite()
@@ -132,12 +141,10 @@ declare_class!(
                     && scale_factor > 0.0,
                 "invalid scale_factor set on UIView",
             );
-            let scale_factor = scale_factor as f64;
-            let bounds = self.bounds();
-            let size = crate::dpi::LogicalSize {
-                width: bounds.size.width as f64,
-                height: bounds.size.height as f64,
-            };
+            let current_layout = self.ivars().last_layout.replace(Some(layout));
+            if previous_layout == Some(layout) && current_layout == Some(layout) {
+                return;
+            }
             let window_id = RootWindowId(window.id());
             app_state::handle_nonuser_events(
                 mtm,
@@ -145,13 +152,13 @@ declare_class!(
                     app_state::ScaleFactorChanged {
                         window,
                         scale_factor,
-                        suggested_size: size.to_physical(scale_factor),
+                        suggested_size: layout.size,
                     },
                 ))
                 .chain(std::iter::once(EventWrapper::StaticEvent(
                     Event::WindowEvent {
                         window_id,
-                        event: WindowEvent::Resized(size.to_physical(scale_factor)),
+                        event: WindowEvent::Resized(layout.size),
                     },
                 ))),
             );
@@ -334,6 +341,7 @@ declare_class!(
 
         #[method(didMoveToWindow)]
         fn did_move_to_window(&self) {
+            self.ivars().last_layout.set(None);
             let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
             if self.window().is_some() { unsafe { self.becomeFirstResponder(); } }
         }
@@ -447,6 +455,7 @@ impl WinitView {
             rotation_last_delta: Cell::new(0.0),
             pinch_last_delta: Cell::new(0.0),
             pan_last_delta: Cell::new(CGPoint { x: 0.0, y: 0.0 }),
+            last_layout: Cell::new(None),
             ime_allowed: Cell::new(false),
             hidden_input: unsafe { UIView::new(mtm) },
             held_keys: RefCell::new(HashMap::new()),
@@ -476,6 +485,23 @@ impl WinitView {
         (**self)
             .window()
             .map(|window| unsafe { Retained::cast(window) })
+    }
+
+    fn view_layout(&self, window: &WinitUIWindow) -> ViewLayout {
+        let bounds = self.bounds();
+        let scale = self.contentScaleFactor() as f64;
+        let size = crate::dpi::LogicalSize {
+            width: bounds.size.width as f64,
+            height: bounds.size.height as f64,
+        }
+        .to_physical(scale);
+        let safe_area = if app_state::os_capabilities().safe_area {
+            let insets = self.safeAreaInsets();
+            [insets.top, insets.right, insets.bottom, insets.left]
+        } else {
+            [0.0; 4]
+        };
+        ViewLayout { size, scale, screen: Retained::as_ptr(&window.screen()) as usize, safe_area }
     }
 
     pub(crate) fn recognize_pinch_gesture(&self, should_recognize: bool) {
@@ -689,10 +715,14 @@ impl WinitView {
     }
 
     pub(crate) fn set_ime_allowed(&self, allowed: bool) {
-        self.ivars().ime_allowed.set(allowed);
+        let changed = self.ivars().ime_allowed.replace(allowed) != allowed;
         unsafe {
-            self.reloadInputViews();
-            self.becomeFirstResponder();
+            let active: bool = msg_send![self, isFirstResponder];
+            if !active {
+                self.becomeFirstResponder();
+            } else if changed {
+                self.reloadInputViews();
+            }
         }
     }
 
