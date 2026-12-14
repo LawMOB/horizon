@@ -1,11 +1,13 @@
-//! The only UIKit boundary. Retained views never cross the main queue. The game
-//! reads only a small playback snapshot, even when rendering on another thread.
+//! A single transparent WKWebView owns the media element and its touch targets.
+//! Only plain data crosses between the game and UIKit's main queue.
+use super::{hud, layout::Layout};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::CGRect;
 use objc2_foundation::NSString;
+use serde_json::Value;
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,68 +15,61 @@ use std::time::{Duration, Instant};
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
 
-#[derive(Clone, Copy)]
-pub(super) struct Snapshot {
-    pub status: &'static str,
-    pub position: u64,
-    // Fraction of the physical window occupied by the player and its margin.
-    pub reserved: f32,
+#[derive(Default)]
+struct Mailbox {
+    commands: Vec<String>,
+    events: Vec<(u64, String)>,
+    layout: Layout,
+    hidden: bool,
+    stopped: bool,
 }
 
-type Shared = Arc<Mutex<Snapshot>>;
-
+type Shared = Arc<Mutex<Mailbox>>;
 pub(super) struct Player(Shared);
 
 impl Player {
-    pub fn play(id: String, left: bool) -> Self {
-        let state = Arc::new(Mutex::new(Snapshot { status: "loading", position: 0, reserved: 0.4 }));
-        let output = state.clone();
+    pub fn new(layout: Layout) -> Self {
+        let state = Arc::new(Mutex::new(Mailbox { layout, hidden: true, ..Mailbox::default() }));
+        let owner = state.clone();
         DispatchQueue::main().exec_async(move || {
             VIEW.with(|slot| {
                 slot.take();
-                if let Some(view) = View::create(&id, left, output.clone()) {
+                if let Some(view) = View::create(owner.clone()) {
                     slot.replace(Some(view));
-                    poll(output);
+                    poll(owner);
                 } else {
-                    *output.lock().unwrap() = Snapshot { status: "unavailable", position: 0, reserved: 0.0 };
+                    owner.lock().unwrap().stopped = true;
                 }
             });
         });
         Self(state)
     }
 
-    pub fn snapshot(&self) -> Snapshot {
-        *self.0.lock().unwrap()
+    pub fn send(&self, command: Value) {
+        let json = command.to_string();
+        self.0.lock().unwrap().commands.push(json);
     }
 
-    pub fn set_suspended(&self, suspended: bool) {
-        let owner = self.0.clone();
-        DispatchQueue::main().exec_async(move || VIEW.with_borrow(|slot| {
-            if let Some(view) = slot.as_ref().filter(|v| Arc::ptr_eq(&owner, &v.output)) {
-                // SAFETY: iOS 16+ WKWebView, called once for each visibility transition.
-                let completion: Option<&block2::DynBlock<dyn Fn()>> = None;
-                unsafe {
-                    let _: () = msg_send![&*view.web, setAllMediaPlaybackSuspended: suspended, completionHandler: completion];
-                    let _: () = msg_send![&*view.web, setHidden: suspended];
-                }
-            }
-        }));
+    // Only JSON serialized by the lyrics worker is accepted here. Avoid parsing
+    // thousands of timestamps again on the game thread.
+    pub fn lyrics(&self, generation: u64, lines: &str) {
+        let json = format!(r#"{{"type":"lyrics","gen":{generation},"lines":{lines}}}"#);
+        self.0.lock().unwrap().commands.push(json);
     }
 
-    pub fn set_left(&self, left: bool) {
-        let owner = self.0.clone();
-        DispatchQueue::main().exec_async(move || VIEW.with_borrow_mut(|slot| {
-            if let Some(view) = slot.as_mut().filter(|v| Arc::ptr_eq(&owner, &v.output)) {
-                view.left = left;
-                view.layout();
-            }
-        }));
+    pub fn update(&self, layout: Layout, hidden: bool) -> Option<Vec<(u64, String)>> {
+        let mut mailbox = self.0.lock().unwrap();
+        if mailbox.stopped { return None; }
+        mailbox.layout = layout;
+        mailbox.hidden = hidden;
+        Some(std::mem::take(&mut mailbox.events))
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
         let owner = self.0.clone();
+        owner.lock().unwrap().stopped = true;
         DispatchQueue::main().exec_async(move || VIEW.with_borrow_mut(|slot| {
             if slot.as_ref().is_some_and(|v| Arc::ptr_eq(&owner, &v.output)) {
                 slot.take();
@@ -91,52 +86,20 @@ struct View {
     web: Retained<AnyObject>,
     window: Retained<AnyObject>,
     output: Shared,
-    left: bool,
     started: Instant,
+    ready: bool,
+    hidden: bool,
+    last_seq: u64,
 }
-
-// A local wrapper around the public IFrame API. Only the validated video ID
-// enters the page. The title carries state and media time back to WebKit,
-// without exposing any script message handler or native functions to the page.
-const PAGE: &str = r#"<!doctype html><html><head>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<style>body,html,#player{margin:0;width:100%;height:100%;background:black;overflow:hidden}</style>
-</head><body><div id="player"></div><script>
-let player, failed = false;
-function sample() {
-  if (failed || !player || typeof player.getPlayerState !== 'function') return;
-  const time = Math.max(0, Math.floor((player.getCurrentTime() || 0) * 1000));
-  document.title = 'ot:' + player.getPlayerState() + ':' + time;
-}
-function error() { failed = true; document.title = 'ot:error:0'; }
-function onYouTubeIframeAPIReady() {
-  player = new YT.Player('player', {
-    width: '100%', height: '100%', videoId: '__VIDEO__',
-    playerVars: {playsinline:1, controls:1, origin:location.origin, autoplay:1},
-    events: {onReady:sample, onStateChange:sample, onAutoplayBlocked:sample, onError:error}
-  });
-  setInterval(sample, 200);
-}
-</script><script src="https://www.youtube.com/iframe_api" onerror="error()"></script>
-</body></html>"#;
 
 impl View {
-    fn create(id: &str, left: bool, output: Shared) -> Option<Self> {
-        if id.len() != 11 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
-            return None;
-        }
-        // SAFETY: Called on the main queue. Horizon's single-window iOS app
-        // owns the key UIWindow. All object returns use objc2 ownership rules.
+    fn create(output: Shared) -> Option<Self> {
+        // SAFETY: All UIKit and WebKit objects stay on this queue. The app
+        // owns one key window. objc2 handles retained and autoreleased returns.
         unsafe {
             let app: Retained<AnyObject> = msg_send![class!(UIApplication), sharedApplication];
             let window: Option<Retained<AnyObject>> = msg_send![&*app, keyWindow];
             let window = window?;
-            let bundle: Retained<AnyObject> = msg_send![class!(NSBundle), mainBundle];
-            let identifier: Option<Retained<NSString>> = msg_send![&*bundle, bundleIdentifier];
-            let origin = NSString::from_str(&format!("https://{}/", identifier?.to_string().to_ascii_lowercase()));
-            let base: Option<Retained<AnyObject>> = msg_send![class!(NSURL), URLWithString: &*origin];
-            let base = base?;
             let config: Retained<AnyObject> = msg_send![class!(WKWebViewConfiguration), new];
             let data: Retained<AnyObject> = msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
             let _: () = msg_send![&*config, setWebsiteDataStore: &*data];
@@ -144,40 +107,103 @@ impl View {
             let _: () = msg_send![&*config, setMediaTypesRequiringUserActionForPlayback: 0_usize];
             let alloc: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
             let web: Retained<AnyObject> = msg_send![alloc, initWithFrame: CGRect::default(), configuration: &*config];
-            let view = Self { web, window, output, left, started: Instant::now() };
-            view.layout();
+            let clear: Retained<AnyObject> = msg_send![class!(UIColor), clearColor];
+            let scroll: Retained<AnyObject> = msg_send![&*web, scrollView];
+            let _: () = msg_send![&*web, setOpaque: false];
+            let _: () = msg_send![&*web, setBackgroundColor: &*clear];
+            let _: () = msg_send![&*scroll, setBackgroundColor: &*clear];
+            let _: () = msg_send![&*scroll, setScrollEnabled: false];
+            let _: () = msg_send![&*web, setHidden: true];
+            let view = Self {
+                web, window, output, started: Instant::now(), ready: false, hidden: true, last_seq: 0,
+            };
+            let layout = view.output.lock().unwrap().layout;
+            view.layout(layout);
             let _: () = msg_send![&*view.window, addSubview: &*view.web];
-            let html = NSString::from_str(&PAGE.replace("__VIDEO__", id));
-            let navigation: Option<Retained<AnyObject>> = msg_send![&*view.web, loadHTMLString: &*html, baseURL: &*base];
+            let html = NSString::from_str(hud::PAGE);
+            let base: Option<&AnyObject> = None;
+            let navigation: Option<Retained<AnyObject>> = msg_send![&*view.web, loadHTMLString: &*html, baseURL: base];
             navigation?;
             Some(view)
         }
     }
 
-    fn layout(&self) {
-        // SAFETY: Both objects are retained on the main queue. UIKit uses
-        // points here, independent of the game's optional stretched viewport.
+    fn layout(&self, layout: Layout) {
+        // SAFETY: The attached window owns its layout guide. Frame coordinates
+        // are local to the same window and follow rotation and safe-area changes.
         unsafe {
-            let bounds: CGRect = msg_send![&*self.window, bounds];
-            let width = bounds.size.width.max(1.0);
-            let margin = (width * 0.07).clamp(8.0, 60.0);
-            let w = (width * 0.26).clamp(200.0, 320.0);
-            let x = if self.left { margin } else { width - w - margin };
-            let frame = CGRect::new(CGPoint::new(x, 8.0), CGSize::new(w, 200.0));
+            let guide: Retained<AnyObject> = msg_send![&*self.window, safeAreaLayoutGuide];
+            let safe: CGRect = msg_send![&*guide, layoutFrame];
+            let frame = layout.frame(safe);
             let current: CGRect = msg_send![&*self.web, frame];
             if current != frame {
                 let _: () = msg_send![&*self.web, setFrame: frame];
             }
-            self.output.lock().unwrap().reserved = ((w + margin + 6.0) / width) as f32;
         }
+    }
+
+    fn pump(&mut self) -> bool {
+        // SAFETY: Only the main queue reads WKWebView.title. It changes on a
+        // control action, never on playback time updates or rendered frames.
+        let title: Option<Retained<NSString>> = unsafe { msg_send![&*self.web, title] };
+        let title = title.map(|s| s.to_string()).unwrap_or_default();
+        self.ready |= title == "ot-ready";
+        if !self.ready && self.started.elapsed() > Duration::from_secs(15) {
+            return false;
+        }
+        let event = if title.starts_with('[') && title.len() <= 96 {
+            serde_json::from_str::<(u64, u64, String)>(&title).ok()
+        } else {
+            None
+        };
+        let (layout, hidden, commands) = {
+            let mut state = self.output.lock().unwrap();
+            if state.stopped { return false; }
+            let mut commands = if self.ready { std::mem::take(&mut state.commands) } else { Vec::new() };
+            if let Some((seq, generation, action)) = event {
+                if seq > self.last_seq && state.events.len() < 32 {
+                    self.last_seq = seq;
+                    state.events.push((generation, action));
+                }
+                if seq <= self.last_seq {
+                    commands.push(format!(r#"{{"type":"ack","seq":{seq}}}"#));
+                }
+            }
+            (state.layout, state.hidden || !self.ready, commands)
+        };
+        self.layout(layout);
+        if hidden != self.hidden {
+            self.hidden = hidden;
+            // SAFETY: This view was created on and remains on the main queue.
+            unsafe { let _: () = msg_send![&*self.web, setHidden: hidden]; }
+        }
+        if !commands.is_empty() {
+            // Commands are serialized data, never HTML. Batch a cache hit and
+            // its metadata in the same JS task, after the page is ready.
+            let mut script = String::new();
+            for command in commands {
+                script.push_str("window.overtone(");
+                script.push_str(&command);
+                script.push_str(");");
+            }
+            let script = NSString::from_str(&script);
+            let done: Option<&block2::DynBlock<dyn Fn(*mut AnyObject, *mut AnyObject)>> = None;
+            // SAFETY: WebKit takes an NSString and an optional completion block.
+            unsafe {
+                let _: () = msg_send![&*self.web, evaluateJavaScript: &*script, completionHandler: done];
+            }
+        }
+        true
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
-        // SAFETY: The thread-local owner runs on the main queue, including
-        // swaps. Detaching and releasing the last WKWebView stops playback.
+        // SAFETY: No part of the retained view leaves the main queue. Suspend
+        // media first so a pending play request cannot outlive the HUD.
+        let done: Option<&block2::DynBlock<dyn Fn()>> = None;
         unsafe {
+            let _: () = msg_send![&*self.web, setAllMediaPlaybackSuspended: true, completionHandler: done];
             let _: () = msg_send![&*self.web, stopLoading];
             let _: () = msg_send![&*self.web, removeFromSuperview];
         }
@@ -186,34 +212,18 @@ impl Drop for View {
 
 fn poll(owner: Shared) {
     let active = VIEW.with_borrow_mut(|slot| {
-        let Some(view) = slot.as_ref().filter(|v| Arc::ptr_eq(&owner, &v.output)) else { return false };
-        // The Mods switch suspends all game hooks, so check it here as well.
-        if !mod_api::__private::mod_index(super::MOD_ID).is_some_and(mod_api::__private::mod_index_on) {
-            owner.lock().unwrap().status = "stopped";
+        let Some(view) = slot.as_mut().filter(|v| Arc::ptr_eq(&owner, &v.output)) else { return false };
+        // The Mods switch stops dispatching hooks, so teardown must also work here.
+        if !mod_api::__private::mod_index(super::MOD_ID).is_some_and(mod_api::__private::mod_index_on)
+            || !view.pump()
+        {
+            owner.lock().unwrap().stopped = true;
             slot.take();
             return false;
-        }
-        view.layout();
-        // SAFETY: WKWebView.title returns a nullable NSString on the main queue.
-        let title: Option<Retained<NSString>> = unsafe { msg_send![&*view.web, title] };
-        let title = title.map(|s| s.to_string()).unwrap_or_default();
-        let mut snapshot = owner.lock().unwrap();
-        if let Some((state, time)) = title.strip_prefix("ot:").and_then(|s| s.split_once(':')) {
-            snapshot.position = time.parse().unwrap_or_default();
-            snapshot.status = match state {
-                "1" => "",
-                "2" => "paused",
-                "3" => "loading",
-                "0" => "finished",
-                "error" => "unavailable",
-                _ => "play_hint",
-            };
-        } else if view.started.elapsed() > Duration::from_secs(20) {
-            snapshot.status = "unavailable";
         }
         true
     });
     if active {
-        let _ = DispatchQueue::main().after(DispatchTime::NOW.time(200_000_000), move || poll(owner));
+        let _ = DispatchQueue::main().after(DispatchTime::NOW.time(80_000_000), move || poll(owner));
     }
 }
