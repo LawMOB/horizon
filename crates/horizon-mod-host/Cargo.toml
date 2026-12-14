@@ -8,6 +8,7 @@ publish = false
 description = "The mod host above the engine: loading, Host implementations, registries and hook dispatch (arismoko/horizon#2534)"
 
 [dependencies]
+blazematica = { path = "../../native-mods/blazematica", optional = true }
 mod-render = { package = "horizon-mod-render", path = "../horizon-mod-render" }
 horizon-engine-slots = { path = "../horizon-engine-slots" }
 # Empty since #19576. Both SDK routes build this crate, so the dependency is what still builds and
@@ -41,7 +42,7 @@ workspace = true
 default = ["audio", "controllers", "horizon-extras"]
 audio = ["horizon-client/audio"]
 controllers = ["horizon-client/controllers"]
-horizon-extras = ["horizon-client/horizon-extras"]
+horizon-extras = ["horizon-client/horizon-extras", "dep:blazematica", "mod-render/blazematica"]
 testing = ["horizon-client/testing"]
 friends = ["horizon-client/friends"]
 rng-trace = ["horizon-client/rng-trace"]
