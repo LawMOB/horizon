@@ -1,7 +1,8 @@
 //! Guest catalog search, adapted from Overtone's YouTube Music provider.
-//! Playback is handled separately by the embedded YouTube player.
+//! The audio worker resolves tracks separately from catalog search.
 
 use std::io::Read;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -27,11 +28,14 @@ pub(super) fn search(query: &str) -> Result<Vec<Track>, ()> {
         // Select Songs to prefer audio releases with accurate artist and duration.
         "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
     });
-    let response = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(5))
-        .timeout(Duration::from_secs(12))
-        .build()
+    static CATALOG: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(5))
+            .timeout(Duration::from_secs(12))
+            .build()
+    });
+    let response = CATALOG
         .post(SEARCH)
         .set("Content-Type", "application/json")
         .set("Origin", "https://music.youtube.com")
@@ -149,6 +153,7 @@ fn parse_track(item: &Value) -> Option<Track> {
     }
     Some(Track {
         id: id.to_owned(),
+        cover: cover_url(item, id),
         title: title.chars().take(180).collect(),
         artist: if artists.is_empty() {
             fallback.unwrap_or_default().chars().take(120).collect()
@@ -157,6 +162,39 @@ fn parse_track(item: &Value) -> Option<Track> {
         },
         duration,
     })
+}
+
+// Album art near 144px stays sharp in the small Retina HUD without fetching
+// the largest image for every song.
+fn cover_url(item: &Value, id: &str) -> String {
+    let thumbnails = item
+        .get("thumbnail")
+        .or_else(|| item.get("thumbnailRenderer"))
+        .and_then(|v| v.pointer("/musicThumbnailRenderer/thumbnail/thumbnails"))
+        .and_then(Value::as_array);
+    thumbnails
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let url = t.get("url")?.as_str()?;
+            let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+            if path.is_empty() || url.len() > 2048
+                || !url.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'\\' | b'"' | b'\'' | b'<' | b'>'))
+                || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                || !["ytimg.com", "ggpht.com", "googleusercontent.com"].iter().any(|&domain| {
+                    host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
+                })
+            {
+                return None;
+            }
+            let width = t.get("width").and_then(Value::as_u64).unwrap_or_default();
+            let height = t.get("height").and_then(Value::as_u64).unwrap_or_default();
+            let score = (width == 0 || width != height, width.abs_diff(144));
+            Some((score, url))
+        })
+        .min_by_key(|(score, _)| *score)
+        .map(|(_, url)| url.to_owned())
+        .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
 }
 
 fn parse_duration(text: &str) -> Option<u64> {
@@ -186,6 +224,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prefers_a_small_square_cover_from_the_catalog() {
+        let row = json!({"thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[
+            {"width": 60, "height": 60, "url": "https://lh3.googleusercontent.com/small"},
+            {"width": 120, "height": 120, "url": "https://lh3.googleusercontent.com/album"},
+            {"width": 144, "height": 90, "url": "https://i.ytimg.com/wide"},
+            {"width": 544, "height": 544, "url": "https://lh3.googleusercontent.com/large"}
+        ]}}}});
+        assert_eq!(cover_url(&row, "abc123456-_"), "https://lh3.googleusercontent.com/album");
+    }
+
+    #[test]
+    fn falls_back_to_the_track_thumbnail_for_untrusted_artwork() {
+        for url in [
+            "http://i.ytimg.com/album",
+            "https://notytimg.com/album",
+            "https://example.org@lh3.googleusercontent.com/album",
+            "https://lh3.googleusercontent.com.example.org/album",
+        ] {
+            let row = json!({"thumbnail":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[{"url":url}]}}}});
+            assert_eq!(cover_url(&row, "abc123456-_"), "https://i.ytimg.com/vi/abc123456-_/mqdefault.jpg");
+        }
+    }
+
+    #[test]
     fn catalog_skips_non_tracks_invalid_ids_and_duplicates() {
         let item = |id: &str| json!({"musicResponsiveListItemRenderer": {
             "playlistItemData": {"videoId": id},
@@ -209,5 +271,6 @@ mod tests {
         assert_eq!(tracks[0].title, "Example");
         assert_eq!(tracks[0].artist, "Artist A");
         assert_eq!(tracks[0].duration, 3789);
+        assert_eq!(tracks[0].cover, "https://i.ytimg.com/vi/abc123456-_/mqdefault.jpg");
     }
 }
