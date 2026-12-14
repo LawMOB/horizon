@@ -5345,7 +5345,8 @@ impl Game<'_> {
                 }
             });
             batch.stock_hotbar_origin = None;
-            self.touch_follow_hotbar(batch, touch_hotbar_from);
+            let touch_offset = self.touch_hotbar_offset(batch);
+            Self::touch_follow_hotbar(batch, touch_hotbar_from, touch_offset);
             self.gui_layer("minecraft:effects", batch, |g, batch| {
                 // The PvP & HUD effects widget takes the icons' place.
                 if !g.pvp_effects_shown() {
@@ -5437,7 +5438,7 @@ impl Game<'_> {
                         &mut glyph_scratch,
                     );
                 });
-                self.touch_follow_hotbar(batch, touch_health_from);
+                Self::touch_follow_hotbar(batch, touch_health_from, touch_offset);
                 // Hud.playAirBubblePoppedSound: Player.playSound (PLAYERS), heard
                 // by this client only.
                 if let Some((volume, pitch)) = self.health_hud.bubble_pop_sound.take() {
@@ -5491,7 +5492,7 @@ impl Game<'_> {
                     hud_layout::paint_with_scratch(batch, &g.gui.atlas, &draws, &mut glyph_scratch);
                 }
             });
-            self.touch_follow_hotbar(batch, touch_context_from);
+            Self::touch_follow_hotbar(batch, touch_context_from, touch_offset);
             // Hud.extractHotbarAndDecorations, after the contextual bar: the held item's name,
             // or SpectatorGui.extractAction for a spectator (NeoForge's `spectator_tooltip`).
             if spectator {
@@ -11010,6 +11011,15 @@ impl Game<'_> {
                     let now = Instant::now();
                     horizon_threads::work::tick_start();
                     let wall = now.duration_since(self.previous);
+                    let interval_cpu = self.profile.finish_interval(self.previous);
+                    let mut frame_spans = if horizon_client::spans::recording_here() {
+                        horizon_client::spans::take_raw()
+                    } else {
+                        Vec::new()
+                    };
+                    if interval_cpu.is_none() {
+                        frame_spans.clear();
+                    }
                     self.previous = now;
                     if self.export_held() {
                         return Ok(());
@@ -11104,13 +11114,9 @@ impl Game<'_> {
                     if !exporting || rendered {
                         self.native_frame_end()?;
                     }
-                    // The frame's spans, taken every frame they are recorded so they never
-                    // pile up: the slow-frame line's.
-                    let frame_spans = if horizon_client::spans::recording_here() {
-                        horizon_client::spans::take_raw()
-                    } else {
-                        Vec::new()
-                    };
+                    if exporting && horizon_client::spans::recording_here() {
+                        frame_spans = horizon_client::spans::take_raw();
+                    }
                     let mut perf_times = None;
                     if let Some(r) = self.renderer.as_mut() {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
@@ -11220,12 +11226,25 @@ impl Game<'_> {
                     }
                     if rendered {
                         self.frame_stats.record(elapsed.as_secs_f32() * 1000.0);
+                        let playing = self.title.is_none()
+                            && self.screen == Screen::Playing
+                            && self.player.is_some();
+                        if playing {
+                            self.perf
+                                .frame(elapsed.as_secs_f32() * 1000.0, &frame_spans);
+                        }
                         if let Some((cpu, gpu)) = perf_times {
+                            let recorded_cpu = if exporting {
+                                cpu
+                            } else {
+                                self.profile.rendered(now, cpu);
+                                interval_cpu.unwrap_or(cpu)
+                            };
                             self.record_perf_frame(
                                 elapsed.as_secs_f32() * 1000.0,
-                                cpu,
+                                recorded_cpu,
                                 gpu,
-                                &frame_spans,
+                                frame_spans,
                             );
                         }
                         if horizon_threads::alloc_count::ON {
@@ -11242,12 +11261,7 @@ impl Game<'_> {
                         if self.title.is_some() {
                             self.perf.title_shown();
                         }
-                        if self.title.is_none()
-                            && self.screen == Screen::Playing
-                            && self.player.is_some()
-                        {
-                            self.perf
-                                .frame(elapsed.as_secs_f32() * 1000.0, &frame_spans);
+                        if playing {
                             if startup::filling() {
                                 let mut fill: Vec<(&'static str, usize)> =
                                     self.streaming.stages().to_vec();
