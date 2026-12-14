@@ -8,21 +8,29 @@ use mod_api::{
     ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
     ScreenMouseDraggedPreEvent, ScreenRenderPostEvent,
 };
+use serde_json::json;
 use std::sync::{Mutex, mpsc};
 
 mod animation;
+mod audio;
 mod draw;
 mod gui;
+mod hud;
+mod layout;
 mod lyrics;
+mod media;
 #[allow(unsafe_code)]
 mod player;
+mod queue;
 mod youtube;
 
 use gui::{Action, Screen};
+use layout::Layout;
 use player::Player;
 
 const MOD_ID: &str = "overtone_lyrics";
 const OPEN_KEY: &str = "open";
+const MOVE_KEY: &str = "move_hud";
 
 #[derive(Clone)]
 struct Track {
@@ -30,12 +38,10 @@ struct Track {
     title: String,
     artist: String,
     duration: u64,
+    cover: String,
 }
 
-type Lines = Vec<(u64, String)>;
-
-// At most one request of each kind is in flight. The renderer never blocks on
-// network I/O, even if the player switches songs while LRCLIB is responding.
+// Keep the game thread independent of catalog, stream and lyric requests.
 fn request<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<mpsc::Receiver<T>> {
     let (send, receive) = mpsc::channel();
     std::thread::Builder::new().name(MOD_ID.into()).spawn(move || {
@@ -57,8 +63,9 @@ fn complete<T>(pending: &mut Option<mpsc::Receiver<T>>) -> Option<Result<T, ()>>
 struct Playback {
     track: Track,
     player: Player,
-    lines: Lines,
+    generation: u64,
     suspended: bool,
+    media: media::Media,
 }
 
 #[derive(Default)]
@@ -71,10 +78,12 @@ struct State {
     page: usize,
     status: &'static str,
     search: Option<mpsc::Receiver<Result<Vec<Track>, ()>>>,
-    lookup: Option<mpsc::Receiver<(String, Lines)>>,
-    need_lyrics: bool,
     current: Option<Playback>,
-    left: bool,
+    queue: queue::Queue,
+    layout: Layout,
+    layout_loaded: bool,
+    layout_dirty: bool,
+    gui_hidden: bool,
 }
 
 impl State {
@@ -82,6 +91,56 @@ impl State {
         if let Some(mut screen) = self.screen.take() {
             self.query = screen.query();
             screen.widgets.set_focus(host, None);
+        }
+    }
+
+    fn start(&mut self, host: &dyn ClientHost, track: Track, retry: bool) {
+        let layout = self.layout;
+        let playback = self.current.get_or_insert_with(|| Playback {
+            player: Player::new(layout), track: track.clone(), generation: 0,
+            suspended: false, media: media::Media::default(),
+        });
+        playback.generation += 1;
+        playback.media.select(&track, retry);
+        playback.track = track;
+        let track = &playback.track;
+        let labels: serde_json::Map<String, serde_json::Value> = [
+            "loading", "unavailable", "play_hint", "no_lyrics", "play", "pause", "shuffle",
+            "previous", "next", "repeat", "repeat_all", "repeat_one", "move", "smaller",
+            "larger", "seek", "retry",
+        ].into_iter().map(|key| (key.to_owned(), tr(host, key).into())).collect();
+        playback.player.send(json!({
+            "type": "track", "gen": playback.generation, "title": track.title,
+            "artist": track.artist, "cover": track.cover, "duration": track.duration,
+            "shuffle": self.queue.shuffle(), "repeat": self.queue.repeat(), "labels": labels,
+        }));
+        self.invalidate(host);
+    }
+
+    fn adjust(&mut self, action: &str) {
+        self.layout_dirty |= self.layout.change(action);
+    }
+
+    fn hud_action(&mut self, host: &dyn ClientHost, generation: u64, action: &str) {
+        let Some(playback) = &self.current else { return };
+        match action {
+            "move" | "smaller" | "larger" => self.adjust(action),
+            "shuffle" | "repeat" => {
+                if action == "shuffle" { self.queue.toggle_shuffle(); }
+                else { self.queue.cycle_repeat(); }
+                playback.player.send(json!({
+                    "type": "modes", "shuffle": self.queue.shuffle(), "repeat": self.queue.repeat(),
+                }));
+            }
+            // A late ended/retry from an older track must never interrupt the new one.
+            "ended" | "retry" if generation != playback.generation => {}
+            "next" | "previous" | "ended" | "retry" => {
+                let direction = match action { "previous" => -1, "retry" => 0, _ => 1 };
+                if let Some(track) = self.queue.step(direction, action == "ended") {
+                    self.start(host, track, action == "retry");
+                }
+            }
+            _ => {}
         }
     }
 
@@ -97,30 +156,34 @@ impl State {
                 _ => "search_error",
             };
         }
-        if let Some(Ok((id, lines))) = complete(&mut self.lookup)
-            && let Some(playback) = &mut self.current
-            && id == playback.track.id
-        {
-            playback.lines = lines;
-            self.need_lyrics = false;
-        }
-        if self.current.as_ref().is_some_and(|p| p.player.snapshot().status == "stopped") {
+        let Some(playback) = &mut self.current else { return };
+        let searching = host.mod_screen() == Some(MOD_ID);
+        let suspend = !host.playing() && !searching;
+        if suspend && host.client_session().client_server().is_none() {
             self.current = None;
+            return;
+        }
+        if playback.suspended != suspend {
+            playback.suspended = suspend;
+            playback.player.send(json!({ "type": "suspend", "value": suspend }));
+        }
+        let hidden = searching || suspend || self.gui_hidden;
+        let Some(events) = playback.player.update(self.layout, hidden) else {
+            self.current = None;
+            self.status = "unavailable";
             self.invalidate(host);
+            return;
+        };
+        for (generation, action) in events {
+            self.hud_action(host, generation, &action);
         }
         let Some(playback) = &mut self.current else { return };
-        let suspend = !host.playing() && host.mod_screen() != Some(MOD_ID);
-        if playback.suspended != suspend {
-            playback.player.set_suspended(suspend);
-            playback.suspended = suspend;
+        let (url, lines) = playback.media.poll(self.queue.upcoming());
+        if let Some(url) = url {
+            playback.player.send(json!({ "type": "stream", "gen": playback.generation, "url": url }));
         }
-        if self.need_lyrics && self.lookup.is_none() {
-            self.need_lyrics = false;
-            let track = playback.track.clone();
-            self.lookup = request(move || {
-                let lines = lyrics::lookup(&track);
-                (track.id, lines)
-            });
+        if let Some(lines) = lines {
+            playback.player.lyrics(playback.generation, &lines);
         }
     }
 
@@ -145,21 +208,14 @@ impl State {
                 }
             }
             Action::Select(index) => {
-                let Some(track) = self.tracks.get(index).cloned() else { return };
-                let player = Player::play(track.id.clone(), self.left);
-                self.current = Some(Playback { track, player, lines: Vec::new(), suspended: false });
-                self.need_lyrics = true;
+                let Some(track) = self.queue.select(&self.tracks, index) else { return };
+                self.start(host, track, false);
                 self.status = "";
+                self.animation.request_close(host.millis());
             }
             Action::Page(page) => self.page = page,
-            Action::Corner => {
-                self.left = !self.left;
-                if let Some(playback) = &self.current { playback.player.set_left(self.left); }
-            }
-            Action::Stop => {
-                self.current = None;
-                self.need_lyrics = false;
-            }
+            Action::Corner => self.adjust("move"),
+            Action::Stop => self.current = None,
             Action::Close => {}
         }
     }
@@ -182,12 +238,6 @@ fn fit_text(draw: &dyn DrawContext, text: &str, width: f32) -> String {
         end = index + ch.len_utf8();
     }
     format!("{}...", &text[..end])
-}
-
-fn lyric_at(lines: &[(u64, String)], position: u64) -> Option<&str> {
-    let end = lines.partition_point(|(ms, _)| *ms <= position);
-    let text = &lines.get(end.checked_sub(1)?)?.1;
-    (!text.is_empty()).then_some(text.as_str())
 }
 
 #[derive(Default)]
@@ -219,6 +269,11 @@ impl Hooks for LyricsMod {
                 .label("key.overtone_lyrics.open")
                 .category("key.categories.overtone_lyrics"),
         );
+        registrar.register_key_mapping(
+            KeyRegistration::new(MOVE_KEY, "key.keyboard.h")
+                .label("key.overtone_lyrics.move_hud")
+                .category("key.categories.overtone_lyrics"),
+        );
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
@@ -226,23 +281,25 @@ impl Hooks for LyricsMod {
         if host.mod_screen() == Some(MOD_ID) && self.state.lock().unwrap().animation.close_ready(now) {
             host.mod_screen_close(MOD_ID);
         }
-        {
-            let mut state = self.state.lock().unwrap();
-            if host.mod_screen() != Some(MOD_ID) {
-                state.invalidate(host);
-                state.animation.reset();
-            }
-            if state.current.is_some() && !host.playing() && host.mod_screen() != Some(MOD_ID)
-                && host.client_session().client_server().is_none() {
-                state.current = None;
-                state.need_lyrics = false;
-            }
-            state.update(host);
+        let in_world = host.playing() && host.mod_screen().is_none();
+        let move_hud = in_world && host.consume_click(MOD_ID, MOVE_KEY);
+        let open = in_world && host.consume_click(MOD_ID, OPEN_KEY) && host.mod_screen_open(MOD_ID);
+        let mut state = self.state.lock().unwrap();
+        if !state.layout_loaded {
+            state.layout = Layout::load(host);
+            state.layout_loaded = true;
         }
-        if host.playing() && host.mod_screen().is_none() && host.consume_click(MOD_ID, OPEN_KEY)
-            && host.mod_screen_open(MOD_ID)
-        {
-            self.state.lock().unwrap().animation.open(now);
+        if host.mod_screen() != Some(MOD_ID) {
+            state.invalidate(host);
+            state.animation.reset();
+        } else if open {
+            state.animation.open(now);
+        }
+        if move_hud { state.adjust("move"); }
+        state.update(host);
+        if state.layout_dirty {
+            state.layout_dirty = false;
+            if !state.layout.save(host) { state.status = "save_error"; }
         }
     }
 
@@ -250,33 +307,8 @@ impl Hooks for LyricsMod {
         *self.state.lock().unwrap() = State::default();
     }
 
-    fn gui_render_post(&self, host: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
-        if event.gui_hidden || !event.focused || !host.playing() { return; }
-        let state = self.state.lock().unwrap();
-        let Some(playback) = &state.current else { return };
-        let snapshot = playback.player.snapshot();
-        if snapshot.status == "stopped" { return; }
-        let [width, height] = event.batch.size();
-        if !width.is_finite() || !height.is_finite() { return; }
-        let margin = width * snapshot.reserved.clamp(0.0, 0.6);
-        let w = (width - margin - 12.0).min(242.0);
-        if w < 60.0 || height < 64.0 { return; }
-        let x = (width - margin - w) * 0.5 + if state.left { margin } else { 0.0 };
-        let y = 7.0;
-        let track = &playback.track;
-        let detail = if snapshot.status.is_empty() {
-            lyric_at(&playback.lines, snapshot.position).unwrap_or(&track.artist).to_owned()
-        } else { tr(host, snapshot.status) };
-        let title = fit_text(event.batch, &track.title, w - 14.0);
-        let detail = fit_text(event.batch, &detail, w - 14.0);
-        draw::rounded(event.batch, [x, y, w, 28.0], 4.0, draw::PANEL);
-        event.batch.text(&title, [x + 7.0, y + 4.0], draw::ACCENT, false);
-        event.batch.text(&detail, [x + 7.0, y + 15.0], draw::INK, false);
-        let duration = track.duration.saturating_mul(1000);
-        if duration > 0 {
-            let progress = snapshot.position.min(duration) as f32 / duration as f32;
-            event.batch.fill([x + 6.0, y + 26.0, (w - 12.0) * progress, 1.0], draw::ACCENT);
-        }
+    fn gui_render_post(&self, _: &dyn ClientHost, event: &mut GuiRenderPostEvent<'_>) {
+        self.state.lock().unwrap().gui_hidden = event.gui_hidden || !event.focused;
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
@@ -284,16 +316,12 @@ impl Hooks for LyricsMod {
         let [width, height] = event.draw.size();
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 { return; }
         let mut state = self.state.lock().unwrap();
-        let snapshot = state.current.as_ref().map(|p| p.player.snapshot());
-        let reserved = width * snapshot.map_or(0.0, |s| s.reserved.clamp(0.0, 0.6));
-        let usable = width - reserved;
-        let scale = (usable / 240.0).min(height / 180.0).min(1.0);
+        let scale = (width / 240.0).min(height / 180.0).min(1.0);
         state.animation.ensure_open(host.millis());
         let frame = state.animation.frame(host.millis());
-        let mut transform = animation::Transform::window(scale, [usable, height], frame);
-        if state.left { transform.offset[0] += reserved; }
+        let transform = animation::Transform::window(scale, [width, height], frame);
         state.transform = transform;
-        let (w, h) = (usable / scale, height / scale);
+        let (w, h) = (width / scale, height / scale);
         if state.screen.as_ref().is_none_or(|s| s.width != w || s.height != h) {
             state.invalidate(host);
             state.screen = Some(Screen::new(
@@ -303,8 +331,8 @@ impl Hooks for LyricsMod {
         }
         let status = if !state.status.is_empty() {
             tr(host, state.status)
-        } else if let (Some(playback), Some(now)) = (&state.current, snapshot) {
-            if now.status.is_empty() { playback.track.title.clone() } else { tr(host, now.status) }
+        } else if let Some(playback) = &state.current {
+            playback.track.title.clone()
         } else if state.tracks.is_empty() {
             tr(host, "hint")
         } else { String::new() };
@@ -337,20 +365,5 @@ impl Hooks for LyricsMod {
     }
     fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
         self.input(host, |widgets| widgets.char_typed(host, event.c))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::lyric_at;
-
-    #[test]
-    fn clock_handles_seeking_backwards_and_instrumental_sections() {
-        let lines = vec![(500, "A".into()), (1_500, String::new()), (2_500, "B".into())];
-        assert_eq!(lyric_at(&lines, 0), None);
-        assert_eq!(lyric_at(&lines, 500), Some("A"));
-        assert_eq!(lyric_at(&lines, 1_500), None);
-        assert_eq!(lyric_at(&lines, 3_000), Some("B"));
-        assert_eq!(lyric_at(&lines, 750), Some("A"));
     }
 }
