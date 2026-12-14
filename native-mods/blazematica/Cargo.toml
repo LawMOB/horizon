@@ -1,0 +1,11 @@
+[package]
+name = "blazematica"
+version = "1.1.5"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+horizon-mod-api = { path = "../../crates/horizon-mod-api" }
+blazematica-core = { path = "src/core" }
+bytemuck = { version = "1.24", features = ["derive"] }
