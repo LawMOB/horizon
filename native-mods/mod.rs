@@ -5,6 +5,9 @@
 mod waypoints;
 #[path = "stretched-resolution/src/lib.rs"]
 mod stretched_resolution;
+#[cfg(target_os = "ios")]
+#[path = "lyrics-mod/src/lib.rs"]
+mod lyrics;
 
 use mod_api::__private::game::Fields;
 use mod_api::__private::native::BuiltMod;
@@ -20,7 +23,18 @@ const STRETCHED: BuiltMod = BuiltMod {
     version: "0.1.0",
     side: Side::Client,
 };
-const SOURCES: [BuiltMod; 2] = [WAYPOINTS, STRETCHED];
+#[cfg(target_os = "ios")]
+const LYRICS: BuiltMod = BuiltMod {
+    id: "overtone_lyrics",
+    version: "1.1.0",
+    side: Side::Client,
+};
+const SOURCES: &[BuiltMod] = &[
+    WAYPOINTS,
+    STRETCHED,
+    #[cfg(target_os = "ios")]
+    LYRICS,
+];
 
 type Inventory = (Vec<ModEntry>, &'static [BuiltMod]);
 
@@ -44,8 +58,10 @@ pub(crate) fn with_builtins(
     horizon_client::viewport::install_aspect_provider(stretched_resolution::requested_aspect);
     entries.push(ModEntry::new(WAYPOINTS.id, waypoints::hooks()));
     entries.push(ModEntry::new(STRETCHED.id, stretched_resolution::hooks()));
+    #[cfg(target_os = "ios")]
+    entries.push(ModEntry::new(LYRICS.id, lyrics::hooks()));
     let mut inventory = built.to_vec();
-    inventory.extend(SOURCES);
+    inventory.extend_from_slice(SOURCES);
     Ok((entries, Box::leak(inventory.into_boxed_slice())))
 }
 
@@ -56,8 +72,8 @@ mod tests {
     #[test]
     fn source_inventory_and_hooks_have_the_same_identity() {
         let (entries, built) = with_builtins(Vec::new(), &[]).unwrap();
-        assert_eq!(entries.len(), 2);
-        assert_eq!(built.len(), 2);
+        assert_eq!(entries.len(), SOURCES.len());
+        assert_eq!(built.len(), SOURCES.len());
         for (entry, source) in entries.iter().zip(SOURCES) {
             assert_eq!(entry.fields().id, source.id);
             assert!(built.iter().any(|package| package.id == source.id
@@ -70,7 +86,7 @@ mod tests {
         let (entries, _) = with_builtins(Vec::new(), &[]).unwrap();
         assert!(with_builtins(entries, &[]).is_err());
         for source in SOURCES {
-            let built = Box::leak(vec![source].into_boxed_slice());
+            let built = Box::leak(vec![*source].into_boxed_slice());
             assert!(with_builtins(Vec::new(), built).is_err());
         }
     }
