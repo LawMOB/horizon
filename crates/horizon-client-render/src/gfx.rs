@@ -14047,17 +14047,19 @@ impl Renderer {
         let submission = crate::spans::time("submit", || {
             self.queue.submit(copies.into_iter().chain([commands]))
         });
+        let ios_fifo_present = cfg!(target_os = "ios")
+            && surface_frame.is_some()
+            && self.config.present_mode == wgpu::PresentMode::Fifo
+            && !exporting;
         #[cfg(target_os = "ios")]
         let touch = self
             .ios_touch_received
             .take()
-            .filter(|_| ios_fifo && !exporting)
+            .filter(|_| ios_fifo_present)
             .map(|received| (received, received.elapsed()));
-        if cfg!(target_os = "ios")
-            && self.config.present_mode == wgpu::PresentMode::Fifo
+        if ios_fifo_present
             && !first_frame
             && !reconfigure
-            && !exporting
             && readback.is_none()
             && checks.is_none()
             && self.hdr_marker.is_none()
