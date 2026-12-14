@@ -360,6 +360,9 @@ impl AppState {
             s => bug!("unexpected state {:?}", s),
         };
         self.set_state(AppStateImpl::ProcessingRedraws { handler, active_control_flow });
+        if self.deferred_gpu_redraws.is_empty() {
+            return queued_gpu_redraws;
+        }
         let mut redraws = mem::take(&mut self.deferred_gpu_redraws);
         redraws.extend(queued_gpu_redraws);
         redraws
@@ -713,19 +716,18 @@ pub fn handle_main_events_cleared(mtm: MainThreadMarker) {
     handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::AboutToWait));
 
     let mut this = AppState::get_mut(mtm);
-    let redraw_events: Vec<EventWrapper> = this
-        .main_events_cleared_transition()
-        .into_iter()
-        .map(|window| {
+    let redraws = this.main_events_cleared_transition();
+    drop(this);
+
+    if !redraws.is_empty() {
+        let events = redraws.into_iter().map(|window| {
             EventWrapper::StaticEvent(Event::WindowEvent {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::RedrawRequested,
             })
-        })
-        .collect();
-    drop(this);
-
-    handle_nonuser_events(mtm, redraw_events);
+        });
+        handle_nonuser_events(mtm, events);
+    }
 }
 
 pub fn handle_events_cleared(mtm: MainThreadMarker) {
