@@ -5,7 +5,7 @@
 //!
 //! Every frame's mip chain is uploaded once, at the sprite's own size. A tick
 //! that changes sprites writes one small job per changed sprite and runs one
-//! compute dispatch per mip level (`animate.wgsl`), which repeats the chain
+//! compute dispatch per mip level or mip tail (`animate.wgsl`), which repeats the chain
 //! into the array's larger layers by whole pixels and mixes interpolated
 //! frames. Blending on the CPU at the array's size and copying every changed
 //! sprite level by level (a copy command each, a blit each in Mesa) was about
@@ -23,6 +23,7 @@ use wgpu::util::DeviceExt;
 const JOB_BYTES: usize = 20;
 /// `animate.wgsl`'s workgroup edge.
 const WORKGROUP: u32 = 8;
+const TAIL_LEVELS: u32 = 4;
 
 struct Sprite {
     animation: SpriteAnimation,
@@ -44,6 +45,7 @@ struct Group {
     offset: u64,
     /// One bind group per mip level of the array (none on the CPU).
     levels: Vec<wgpu::BindGroup>,
+    tail: Option<wgpu::BindGroup>,
     /// This tick's jobs.
     jobs: Vec<u8>,
     /// Its sprite array and its frames, for the CPU.
@@ -56,6 +58,7 @@ enum Writer {
     Gpu {
         jobs: wgpu::Buffer,
         pipeline: wgpu::ComputePipeline,
+        tail: Option<wgpu::ComputePipeline>,
     },
     /// Every frames buffer's words, and the sprite arrays to copy into.
     Cpu {
@@ -167,7 +170,11 @@ impl SpriteAnimator {
         split: u32,
         compute: bool,
     ) -> Self {
-        let pipeline = if compute { pipeline(device) } else { None };
+        let pipeline = if compute {
+            compile_pipeline(device, "animate")
+        } else {
+            None
+        };
         let limits = device.limits();
         let limit = if pipeline.is_some() {
             limits
@@ -249,6 +256,7 @@ impl SpriteAnimator {
                 .map(|(&(array, buffer), &count)| Group {
                     offset: 0,
                     levels: Vec::new(),
+                    tail: None,
                     jobs: Vec::with_capacity(count * JOB_BYTES),
                     array: array as usize,
                     buffer,
@@ -267,6 +275,20 @@ impl SpriteAnimator {
                 has_modes,
                 modes: AnimationModes::new(animations),
             };
+        };
+        let tail = if cfg!(any(target_os = "ios", test))
+            && !sprites.is_empty()
+            && size >= WORKGROUP
+            && size.is_power_of_two()
+            && textures
+                .iter()
+                .all(|texture| texture.mip_level_count() == size.trailing_zeros() + 1)
+            && limits.max_storage_textures_per_shader_stage >= TAIL_LEVELS
+            && limits.max_bindings_per_bind_group >= 2 + TAIL_LEVELS
+        {
+            compile_pipeline(device, "animate_tail")
+        } else {
+            None
         };
         let frames: Vec<_> = frames
             .iter()
@@ -297,42 +319,54 @@ impl SpriteAnimator {
             .zip(offsets)
             .map(|((&(array, buffer), &count), offset)| {
                 let texture = &textures[array as usize];
-                let levels = (0..texture.mip_level_count())
+                let views: Vec<_> = (0..texture.mip_level_count())
                     .map(|level| {
-                        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                        texture.create_view(&wgpu::TextureViewDescriptor {
                             label: Some("Animated sprites"),
                             dimension: Some(wgpu::TextureViewDimension::D2Array),
                             base_mip_level: level,
                             mip_level_count: Some(1),
                             ..Default::default()
-                        });
-                        device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some("Animated sprites"),
-                            layout: &layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: frames[buffer].as_entire_binding(),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                        buffer: &jobs,
-                                        offset,
-                                        size: wgpu::BufferSize::new((count * JOB_BYTES) as u64),
-                                    }),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: wgpu::BindingResource::TextureView(&view),
-                                },
-                            ],
                         })
                     })
+                    .collect();
+                let bind = |layout: &wgpu::BindGroupLayout, mips: &[wgpu::TextureView]| {
+                    let mut entries = Vec::with_capacity(2 + mips.len());
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frames[buffer].as_entire_binding(),
+                    });
+                    entries.push(wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &jobs,
+                            offset,
+                            size: wgpu::BufferSize::new((count * JOB_BYTES) as u64),
+                        }),
+                    });
+                    for (index, view) in mips.iter().enumerate() {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: 2 + index as u32,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        });
+                    }
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Animated sprites"),
+                        layout,
+                        entries: &entries,
+                    })
+                };
+                let regular = views.len() - tail.as_ref().map_or(0, |_| TAIL_LEVELS as usize);
+                let levels = views[..regular]
+                    .iter()
+                    .map(|view| bind(&layout, std::slice::from_ref(view)))
                     .collect();
                 Group {
                     offset,
                     levels,
+                    tail: tail
+                        .as_ref()
+                        .map(|(_, layout)| bind(layout, &views[regular..])),
                     jobs: Vec::with_capacity(count * JOB_BYTES),
                     array: array as usize,
                     buffer,
@@ -342,7 +376,11 @@ impl SpriteAnimator {
         Self {
             sprites,
             groups,
-            writer: Writer::Gpu { jobs, pipeline },
+            writer: Writer::Gpu {
+                jobs,
+                pipeline,
+                tail: tail.map(|(pipeline, _)| pipeline),
+            },
             size,
             changed: Vec::new(),
             is_animated,
@@ -441,8 +479,12 @@ impl SpriteAnimator {
         if self.collect(tick, inputs, active) == 0 {
             return;
         }
-        let (jobs, pipeline) = match &self.writer {
-            Writer::Gpu { jobs, pipeline } => (jobs, pipeline),
+        let (jobs, pipeline, tail) = match &self.writer {
+            Writer::Gpu {
+                jobs,
+                pipeline,
+                tail,
+            } => (jobs, pipeline, tail),
             Writer::Cpu { frames, textures } => {
                 for group in &mut self.groups {
                     let (frames, texture) = (&frames[group.buffer], &textures[group.array]);
@@ -492,7 +534,21 @@ impl SpriteAnimator {
                 pass.set_bind_group(0, bind, &[]);
                 pass.dispatch_workgroups(groups, groups, count);
             }
-            group.jobs.clear();
+            if group.tail.is_none() {
+                group.jobs.clear();
+            }
+        }
+        if let Some(pipeline) = tail {
+            pass.set_pipeline(pipeline);
+            for group in &mut self.groups {
+                if let Some(bind) = &group.tail
+                    && !group.jobs.is_empty()
+                {
+                    pass.set_bind_group(0, bind, &[]);
+                    pass.dispatch_workgroups(1, 1, (group.jobs.len() / JOB_BYTES) as u32);
+                    group.jobs.clear();
+                }
+            }
         }
     }
 
@@ -546,7 +602,10 @@ impl SpriteAnimator {
 /// creation with a silent placeholder and reports its invalidity only when
 /// the layout is asked for — inside the scopes that error is caught, outside
 /// them it is uncaptured and panics (#3866).
-fn pipeline(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)> {
+fn compile_pipeline(
+    device: &wgpu::Device,
+    entry: &'static str,
+) -> Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)> {
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -557,7 +616,7 @@ fn pipeline(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindG
         label: Some("Animated sprites"),
         layout: None,
         module: &module,
-        entry_point: Some("animate"),
+        entry_point: Some(entry),
         compilation_options: Default::default(),
         cache: None,
     });
@@ -566,7 +625,7 @@ fn pipeline(device: &wgpu::Device) -> Option<(wgpu::ComputePipeline, wgpu::BindG
     match internal.or(pollster::block_on(validation.pop())) {
         None => Some((pipeline, layout)),
         Some(e) => {
-            log::warn!("Horizon renderer: animated sprites drawn on the CPU ({e})");
+            log::warn!("Horizon renderer: animated sprites pipeline {entry} unavailable ({e})");
             None
         }
     }
@@ -1004,6 +1063,7 @@ mod tests {
                 8,
                 r#"{"frametime":3,"interpolate":true,"frames":[0,2,1]}"#,
             ),
+            (2, 1, r#"{"frametime":100}"#),
             (3, 8, r#"{"frametime":2}"#),
             (4, 32, r#"{"frametime":5,"interpolate":true}"#),
         ];
@@ -1041,6 +1101,9 @@ mod tests {
             .collect();
         let mut animator =
             SpriteAnimator::new(&device, &animations, size, &mips, &textures, split, compute);
+        if compute && device.limits().max_storage_textures_per_shader_stage >= TAIL_LEVELS {
+            assert!(matches!(&animator.writer, Writer::Gpu { tail: Some(_), .. }));
+        }
         let mut uploads = Uploads::new(&device);
         let mut writes = Vec::new();
         for tick in [0, 0, 1, 2, 3, 4, 7, 7, 12, 30] {
@@ -1081,7 +1144,7 @@ mod tests {
         // changed since they were written: the interpolated ones every tick
         // but layer 1 at tick 30 (two 9-tick loops after 12), layer 3 when
         // its frame turns over (every 2 ticks, but 12 shows 7's frame).
-        assert_eq!(writes, [3, 0, 2, 3, 2, 3, 3, 0, 2, 1]);
+        assert_eq!(writes, [4, 0, 2, 3, 2, 3, 3, 0, 2, 1]);
     }
 
     #[test]
