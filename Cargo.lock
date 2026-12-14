@@ -2881,6 +2881,8 @@ dependencies = [
 name = "horizon-mod-host"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
  "horizon-client",
  "horizon-engine-slots",
  "horizon-guest-stack",
@@ -2891,9 +2893,13 @@ dependencies = [
  "horizon-mod-wasm",
  "libloading",
  "log",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "ureq",
 ]
 
 [[package]]
