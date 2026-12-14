@@ -777,9 +777,11 @@ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f3
     }
     out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
     out.height = pos.y;
-    let eye = pos - globals.view_origin.xyz;
-    out.spherical = length(eye);
-    out.cylindrical = max(length(eye.xz), abs(eye.y));
+    if any(globals.fog.xz != vec2(1e9)) {
+        let eye = pos - globals.view_origin.xyz;
+        out.spherical = length(eye);
+        out.cylindrical = max(length(eye.xz), abs(eye.y));
+    }
     out.fade = fade_code(w);
     const CHUNK_FULLY_VISIBLE_RANGE: f32 = 16.0;
     let vis = instance_visibility(w);
@@ -797,6 +799,7 @@ fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
     return (d - start) / (end - start);
 }
 fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
+    if spherical <= globals.fog.x && cylindrical <= globals.fog.z { return color; }
     let f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
@@ -913,8 +916,13 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
     var emissive = 1.0;
     var lit = color.rgb;
     // The same fog factor fades both the HDR mark and the final surface colour.
-    let fogged = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
-        linear_fog(in.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
+    var fogged = 0.0;
+    if in.spherical > globals.fog.x || in.cylindrical > globals.fog.z {
+        fogged = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
+            linear_fog(in.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
+    } else if !HDR_LIGHTING && in.emissive_layer == 0xffffffffu {
+        return vec4(color.rgb, 1.0);
+    }
     if HDR_LIGHTING && HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 && in.emission > 0u {
         let whole = in.emission > 4u;
         let tier = select(in.emission, in.emission - 4u, whole);
