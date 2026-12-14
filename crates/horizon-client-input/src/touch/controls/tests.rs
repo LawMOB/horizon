@@ -290,6 +290,26 @@ fn dragging_the_view_turns_it_by_the_distance_dragged() {
 }
 
 #[test]
+fn late_camera_input_is_consumed_once_without_advancing_other_fingers() {
+    let layout = layout();
+    let mut controls = TouchControls::default();
+    let now = Instant::now();
+    controls.touch(&layout, 1, Started, (400.0, 100.0), now);
+    controls.touch(&layout, 2, Started, (380.0, 100.0), now);
+    assert_eq!(controls.frame(&layout, now).look, (0.0, 0.0));
+    controls.touch(&layout, 1, Moved, (420.0, 97.0), now);
+    controls.touch(&layout, 2, Ended, (380.0, 100.0), after(now, 10));
+    assert_eq!(controls.take_look(), (20.0, -3.0));
+    assert_eq!(controls.take_look(), (0.0, 0.0));
+    let next = controls.frame(&layout, after(now, 20));
+    assert_eq!(next.held, [TouchButton::Use]);
+    assert_eq!(next.look, (0.0, 0.0));
+    controls.touch(&layout, 1, Moved, (430.0, 96.0), after(now, 21));
+    controls.release_all();
+    assert_eq!(controls.take_look(), (0.0, 0.0));
+}
+
+#[test]
 fn a_quick_tap_on_the_view_uses_and_holding_still_attacks() {
     let l = layout();
     let now = Instant::now();
@@ -1121,5 +1141,38 @@ fn editor_toolbar_moves_away_from_a_control_in_its_top_band() {
     for (_, area) in EditorButton::toolbar_for(&layout, Some(selected)) {
         assert!(area.y >= control.y + control.h);
         assert!(area.y + area.h <= safe().y + safe().h);
+    }
+}
+
+#[test]
+fn stretched_hotbar_slots_follow_the_artwork_without_moving_buttons() {
+    let original = layout();
+    for (x, width) in [(10.0, 364.0), (90.0, 91.0)] {
+        let mut l = original.clone();
+        let item = l
+            .items
+            .iter_mut()
+            .find(|item| item.control == Control::Hotbar)
+            .unwrap();
+        item.area = Area {
+            x,
+            y: 100.0,
+            w: width,
+            h: 22.0,
+        };
+        for slot in 0..9 {
+            // Independent centres of the nine slots in the scaled 182-unit image.
+            let at = (x + (11.0 + slot as f32 * 20.0) * width / 182.0, 110.0);
+            assert_eq!(l.slot_at(at), Some(slot));
+        }
+        assert_eq!(l.slot_at((x - 1.0, 110.0)), None);
+        assert_eq!(l.slot_at((x + width, 110.0)), None);
+        assert_eq!(l.stick_home, original.stick_home);
+        for button in TouchButton::PLACED {
+            assert_eq!(
+                l.item(Control::Button(button)),
+                original.item(Control::Button(button))
+            );
+        }
     }
 }
