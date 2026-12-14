@@ -3,8 +3,8 @@
 //!
 //! The setting is the lowest scale the player accepts; where the GPU has room for more, the
 //! scale rises toward 100% a step at a time, and falls back toward the floor where frames take
-//! longer than the target allows. A verdict is the median GPU time of a window of frames, which
-//! a few slow frames (a chunk load) don't move, and a step up is taken only when the frame would
+//! longer than the target allows. A verdict uses the median GPU time (the 80th percentile on
+//! mobile at 60 FPS) to ignore isolated stalls. A step up is taken only when the frame would
 //! still fit if its cost grew with the pixels: most of a frame doesn't, so it errs toward
 //! staying.
 //!
@@ -24,6 +24,7 @@ pub enum Pace {
     Gentle,
     /// Horizon's own renderer.
     Quick,
+    Mobile,
 }
 
 impl Pace {
@@ -31,7 +32,7 @@ impl Pace {
     fn window_ms(self) -> f64 {
         match self {
             Pace::Gentle => 3_000.0,
-            Pace::Quick => 500.0,
+            Pace::Quick | Pace::Mobile => 500.0,
         }
     }
     /// Milliseconds of frames after a change before the next verdict counts, while the new
@@ -39,14 +40,14 @@ impl Pace {
     fn settle_ms(self) -> f64 {
         match self {
             Pace::Gentle => 8_000.0,
-            Pace::Quick => 1_000.0,
+            Pace::Quick | Pace::Mobile => 1_000.0,
         }
     }
     /// Percentage points per change.
     fn step(self) -> u32 {
         match self {
             Pace::Gentle => 10,
-            Pace::Quick => 5,
+            Pace::Quick | Pace::Mobile => 5,
         }
     }
 }
@@ -108,20 +109,26 @@ impl DynamicResolution {
             return None;
         }
         self.window_ms = 0.0;
-        let timed = std::mem::take(&mut self.gpu);
         // At or above 100% there is nothing to vary; a change still settling isn't judged yet.
         if floor >= 100 || self.since_change_ms < pace.settle_ms() {
+            self.gpu.clear();
             return None;
         }
-        let gpu = median(timed);
+        let (rank, down_above, up_below) = if pace == Pace::Mobile {
+            ((self.gpu.len() * 4).div_ceil(5) - 1, 0.92, 0.80)
+        } else {
+            (self.gpu.len() / 2, DOWN_ABOVE, UP_BELOW)
+        };
+        let gpu = *self.gpu.select_nth_unstable_by(rank, f32::total_cmp).1;
+        self.gpu.clear();
         let target = 1000.0 / target_fps.max(1) as f32;
         let now = self.scale(floor);
-        let next = if gpu > target * DOWN_ABOVE && now > floor {
+        let next = if gpu > target * down_above && now > floor {
             now.saturating_sub(pace.step()).max(floor)
-        } else if now < 100 {
+        } else if now < 100 && (pace != Pace::Mobile || self.since_change_ms >= 2_000.0) {
             let up = (now + pace.step()).min(100);
             let grown = (up as f32 / now as f32).powi(2);
-            if gpu * grown < target * UP_BELOW {
+            if gpu * grown < target * up_below {
                 up
             } else {
                 now
@@ -136,11 +143,6 @@ impl DynamicResolution {
         self.since_change_ms = 0.0;
         Some(next)
     }
-}
-
-fn median(mut values: Vec<f32>) -> f32 {
-    values.sort_by(f32::total_cmp);
-    values[values.len() / 2]
 }
 
 #[cfg(test)]
@@ -205,6 +207,32 @@ mod tests {
         // 15 ms: under the target, but a step up (75 -> 80%) would make it 17 ms.
         assert_eq!(run(&mut d, 60_000.0, 15.0, 16.0, 75, Pace::Quick), None);
         assert_eq!(d.scale(75), 75);
+    }
+
+    #[test]
+    fn mobile_leaves_headroom_for_repeated_peaks_and_ignores_isolated_stalls() {
+        let mut dynamic = DynamicResolution::new();
+        let mut sample = |delayed_every: usize, regular, delayed| {
+            let mut answer = None;
+            for frame in 1usize..=25 {
+                let gpu = if frame.is_multiple_of(delayed_every) {
+                    delayed
+                } else {
+                    regular
+                };
+                answer = dynamic.observe(Some(gpu), 20.0, 70, 60, Pace::Mobile);
+            }
+            answer
+        };
+        for _ in 0..3 {
+            assert_eq!(sample(25, 8.0, 45.0), None);
+        }
+        assert_eq!(sample(25, 8.0, 45.0), Some(75));
+        assert_eq!(sample(25, 14.0, 45.0), None);
+        assert_eq!(sample(25, 14.0, 45.0), None);
+        assert_eq!(sample(4, 14.0, 16.0), Some(70));
+        assert_eq!(sample(4, 14.0, 16.0), None);
+        assert_eq!(sample(4, 14.0, 16.0), None);
     }
 
     #[test]
