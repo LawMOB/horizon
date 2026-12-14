@@ -188,10 +188,11 @@ fn sprite(tiled: vec2<f32>, layer: u32) -> vec4<f32> {
 // (visbuffer.wgsl) works them out from the quad, as its neighbours may be other quads.
 fn sprite_at(tiled: vec2<f32>, layer: u32, du: vec2<f32>, dv: vec2<f32>) -> vec4<f32> {
     // terrain.fsh's two sampling paths: sampleRGSS for RGSS, sampleNearest otherwise.
-    let uv = tile_uv(tiled);
-    // The wrap shifts a face's UVs by whole blocks, so half of one tells a tile's face from a
-    // block's (whose UVs stay inside its sprite).
-    let tiled_face = any(tiled - uv >= vec2(0.5));
+    let tiled_face = any(tiled > vec2(1.0));
+    var uv = tiled;
+    if tiled_face {
+        uv = tile_uv(tiled);
+    }
     let pixel = vec2(1.0 / globals.filtering.y);
     let sq = du * du + dv * dv;
     if u32(globals.filtering.x) == 1u {
@@ -245,6 +246,17 @@ struct CutoutWire {
     @location(1) uv_fog: vec4<f32>,
     @location(2) visibility: f32,
     @location(3) @interpolate(flat) material: vec3<u32>,
+}
+struct OpaqueWire {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) tint_visibility: vec4<f32>,
+    @location(1) uv_fog: vec4<f32>,
+    @location(2) @interpolate(flat) material: vec3<u32>,
+}
+fn to_opaque_wire(out: TerrainOut) -> OpaqueWire {
+    return OpaqueWire(out.clip, vec4(out.color.rgb, out.visibility),
+        vec4(out.uv, out.spherical, out.cylindrical),
+        vec3(out.layer, out.emission, out.emissive_layer));
 }
 fn to_cutout_wire(out: TerrainOut) -> CutoutWire {
     return CutoutWire(out.clip, out.color, vec4(out.uv, out.spherical, out.cylindrical),
@@ -452,10 +464,10 @@ fn left_out() -> TerrainOut {
 @vertex fn vs_terrain_opaque(
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
     @location(2) layer: u32, @location(3) color: vec4<f32>, @location(4) light: vec2<u32>,
-    @location(5) origin: vec4<f32>) -> TerrainWire {
-    if !opaque_quad(layer, origin.w) { return to_wire(left_out()); }
-    return to_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
-        origin.w));
+    @location(5) origin: vec4<f32>) -> OpaqueWire {
+    if !opaque_quad(layer, origin.w) { return to_opaque_wire(left_out()); }
+    return to_opaque_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light,
+        origin.xyz, origin.w));
 }
 @vertex fn vs_terrain_cutout(
     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
@@ -553,27 +565,16 @@ fn packed_corner(lo: vec3<u32>, hi: vec3<u32>, corner: u32) -> ArenaCorner {
     let vs = (sel >> (2u * corner + 1u)) & 1u;
     let u = (lo.z >> (6u * us)) & 63u;
     let v = (lo.z >> (12u + 6u * vs)) & 63u;
-    var light = hi.z;
-    if corner == 0u {
-        light = hi.x >> 16u;
-    } else if corner == 1u {
-        light = hi.y;
-    } else if corner == 2u {
-        light = hi.y >> 12u;
-    }
-    light &= 0xfffu;
+    let middle_light = select(hi.y, hi.y >> 12u, corner == 2u);
+    let end_light = select(hi.x >> 16u, hi.z, corner == 3u);
+    let light = select(middle_light, end_light, corner == 0u || corner == 3u) & 0xfffu;
     let packed_light = ((light & 63u) << 2u) | (((light >> 6u) & 63u) << 10u);
     let g = (lo.y >> (8u * corner)) & 255u;
     let t = lo.x;
     // Corners 1 to 3's own alpha (`packed::ALPHA_STEP` times the code; 0: word 0's).
-    var code = 0u;
-    if corner == 1u {
-        code = (hi.x >> 28u) & 7u;
-    } else if corner == 2u {
-        code = (hi.y >> 24u) & 7u;
-    } else if corner == 3u {
-        code = (hi.y >> 27u) & 7u;
-    }
+    let first_code = select(0u, hi.x >> 28u, corner == 1u);
+    let last_code = select(hi.y >> 24u, hi.y >> 27u, corner == 3u);
+    let code = select(first_code, last_code, corner >= 2u) & 7u;
     let alpha = select((code * 51u) << 24u, t & 0xff000000u, code == 0u);
     let color = mul_div_255(g, (t >> 16u) & 255u)
         | (mul_div_255(g, (t >> 8u) & 255u) << 8u)
@@ -683,10 +684,10 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
     return to_wire(corner_vertex(section_corner(vertex).c, origin));
 }
 @vertex fn vs_section_opaque(@builtin(vertex_index) vertex: u32,
-    @location(5) origin: vec4<f32>) -> TerrainWire {
+    @location(5) origin: vec4<f32>) -> OpaqueWire {
     let s = section_corner(vertex);
-    if !opaque_quad(corner_layer(s.c), origin.w) { return to_wire(left_out()); }
-    return to_wire(corner_vertex(s.c, origin));
+    if !opaque_quad(corner_layer(s.c), origin.w) { return to_opaque_wire(left_out()); }
+    return to_opaque_wire(corner_vertex(s.c, origin));
 }
 @vertex fn vs_section_cutout(@builtin(vertex_index) vertex: u32,
     @location(5) origin: vec4<f32>) -> TerrainWire {
@@ -706,11 +707,11 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
     let origin = slot_origins[block_slots[s.slot >> 6u]];
     return to_wire(corner_vertex(s.c, origin));
 }
-@vertex fn vs_section_flat_opaque(@builtin(vertex_index) vertex: u32) -> TerrainWire {
+@vertex fn vs_section_flat_opaque(@builtin(vertex_index) vertex: u32) -> OpaqueWire {
     let s = section_corner(vertex);
     let origin = slot_origins[block_slots[s.slot >> 6u]];
-    if !opaque_quad(corner_layer(s.c), origin.w) { return to_wire(left_out()); }
-    return to_wire(corner_vertex(s.c, origin));
+    if !opaque_quad(corner_layer(s.c), origin.w) { return to_opaque_wire(left_out()); }
+    return to_opaque_wire(corner_vertex(s.c, origin));
 }
 @vertex fn vs_section_flat_cutout(@builtin(vertex_index) vertex: u32) -> TerrainWire {
     let s = section_corner(vertex);
@@ -838,13 +839,18 @@ struct TerrainMsaa {
 }
 // `fs_solid` for the opaque pass (`opaque_quad`): no fade, no cutout, no discard.
 @fragment fn fs_opaque(wire: TerrainWire) -> @location(0) vec4<f32> {
-    let in = from_wire(wire);
+    return opaque_color(from_wire(wire));
+}
+@fragment fn fs_opaque_still(wire: OpaqueWire) -> @location(0) vec4<f32> {
+    return opaque_color(from_cutout_wire(CutoutWire(wire.clip, vec4(wire.tint_visibility.rgb, 1.0),
+        wire.uv_fog, wire.tint_visibility.w, wire.material)));
+}
+fn opaque_color(in: TerrainOut) -> vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
-    var color = texel * in.color;
-    color = mix(globals.fog_color * vec4(1.0, 1.0, 1.0, color.a), color, in.visibility);
-    return solid_finish(in, texel, color, du, dv);
+    let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
+    return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
 }
 // The water mirror (gfx.rs's reflection pass): what lies below the water plane
 // (`fog_ends.w`, camera-relative) would show above it in the mirror, so it is cut away.
