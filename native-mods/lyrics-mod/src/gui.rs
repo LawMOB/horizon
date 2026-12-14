@@ -47,7 +47,6 @@ impl Screen {
         page: usize,
         current_id: Option<&str>,
     ) -> Self {
-        // The host reserves space for the player before calculating this viewport.
         let w = (width - 16.0).clamp(224.0, 354.0);
         let pages = tracks.len().div_ceil(PER_PAGE).max(1);
         let page = page.min(pages - 1);
@@ -108,13 +107,13 @@ impl Screen {
         if pages > 1 {
             screen.button(
                 [left, bottom, 26.0, 18.0],
-                tr(host, "previous"),
+                tr(host, "previous_page"),
                 Action::Page(page.saturating_sub(1)),
                 page > 0,
             );
             screen.button(
                 [left + 60.0, bottom, 26.0, 18.0],
-                tr(host, "next"),
+                tr(host, "next_page"),
                 Action::Page(page + 1),
                 page + 1 < pages,
             );
