@@ -3334,7 +3334,7 @@ impl Renderer {
             &layout,
             "Terrain solid opaque",
             "vs_terrain_opaque",
-            "fs_opaque",
+            "fs_opaque_still",
             &terrain_buffers,
             wgpu::Face::Back,
         );
@@ -4950,7 +4950,7 @@ impl Renderer {
                     solid(
                         "Terrain solid opaque",
                         "vs_section_opaque",
-                        "fs_opaque",
+                        "fs_opaque_still",
                         back,
                     ),
                     solid(
@@ -9065,6 +9065,15 @@ impl Renderer {
             self.acquire_validation_failures = 0;
             self.frame_gen.paused = false;
         }
+        let ios_fifo = cfg!(target_os = "ios")
+            && surface_frame.is_some()
+            && self.config.present_mode == wgpu::PresentMode::Fifo;
+        let timers_collected = if ios_fifo && let Some(timer) = &mut self.gpu_timer {
+            timer.collect(&self.device, &mut self.gpu_times);
+            true
+        } else {
+            false
+        };
         // A window frame's own scopes, read before its commands are finished (`frame_lost`):
         // where something no fallback of its own covers runs out of memory (#13624), the frame
         // is given up rather than submitted with what failed. Native error scopes resolve at
@@ -9114,7 +9123,7 @@ impl Renderer {
             t.gap = self.pass_timing_gap;
             t.keep_frames(self.keep_timed_frames);
             t.set_detail(self.pass_detail);
-            t.begin(&self.device, &self.queue);
+            t.begin_frame(&self.device, &self.queue, ios_fifo.then_some(&mut encoder));
         }
         if self.animated_textures && !self.hud.sprite_animations.is_empty() {
             let same_tick = self.last_hud_animated_tick == Some(frame.ticks)
@@ -9189,6 +9198,7 @@ impl Renderer {
                 view_target,
                 encoder,
                 copies,
+                timers_collected,
                 surface_frame,
                 reconfigure,
                 fg_frames,
@@ -9902,7 +9912,12 @@ impl Renderer {
                     && !gpu_frame
                     && visible.len() >= c.min_sections
             })
-            .and_then(|cull| cull.begin(&self.device).then_some(cull));
+            .and_then(|cull| {
+                if let Some(gate) = &mut cull.tiled_gate {
+                    gate.update_view(camera, frame.yaw, frame.pitch);
+                }
+                cull.begin(&self.device, serial, timers_collected).then_some(cull)
+            });
         let mesh_frame = self.mesh_terrain.is_some()
             && self.flat.is_some()
             && (self.visbuf.is_none()
@@ -12628,25 +12643,32 @@ impl Renderer {
             if profile_world {
                 world_segment!("World entities");
             }
-            // Special/custom/prepared draws retain their own shader. A whole
-            // ordinary draw may omit inputs only when every CPU and posed
-            // vertex uses the ordinary model equations; nothing is reordered.
-            let model_pipeline = if entity_stage.is_none()
+            let model_quads = if entity_stage.is_none()
                 && !pack_entities
                 && !pack_skin
                 && !prepared
                 && self.core_models.is_none()
-                && self.entity_batch.model_only
-                && (posed == 0
-                    || skin.is_some_and(|s| {
-                        s.jobs.iter().all(|job| {
-                            job.count == 0 || entity_batch::model_overlay(job.overlay)
-                        })
-                    }))
             {
-                &self.model_entity_pipeline
+                self.entity_batch
+                    .model_prefix(skin, entity_quads, cfg!(target_os = "ios"))
             } else {
-                &self.entity_pipeline
+                0
+            };
+            let model_pipeline = |first: u32| {
+                if first < model_quads {
+                    &self.model_entity_pipeline
+                } else {
+                    &self.entity_pipeline
+                }
+            };
+            let draw_ordinary = |pass: &mut wgpu::RenderPass<'_>, first: u32, end: u32| {
+                let mut start = first;
+                if first < model_quads && model_quads < end {
+                    pass.draw_indexed(first * 6..model_quads * 6, 0, 0..1);
+                    pass.set_pipeline(&self.entity_pipeline);
+                    start = model_quads;
+                }
+                pass.draw_indexed(start * 6..end * 6, 0, 0..1);
             };
             if let Some(target) = entity_surface {
                 drop(pass);
@@ -12690,7 +12712,7 @@ impl Renderer {
                 external::set_entity_pipeline(
                     &mut pass,
                     entity_stage.filter(|e| !prepared || e.surface.is_none()),
-                    model_pipeline,
+                    model_pipeline(0),
                     false,
                 );
                 pass.set_bind_group(0, &self.entity_group, &[]);
@@ -12711,25 +12733,25 @@ impl Renderer {
                         let end = posed / 4 + particles.end;
                         if start < end && end <= entity_quads {
                             if start > 0 {
-                                pass.draw_indexed(0..start * 6, 0, 0..1);
+                                draw_ordinary(&mut pass, 0, start);
                             }
                             world_segment!("World opaque particles");
-                            pass.set_pipeline(model_pipeline);
+                            pass.set_pipeline(model_pipeline(start));
                             pass.set_bind_group(0, &self.entity_group, &[]);
                             pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
-                            pass.draw_indexed(start * 6..end * 6, 0, 0..1);
+                            draw_ordinary(&mut pass, start, end);
                             world_segment!("World entity effects");
                             if end < entity_quads {
-                                pass.set_pipeline(model_pipeline);
+                                pass.set_pipeline(model_pipeline(end));
                                 pass.set_bind_group(0, &self.entity_group, &[]);
                                 pass.set_vertex_buffer(0, self.entity_buffer.slice(..));
-                                pass.draw_indexed(end * 6..entity_quads * 6, 0, 0..1);
+                                draw_ordinary(&mut pass, end, entity_quads);
                             }
                         } else {
-                            pass.draw_indexed(0..entity_quads * 6, 0, 0..1);
+                            draw_ordinary(&mut pass, 0, entity_quads);
                         }
                     } else {
-                        pass.draw_indexed(0..entity_quads * 6, 0, 0..1);
+                        draw_ordinary(&mut pass, 0, entity_quads);
                     }
                 } else {
                     let core_models =
@@ -13706,6 +13728,7 @@ impl Renderer {
             view_target,
             encoder,
             copies,
+            timers_collected,
             surface_frame,
             reconfigure,
             fg_frames,
@@ -13732,6 +13755,7 @@ impl Renderer {
             view_target,
             mut encoder,
             mut copies,
+            timers_collected,
             surface_frame,
             reconfigure,
             fg_frames,
@@ -14024,7 +14048,9 @@ impl Renderer {
         self.cube_submitted();
         if let Some(timer) = &mut self.gpu_timer {
             timer.submitted(&self.queue);
-            timer.collect(&self.device, &mut self.gpu_times);
+            if !timers_collected {
+                timer.collect(&self.device, &mut self.gpu_times);
+            }
         }
         self.pack_timing_submitted();
         if let Some(timer) = &mut self.own_timing {
@@ -14650,6 +14676,7 @@ struct PresentFrame<'frame, 'data> {
     view_target: wgpu::TextureView,
     encoder: wgpu::CommandEncoder,
     copies: Option<wgpu::CommandBuffer>,
+    timers_collected: bool,
     surface_frame: Option<wgpu::SurfaceTexture>,
     reconfigure: bool,
     fg_frames: Option<(wgpu::Texture, wgpu::Texture)>,
@@ -15920,7 +15947,7 @@ mod tests {
         .unwrap();
         let stage = naga::ShaderStage::Fragment;
         let constants = [("HDR_LIGHTING".to_owned(), 0.0)].into_iter().collect();
-        for entry in ["fs_solid", "fs_opaque", "fs_cutout_still"] {
+        for entry in ["fs_solid", "fs_opaque", "fs_opaque_still", "fs_cutout_still"] {
             let (module, info) = naga::back::pipeline_constants::process_overrides(
                 &module,
                 &info,
