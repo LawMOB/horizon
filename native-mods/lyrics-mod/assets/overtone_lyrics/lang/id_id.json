@@ -1,0 +1,20 @@
+{
+  "key.categories.overtone_lyrics": "Overtone Lyrics",
+  "key.overtone_lyrics.open": "Buka pencarian lagu",
+  "gui.overtone_lyrics.title": "YouTube Music",
+  "gui.overtone_lyrics.search": "Cari",
+  "gui.overtone_lyrics.close": "Tutup",
+  "gui.overtone_lyrics.previous": "<",
+  "gui.overtone_lyrics.next": ">",
+  "gui.overtone_lyrics.corner": "Pindah",
+  "gui.overtone_lyrics.stop": "Stop",
+  "gui.overtone_lyrics.hint": "Ketik judul lagu atau nama artis.",
+  "gui.overtone_lyrics.searching": "Mencari lagu…",
+  "gui.overtone_lyrics.empty": "Lagu tidak ditemukan.",
+  "gui.overtone_lyrics.search_error": "Pencarian gagal. Coba lagi.",
+  "gui.overtone_lyrics.unavailable": "Lagu tidak bisa diputar. Pilih lagu lain.",
+  "gui.overtone_lyrics.loading": "Memuat pemutar…",
+  "gui.overtone_lyrics.paused": "Dijeda",
+  "gui.overtone_lyrics.play_hint": "Ketuk Putar di pemutar YouTube.",
+  "gui.overtone_lyrics.finished": "Lagu selesai."
+}
