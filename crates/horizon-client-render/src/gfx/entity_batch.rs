@@ -83,7 +83,7 @@ pub const WORLD_TEXT_OVERLAY: u32 = 39;
 pub const WORLD_TEXT_POLYGON_OFFSET_OVERLAY: u32 = 40;
 
 /// The ordinary overlays whose pixels need no portal, glint or wrapping inputs.
-pub(super) fn model_overlay(layer: u32) -> bool {
+fn model_overlay(layer: u32) -> bool {
     matches!(layer & 0xffff, 0 | 1 | 5 | 16..=31)
 }
 
@@ -181,8 +181,6 @@ pub(super) struct EntityBatch {
     // without moving 176-byte quads or allocating inside `slice::sort_by`.
     sort_keys: Vec<(f32, u32)>,
     pub(super) combined: Vec<Vertex>,
-    /// Every CPU vertex in the ordinary material can use the reduced model shader.
-    pub(super) model_only: bool,
     /// Additive quads tagged `OIT_ENTITY` that the last `update` moved into the
     /// last material (improved transparency on): the dragon's eyes, which share
     /// the additive buffer with its rays.
@@ -203,6 +201,48 @@ pub(super) struct EntityBatch {
 }
 
 impl EntityBatch {
+    pub(super) fn model_prefix(
+        &self,
+        skin: Option<&super::entity_skin::SkinFrame>,
+        quads: u32,
+        split_large_draws: bool,
+    ) -> u32 {
+        const MIN_SPLIT_QUADS: u32 = 256;
+        let split_at = |vertices: u32| {
+            let prefix = vertices / 4;
+            if split_large_draws && prefix >= MIN_SPLIT_QUADS {
+                prefix
+            } else {
+                0
+            }
+        };
+        let mut posed = 0;
+        if let Some(frame) = skin {
+            if frame.vertices > quads * 4 {
+                return 0;
+            }
+            for job in &frame.jobs {
+                if job.count == 0 {
+                    continue;
+                }
+                if job.dst != posed || job.count > frame.vertices - posed {
+                    return 0;
+                }
+                if !model_overlay(job.overlay) {
+                    return split_at(posed);
+                }
+                posed += job.count;
+            }
+            if posed != frame.vertices {
+                return 0;
+            }
+        }
+        let cpu = &self.combined[..(quads * 4 - posed) as usize];
+        cpu.iter()
+            .position(|vertex| !model_overlay(vertex.layer))
+            .map_or(quads, |special| split_at(posed + special as u32))
+    }
+
     pub(super) fn ordinary_quads(&self, vertices: std::ops::Range<usize>) -> std::ops::Range<u32> {
         let before = |end: usize| -> u32 {
             self.runs[0]
@@ -286,11 +326,6 @@ impl EntityBatch {
             self.runs[kind].push((run_start, len));
             counts[kind] += len;
         }
-        self.model_only = self.runs[0].iter().all(|&(first, count)| {
-            entities[first * 4..(first + count) * 4]
-                .iter()
-                .all(|v| model_overlay(v.layer))
-        });
         let entity_vertices = quads.len() * 4;
         self.combined.clear();
         self.combined
@@ -431,6 +466,46 @@ fn ordinary_vertices_before(vertices: &[Vertex], cut: u32, oit: bool) -> u32 {
 mod tests {
     use super::*;
     use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn mixed_models_stop_before_the_first_special_quad_in_draw_order() {
+        use super::super::entity_skin::{SkinFrame, SkinJob};
+
+        let mut stream = geometry(4, false);
+        stream[0].layer = SHADOW_OVERLAY;
+        stream[11].layer = 7;
+        let mut batch = EntityBatch::default();
+        let quads = batch.update(&stream, &[], &[], &[], false)[0];
+        assert_eq!(quads, 3);
+        assert_eq!(batch.model_prefix(None, quads, true), 0);
+        let mut skin = SkinFrame {
+            jobs: vec![
+                SkinJob {
+                    count: 2048,
+                    overlay: 1 | (3 << 16),
+                    ..Default::default()
+                },
+                SkinJob {
+                    dst: 2048,
+                    count: 8,
+                    overlay: 31,
+                    ..Default::default()
+                },
+            ],
+            vertices: 2056,
+            ..Default::default()
+        };
+        assert_eq!(batch.model_prefix(Some(&skin), 517, false), 0);
+        assert_eq!(batch.model_prefix(Some(&skin), 517, true), 515);
+        skin.jobs[1].overlay = 36;
+        assert_eq!(batch.model_prefix(Some(&skin), 517, true), 512);
+        skin.jobs[1].overlay = 5;
+        stream[11].layer = 16;
+        batch.update(&stream, &[], &[], &[], false);
+        assert_eq!(batch.model_prefix(Some(&skin), 517, false), 517);
+        skin.jobs[1].dst = 2044;
+        assert_eq!(batch.model_prefix(Some(&skin), 517, true), 0);
+    }
 
     #[test]
     fn ordinary_particle_range_skips_other_materials_and_stops_before_mod_geometry() {
