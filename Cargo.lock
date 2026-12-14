@@ -511,6 +511,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "blazematica"
+version = "1.1.5"
+dependencies = [
+ "blazematica-core",
+ "bytemuck",
+ "horizon-mod-api",
+]
+
+[[package]]
+name = "blazematica-core"
+version = "1.1.5"
+dependencies = [
+ "flate2",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2337,6 +2353,7 @@ name = "horizon-client"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "blazematica",
  "bytemuck",
  "cap-fs-ext",
  "cap-std",
@@ -2881,6 +2898,7 @@ dependencies = [
 name = "horizon-mod-host"
 version = "0.1.0"
 dependencies = [
+ "blazematica",
  "block2 0.6.2",
  "dispatch2",
  "horizon-client",
@@ -2945,6 +2963,7 @@ version = "0.1.0"
 name = "horizon-mod-render"
 version = "0.1.0"
 dependencies = [
+ "blazematica",
  "bytemuck",
  "glam",
  "horizon-client-render",
