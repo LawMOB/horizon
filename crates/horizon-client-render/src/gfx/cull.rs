@@ -88,9 +88,21 @@ pub(super) struct TiledGate {
     active: bool,
     weak: u8,
     cooldown: u8,
+    view: Option<(glam::DVec3, f32, f32)>,
+    max_age: u32,
 }
 
 impl TiledGate {
+    pub(super) fn update_view(&mut self, camera: glam::DVec3, yaw: f32, pitch: f32) {
+        let last = self.view.replace((camera, yaw, pitch));
+        let moving = last.is_some_and(|(position, old_yaw, old_pitch)| {
+            let turn = (yaw - old_yaw + 180.0).rem_euclid(360.0) - 180.0;
+            camera.distance_squared(position) >= 0.25
+                || turn.abs().max((pitch - old_pitch).abs()) >= 4.0
+        });
+        self.max_age = if moving { READBACKS as u32 } else { RETEST * 2 };
+    }
+
     fn observe(&mut self, probe: bool, sections: f32, hidden: f32, redrawn: f32) {
         if probe {
             self.active = sections >= MIN_SHARE && hidden >= 0.14;
@@ -130,6 +142,18 @@ const FREE: u8 = 0;
 const PENDING: u8 = 1;
 const MAPPED: u8 = 2;
 
+#[derive(Clone, Copy)]
+struct Visibility {
+    visible: bool,
+    frame: u32,
+}
+
+impl Visibility {
+    fn first(self, frame: u32, gate: Option<&TiledGate>) -> bool {
+        self.visible || gate.is_some_and(|gate| frame.wrapping_sub(self.frame) > gate.max_age)
+    }
+}
+
 /// One test, as `cull.wgsl` reads it: visible index and phase 2 draws
 /// (`place`), then its box's corners around the origin.
 #[repr(C)]
@@ -156,6 +180,7 @@ struct Readback {
     capacity: u64,
     state: Arc<AtomicU8>,
     stamp: u32,
+    frame: u32,
     /// The resident slot of each test, and its section's solid indices.
     slots: Vec<u32>,
     indices: Vec<(u32, bool)>,
@@ -741,8 +766,9 @@ pub struct Cull {
     current: Option<usize>,
     /// Per resident slot: whether the last result read back saw it; and per
     /// far tile's slot (`TILE`).
-    seen: Vec<bool>,
-    seen_tiles: Vec<bool>,
+    seen: Vec<Visibility>,
+    seen_tiles: Vec<Visibility>,
+    frame: u32,
     stamp: u32,
     /// Of the boxes the last test read back drew, how many it did not see
     /// and how many it drew, and the share of solid indices hidden.
@@ -1185,6 +1211,7 @@ impl Cull {
                     capacity: 1,
                     state: Arc::new(AtomicU8::new(FREE)),
                     stamp: 0,
+                    frame: 0,
                     slots: Vec::new(),
                     indices: Vec::new(),
                     total: 0,
@@ -1195,6 +1222,7 @@ impl Cull {
             current: None,
             seen: Vec::new(),
             seen_tiles: Vec::new(),
+            frame: 0,
             stamp: 0,
             hidden: ([0; 2], 1.0),
             always: false,
@@ -1210,11 +1238,13 @@ impl Cull {
 
     /// Start a frame: take in the results that came back, and tell whether
     /// the frame culls.
-    pub fn begin(&mut self, device: &wgpu::Device) -> bool {
-        if self
-            .readbacks
-            .iter()
-            .any(|readback| readback.state.load(Ordering::Acquire) == PENDING)
+    pub fn begin(&mut self, device: &wgpu::Device, frame: u64, polled: bool) -> bool {
+        self.frame = frame as u32;
+        if !polled
+            && self
+                .readbacks
+                .iter()
+                .any(|readback| readback.state.load(Ordering::Acquire) == PENDING)
         {
             let _ = device.poll(wgpu::PollType::Poll);
         }
@@ -1248,9 +1278,18 @@ impl Cull {
                         (&mut self.seen, slot as usize)
                     };
                     if slot >= seen.len() {
-                        seen.resize(slot + 1, untested_visible);
+                        seen.resize(
+                            slot + 1,
+                            Visibility {
+                                visible: untested_visible,
+                                frame: r.frame,
+                            },
+                        );
                     }
-                    seen[slot] = visible;
+                    seen[slot] = Visibility {
+                        visible,
+                        frame: r.frame,
+                    };
                 }
                 let total = r.total.max(1) as f32;
                 let share = indices as f32 / total;
@@ -1304,7 +1343,7 @@ impl Cull {
         } else {
             self.seen.get(slot as usize)
         };
-        seen.copied().unwrap_or(tiled)
+        seen.map_or(tiled, |state| state.first(self.frame, self.tiled_gate.as_ref()))
     }
 
     /// A section phase 1 draws, `index` in the visible list, with `indices`
@@ -1543,6 +1582,7 @@ impl Cull {
         }
         encoder.copy_buffer_to_buffer(&self.results, 0, &r.buffer, 0, tests * 4);
         r.stamp = self.stamp;
+        r.frame = self.frame;
         r.slots.clear();
         r.slots.extend_from_slice(&self.test_slots);
         r.indices.clear();
@@ -1648,6 +1688,31 @@ mod tests {
         assert_eq!(gate(MIN_SHARE / 2.0, MIN_SHARE, 3), (false, true));
         assert_eq!(gate(MIN_SHARE, MIN_SHARE / 2.0, 3), (false, true));
         assert_eq!(gate(MIN_SHARE / 2.0, MIN_SHARE / 2.0, PROBE), (true, true));
+    }
+
+    #[test]
+    fn stale_hidden_sections_draw_immediately_when_the_camera_turns() {
+        let mut gate = TiledGate::default();
+        let hidden = Visibility {
+            visible: false,
+            frame: 10,
+        };
+        gate.update_view(glam::DVec3::ZERO, 179.0, 0.0);
+        gate.update_view(glam::DVec3::ZERO, -179.0, 0.0);
+        assert!(!hidden.first(15, Some(&gate)));
+        gate.update_view(glam::DVec3::ZERO, -160.0, 0.0);
+        assert!(hidden.first(15, Some(&gate)));
+        assert!(!hidden.first(12, Some(&gate)));
+        assert!(!hidden.first(100, None));
+        gate.update_view(glam::DVec3::ZERO, -160.0, 0.0);
+        assert!(hidden.first(100, Some(&gate)));
+        gate.update_view(glam::DVec3::X, -160.0, 0.0);
+        assert!(hidden.first(15, Some(&gate)));
+        let wrapped = Visibility {
+            visible: false,
+            frame: u32::MAX,
+        };
+        assert!(!wrapped.first(1, Some(&gate)));
     }
 
     #[test]
@@ -2222,7 +2287,7 @@ struct Rect {
                         view_proj: glam::Mat4,
                         boxes: &[TestBox]|
          -> (u32, Vec<u32>, Vec<u32>) {
-            assert!(cull.begin(&device));
+            assert!(cull.begin(&device, 1, false));
             let stamp = cull.stamp;
             let origins_data: Vec<[f32; 4]> = boxes
                 .iter()
