@@ -372,6 +372,13 @@ impl Game<'_> {
             return;
         }
         self.was_playing = playing;
+        #[cfg(target_os = "ios")]
+        if let Some(window) = &self.window {
+            use winit::platform::ios::{ScreenEdge, WindowExtIOS};
+
+            let edges = if playing { ScreenEdge::TOP } else { ScreenEdge::NONE };
+            window.set_preferred_screen_edges_deferring_system_gestures(edges);
+        }
         let options = [
             self.settings.toggle_crouch,
             self.settings.toggle_sprint,
@@ -548,6 +555,13 @@ impl Game<'_> {
     }
     /// A mouse button while playing (window or control socket).
     pub(super) fn play_mouse(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
+        #[cfg(feature = "horizon-extras")]
+        if blazematica::enabled() {
+            let _owner = mod_api::__private::enter(blazematica::ID, "play_mouse");
+            if crate::game::blazematica_game::mouse(self, button, pressed) {
+                return Ok(());
+            }
+        }
         if pressed {
             self.pvp_click(button);
         }
