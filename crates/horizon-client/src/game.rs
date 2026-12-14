@@ -5358,8 +5358,6 @@ impl Game<'_> {
                 g.draw_boss_bars(batch);
             });
             self.draw_extras(batch);
-        }
-        if show_hud {
             // Hud.nextContextualInfoState: the jump bar, the experience bar or
             // the locator bar above the hotbar.
             let has_experience = !self.creative && !spectator;
