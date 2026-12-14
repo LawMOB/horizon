@@ -82,6 +82,9 @@ fn pack_files(world_tables: &Option<WorldTables>) -> horizon_world::loot::PackOv
     }
 }
 include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
+#[cfg(feature = "horizon-extras")]
+#[path = "../../../native-mods/blazematica/src/native/game_support.rs"]
+mod blazematica_game;
 mod host;
 mod native_hooks;
 use editor_overlay::EditorOverlay;
@@ -1179,6 +1182,8 @@ struct Game<'a> {
     focus_after_run: Option<bool>,
     /// Whether the window currently accepts input method events.
     ime_allowed: bool,
+    #[cfg(target_os = "ios")]
+    ios_restore_ime: bool,
     /// The candidate window's area last given to the window, in pixels.
     ime_area: Option<[i32; 4]>,
     /// When the window lost focus, while it is still without
@@ -6229,6 +6234,7 @@ impl Game<'_> {
         });
         self.orb_geometry(camera, live, orb_view, &mut out);
         laps.lap("eg_orbs");
+        let mut objects = horizon_client::spans::laps();
         // Falling blocks use their baked model, including non-cubic shapes.
         self.mark_entity(out.len(), "minecraft:falling_block");
         // Packs can move vertices or draw another view; otherwise only depth
@@ -6294,6 +6300,7 @@ impl Game<'_> {
         self.moving_piston_geometry(camera, alpha, &mut out);
         // LevelRenderer.submitTransientBlocks.
         self.transient_block_geometry(camera, &mut out);
+        objects.lap("eg_transient_blocks");
         self.mark_entity(out.len(), "minecraft:tnt");
         self.lit(&mut out, |g, o| g.tnt_geometry(camera, alpha, o));
         self.mark_motion(out.len(), 0);
@@ -6307,15 +6314,19 @@ impl Game<'_> {
         self.lit(&mut out, |g, o| g.armor_stand_geometry(camera, alpha, o));
         self.mark_motion(out.len(), 0);
         self.lit(&mut out, |g, o| g.cushion_geometry(camera, o));
+        objects.lap("eg_displays_tnt");
         self.mark_entity(out.len(), "minecraft:oak_boat");
         self.lit(&mut out, |g, o| g.boat_geometry(camera, alpha, o));
+        objects.lap("eg_boats");
         self.mark_motion(out.len(), 0);
         self.mark_entity(out.len(), "minecraft:minecart");
         self.lit(&mut out, |g, o| g.cart_geometry(camera, alpha, o));
+        objects.lap("eg_minecarts");
         self.mark_motion(out.len(), 0);
         // Beams: `gbuffers_beaconbeam`, not a block entity's program (5.4 has no stage for them).
         self.mark_stage(out.len(), "NONE");
         self.beacon_geometry(camera, alpha, &mut out);
+        objects.lap("eg_beacons");
         self.mark_entity(out.len(), "minecraft:fishing_bobber");
         self.lit(&mut out, |g, o| g.fishing_geometry(camera, alpha, o));
         self.mark_entity(out.len(), "minecraft:leash_knot");
@@ -6326,6 +6337,7 @@ impl Game<'_> {
         self.rocket_geometry(camera, alpha, &mut out);
         self.mark_entity(out.len(), "minecraft:splash_potion");
         self.thrown_potion_geometry(camera, alpha, &mut out);
+        objects.lap("eg_leashes_projectiles");
         laps.lap("eg_objects");
         // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
         self.mark_stage(out.len(), "DESTROY");
@@ -9888,10 +9900,7 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::Resized(size) => {
-                    self.pad.touch_layout = None;
-                    if let Some(r) = &mut self.renderer {
-                        r.resize(size.width, size.height);
-                    }
+                    self.resize_window_surface(size);
                 }
                 WindowEvent::RedrawRequested => {
                     if let Err(error) = self.render_closing_save() {
@@ -10101,15 +10110,23 @@ impl Game<'_> {
                     horizon_client::preedit::set_preedit(None)
                 }
                 WindowEvent::Resized(size) => {
-                    self.pad.touch_layout = None;
-                    if let Some(r) = &mut self.renderer {
-                        r.resize(size.width, size.height);
-                    }
+                    self.resize_window_surface(size);
                     self.observe_fullscreen();
                 }
                 WindowEvent::Focused(focused) => {
+                    #[cfg(target_os = "ios")]
+                    let changed = self.focused != focused;
                     self.focused = focused;
                     self.focus_lost = (!focused).then(Instant::now);
+                    #[cfg(target_os = "ios")]
+                    if changed {
+                        self.redraw_requested = None;
+                        self.redraw_finished = None;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.interrupt_ios_pacing();
+                        }
+                        self.ios_restore_ime = focused;
+                    }
                     if focused {
                         self.regrab_on_refocus();
                     } else {
@@ -11097,6 +11114,10 @@ impl Game<'_> {
                     let completed_live_frame = self.take_live_frame_update();
                     if advance_frame || completed_live_frame {
                         self.extras_retry()?;
+                        #[cfg(target_os = "ios")]
+                        if !exporting {
+                            self.late_touch_look();
+                        }
                         self.apply_mouse_look();
                         self.input_look(elapsed.as_secs_f32());
                         self.advance_flight();
@@ -11116,6 +11137,9 @@ impl Game<'_> {
                         frame_spans = horizon_client::spans::take_raw();
                     }
                     let mut perf_times = None;
+                    let settled = rendered
+                        && self.screen == Screen::Playing
+                        && !self.streaming.terrain_loading();
                     if let Some(r) = self.renderer.as_mut() {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
                         horizon_threads::work::tick_end(cpu.as_nanos() as u64);
@@ -11132,8 +11156,6 @@ impl Game<'_> {
                                 self.gpu_utilization =
                                     f64::from(gpu) * 100.0 / f64::from(ms(cpu).max(0.001));
                             }
-                            let settled =
-                                self.screen == Screen::Playing && !self.streaming.terrain_loading();
                             if !exporting {
                                 frame_autotune::observe(
                                     &self.settings.horizon,
@@ -11159,7 +11181,7 @@ impl Game<'_> {
                         r.gpu_times.clear();
                     }
                     if !exporting {
-                        self.limit_frame();
+                        self.limit_frame(settled);
                     }
                     let paused = self.pauses_game();
                     if paused != self.pause {
@@ -11528,6 +11550,8 @@ impl<'a> Game<'a> {
             unclaimed_modifiers: None,
             focus_after_run: None,
             ime_allowed: false,
+            #[cfg(target_os = "ios")]
+            ios_restore_ime: false,
             ime_area: None,
             focus_lost: None,
             modifiers: winit::keyboard::ModifiersState::empty(),
