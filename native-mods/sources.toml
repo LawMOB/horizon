@@ -17,3 +17,8 @@ version = "0.1.0"
 path = "lyrics-mod"
 id = "overtone_lyrics"
 version = "1.1.0"
+
+[[mod]]
+path = "blazematica"
+id = "blazematica"
+version = "1.1.5"
