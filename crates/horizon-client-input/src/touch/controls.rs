@@ -715,9 +715,12 @@ impl Layout {
     /// The hotbar slot (0 to 8) under `at`.
     pub fn slot_at(&self, at: (f32, f32)) -> Option<usize> {
         let hotbar = self.hotbar();
-        hotbar
-            .contains(at)
-            .then(|| (((at.0 - hotbar.x - 1.0) / 20.0).floor().max(0.0) as usize).min(8))
+        hotbar.contains(at).then(|| {
+            // The renderer can stretch the HUD without stretching the controls.
+            // Convert the hotbar's visible width back to its nine stock slots.
+            let x = (at.0 - hotbar.x) * (HOTBAR_WIDTH / hotbar.w);
+            (((x - 1.0) / 20.0).floor().max(0.0) as usize).min(8)
+        })
     }
 
     /// The control the editor picks at `at`, shown or hidden: a button over
@@ -1674,6 +1677,10 @@ impl TouchControls {
             .any(|r| matches!(r, Role::Button(b) if *b == button))
     }
 
+    pub fn take_look(&mut self) -> (f32, f32) {
+        std::mem::take(&mut self.look)
+    }
+
     /// The state to apply this frame; the look and the tapped slot are
     /// taken. Nothing while the editor is open.
     pub fn frame(&mut self, layout: &Layout, now: Instant) -> TouchFrame {
@@ -1741,7 +1748,7 @@ impl TouchControls {
             held,
             keys,
             stick,
-            look: std::mem::take(&mut self.look),
+            look: self.take_look(),
             slot: self.slot.take(),
         }
     }
