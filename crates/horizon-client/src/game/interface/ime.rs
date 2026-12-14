@@ -50,12 +50,30 @@ impl Game<'_> {
 
     /// Allow the input method only while a text box has focus.
     pub(super) fn sync_ime(&mut self) {
+        if cfg!(target_os = "ios") && !self.focused {
+            return;
+        }
         horizon_client::screen_keyboard::watch();
+        #[cfg(target_os = "ios")]
+        let restore = std::mem::take(&mut self.ios_restore_ime);
+        #[cfg(not(target_os = "ios"))]
+        let restore = false;
         let want = self.text_field_focused();
-        if want != self.ime_allowed
+        if (restore || want != self.ime_allowed)
             && let Some(window) = &self.window
         {
+            #[cfg(target_os = "ios")]
+            let _keyboard = horizon_client::spans::guard(if restore && want == self.ime_allowed {
+                "ios_keyboard_restore"
+            } else if want {
+                "ios_keyboard_show"
+            } else {
+                "ios_keyboard_hide"
+            });
             window.set_ime_allowed(want);
+            if want == self.ime_allowed {
+                return;
+            }
             self.ime_allowed = want;
             // The field lost the focus (or a new one took it): the composition
             // and the candidate window's place belong to the old one.
@@ -129,11 +147,31 @@ impl Game<'_> {
         let Some([x0, y0, x1, y1]) = preedit::take_text_input_area() else {
             return;
         };
+        if cfg!(target_os = "ios") {
+            return;
+        }
         let scale = hud.scale;
-        let x = (x0 * scale).round() as i32;
-        let y = (y0 * scale).round() as i32;
-        let width = (((x1 - x0) * scale).round() as i32).max(1);
-        let height = (((y1 - y0) * scale).round() as i32).max(1);
+        let size = self.renderer.as_ref().map_or_else(
+            || {
+                self.window
+                    .as_ref()
+                    .map(|window| window.inner_size().into())
+                    .unwrap_or([1, 1])
+            },
+            |renderer| [renderer.config.width, renderer.config.height],
+        );
+        let at = horizon_client::viewport::gui_to_physical(
+            [f64::from(x0 * scale), f64::from(y0 * scale)],
+            size,
+        );
+        let extent = horizon_client::viewport::gui_to_physical(
+            [f64::from((x1 - x0) * scale), f64::from((y1 - y0) * scale)],
+            size,
+        );
+        let x = at[0].round() as i32;
+        let y = at[1].round() as i32;
+        let width = (extent[0].round() as i32).max(1);
+        let height = (extent[1].round() as i32).max(1);
         let area = [x, y, width, height];
         if self.ime_area == Some(area) {
             return;
