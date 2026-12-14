@@ -125,6 +125,7 @@ pub(super) struct Profile {
     joined: Option<Arc<Live>>,
     server_only: Option<ServerOnly>,
     pub(super) perf: ClientPerf,
+    rendered_cpu: Option<(Instant, f32)>,
     started_by: Trigger,
     /// When the running capture takes its next memory snapshot, and how many it has taken.
     memory_due: Option<(f64, u32)>,
@@ -172,6 +173,7 @@ impl Profile {
             joined: None,
             server_only: None,
             perf: ClientPerf::new(slow_ms),
+            rendered_cpu: None,
             started_by: Trigger::Unspecified,
             memory_due: None,
             memory_pending: None,
@@ -195,6 +197,17 @@ impl Profile {
             server_sink: None,
             incoming: None,
         }
+    }
+
+    pub(super) fn finish_interval(&mut self, previous: Instant) -> Option<f32> {
+        self.rendered_cpu
+            .take()
+            .filter(|(started, _)| *started == previous)
+            .map(|(_, cpu)| cpu)
+    }
+
+    pub(super) fn rendered(&mut self, started: Instant, cpu_ms: f32) {
+        self.rendered_cpu = Some((started, cpu_ms));
     }
 
     /// The GPU timing the running capture needs; off when none runs.
@@ -583,6 +596,7 @@ impl Game<'_> {
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
         self.profile.capture_began = Some(t);
+        self.profile.rendered_cpu = None;
         self.profile.started_by = trigger;
         self.profile.gpu = options.gpu;
         self.profile.trace_file = options.file.as_ref().map(|f| f.display().to_string());
@@ -1020,12 +1034,12 @@ impl Game<'_> {
         wall_ms: f32,
         cpu_ms: f32,
         gpu_ms: Option<f32>,
-        frame_spans: &[Span],
+        frame_spans: Vec<Span>,
     ) {
         // Spans exist only during a capture, which keeps the worst frames whatever the slow threshold is.
         let detail = (!frame_spans.is_empty()).then(|| TickDetail {
             cpu_ms: Some(cpu_ms),
-            spans: frame_spans.to_vec(),
+            spans: frame_spans,
         });
         let t = self.profile.perf.now();
         if self.profile.gpu != GpuSwitch::Off
@@ -1190,6 +1204,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_long_redraw_is_charged_to_the_interval_it_started() {
+        let mut profile = Profile::new(50.0);
+        let start = Instant::now();
+        let next = start + Duration::from_millis(77);
+        assert_eq!(profile.finish_interval(start), None);
+        profile.rendered(start, 75.9);
+        assert_eq!(profile.finish_interval(start), Some(75.9));
+        assert_eq!(profile.finish_interval(start), None);
+        profile.rendered(next, 5.0);
+        assert_eq!(profile.finish_interval(next + Duration::from_secs(1)), None);
+        assert_eq!(profile.finish_interval(next), None);
+    }
+
+    #[test]
     #[ignore = "daily"]
     fn an_automatically_stopped_capture_keeps_its_actual_chat_duration() {
         crate::game::native_entity_refs::tests::with_client_game(|game| {
@@ -1215,7 +1243,7 @@ mod tests {
                 )
                 .unwrap();
             game.profile.capture_began = Some(began);
-            game.record_perf_frame(16.67, 3.0, None, &[]);
+            game.record_perf_frame(16.67, 3.0, None, Vec::new());
             assert!(!game.profile.perf.capturing());
             assert!(game.profile.stopped_after.unwrap() >= 2.0);
             assert!(game.profile.memory_pending.is_none());
