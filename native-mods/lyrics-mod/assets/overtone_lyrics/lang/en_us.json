@@ -1,0 +1,20 @@
+{
+  "key.categories.overtone_lyrics": "Overtone Lyrics",
+  "key.overtone_lyrics.open": "Open music search",
+  "gui.overtone_lyrics.title": "YouTube Music",
+  "gui.overtone_lyrics.search": "Search",
+  "gui.overtone_lyrics.close": "Close",
+  "gui.overtone_lyrics.previous": "<",
+  "gui.overtone_lyrics.next": ">",
+  "gui.overtone_lyrics.corner": "Move",
+  "gui.overtone_lyrics.stop": "Stop",
+  "gui.overtone_lyrics.hint": "Enter a song or artist name.",
+  "gui.overtone_lyrics.searching": "Searching…",
+  "gui.overtone_lyrics.empty": "No songs found.",
+  "gui.overtone_lyrics.search_error": "Search failed. Try again.",
+  "gui.overtone_lyrics.unavailable": "Can't play this song. Try another.",
+  "gui.overtone_lyrics.loading": "Loading the player…",
+  "gui.overtone_lyrics.paused": "Paused",
+  "gui.overtone_lyrics.play_hint": "Tap Play in the YouTube player.",
+  "gui.overtone_lyrics.finished": "Song ended."
+}
