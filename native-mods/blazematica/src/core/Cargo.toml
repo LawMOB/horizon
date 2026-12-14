@@ -1,0 +1,9 @@
+[package]
+name = "blazematica-core"
+version = "1.1.5"
+edition = "2024"
+license = "MIT"
+description = "Blazematica: .litematic loading, placement transforms, verifier, material list and printer planning"
+
+[dependencies]
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
