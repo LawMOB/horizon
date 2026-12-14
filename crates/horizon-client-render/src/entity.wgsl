@@ -208,21 +208,27 @@ struct ModelOut {
     return out;
 }
 @fragment fn fs_entity_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let texel = textureSample(atlas, atlas_sampler, in.uv);
+    if (in.flags & 1u) != 0u && !front { discard; }
+    let texel = textureSampleLevel(atlas, atlas_sampler, in.uv, 0.0);
     let tint = select(in.back_color, in.color, front);
     var color = texel * tint;
-    if color.a < 0.1 || ((in.flags & 1u) != 0u && !front) { discard; }
-    color = vec4(mix(in.overlay_color.rgb, color.rgb, in.overlay_color.a), color.a);
+    if color.a < 0.1 { discard; }
+    if in.overlay_color.a != 1.0 {
+        color = vec4(mix(in.overlay_color.rgb, color.rgb, in.overlay_color.a), color.a);
+    }
     color *= in.light_color;
-    let f = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
-                linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w));
-    color = vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+    var fogged = 0.0;
+    if in.fog_distance.x > globals.fog.x || in.fog_distance.y > globals.fog.z {
+        fogged = max(linear_fog(in.fog_distance.x, globals.fog.x, globals.fog.y),
+                     linear_fog(in.fog_distance.y, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
+        color = vec4(mix(color.rgb, globals.fog_color.rgb, fogged), color.a);
+    }
     if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
         let tier = (in.flags >> 8u) & 0xffu;
         var mark = 1.0;
         if texel.a >= 0.1 && tier != 0u {
-            let y = brightness(texel.rgb * in.color.rgb) * in.color.a * (1.0 - f * globals.fog_color.a);
-            mark = hdr_mark(tier, y);
+            let luminance = brightness(texel.rgb * in.color.rgb) * in.color.a * (1.0 - fogged);
+            mark = hdr_mark(tier, luminance);
         }
         return vec4(hdr_written(color.rgb, mark, globals.hdr_settings), color.a);
     }
