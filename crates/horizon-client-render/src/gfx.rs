@@ -1762,6 +1762,12 @@ pub struct Renderer {
     /// The successful Fifo window acquire that paces this iOS frame; consumed by the FPS limiter.
     #[cfg(target_os = "ios")]
     pub acquired_at: Option<Instant>,
+    #[cfg(target_os = "ios")]
+    ios_pacing: output_apply::IosPacing,
+    #[cfg(target_os = "ios")]
+    pub ios_touch_received: Option<Instant>,
+    #[cfg(target_os = "ios")]
+    ios_touch_timings: [output_apply::TouchTimings; 2],
     /// CPU time of the last `render`, waits excluded.
     pub last_encode: std::time::Duration,
     /// What this renderer's display last reported (`DisplayWatch`), its own: another
@@ -5193,6 +5199,12 @@ impl Renderer {
             last_wait: std::time::Duration::ZERO,
             #[cfg(target_os = "ios")]
             acquired_at: None,
+            #[cfg(target_os = "ios")]
+            ios_pacing: output_apply::IosPacing::default(),
+            #[cfg(target_os = "ios")]
+            ios_touch_received: None,
+            #[cfg(target_os = "ios")]
+            ios_touch_timings: Default::default(),
             last_encode: std::time::Duration::ZERO,
             window,
             ray_scene: rt::scene::RayScene::forced(&device, settings.ray_tracing),
@@ -5913,6 +5925,11 @@ impl Renderer {
             _ => wgpu::PresentMode::Fifo,
         };
         if self.config.present_mode != mode && self.surface.is_some() {
+            #[cfg(target_os = "ios")]
+            {
+                self.ios_pacing = output_apply::IosPacing::default();
+                self.config.desired_maximum_frame_latency = output_apply::frame_latency(mode);
+            }
             self.config.present_mode = mode;
             self.configure_surface();
         }
@@ -7217,7 +7234,14 @@ impl Renderer {
     ) -> std::result::Result<(), String> {
         // Every configuration goes through here, so the frames ahead always follow the mode.
         let config = &wgpu::SurfaceConfiguration {
-            desired_maximum_frame_latency: output_apply::frame_latency(config.present_mode),
+            desired_maximum_frame_latency: if cfg!(target_os = "ios")
+                && config.present_mode == wgpu::PresentMode::Fifo
+                && config.desired_maximum_frame_latency == 1
+            {
+                1
+            } else {
+                output_apply::frame_latency(config.present_mode)
+            },
             ..config.clone()
         };
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -8629,6 +8653,11 @@ impl Renderer {
         #[cfg(target_os = "ios")]
         if !matches!(rendered, Ok(true)) {
             self.acquired_at = None;
+            self.ios_pacing.pause();
+        }
+        #[cfg(target_os = "ios")]
+        {
+            self.ios_touch_received = None;
         }
         // As `render` answers the game below: a scaled screenshot's frame never reached the window.
         let refusal = self.refusal.take();
@@ -14018,6 +14047,12 @@ impl Renderer {
         let submission = crate::spans::time("submit", || {
             self.queue.submit(copies.into_iter().chain([commands]))
         });
+        #[cfg(target_os = "ios")]
+        let touch = self
+            .ios_touch_received
+            .take()
+            .filter(|_| ios_fifo && !exporting)
+            .map(|received| (received, received.elapsed()));
         if cfg!(target_os = "ios")
             && self.config.present_mode == wgpu::PresentMode::Fifo
             && !first_frame
@@ -14032,6 +14067,8 @@ impl Renderer {
             let present = Instant::now();
             self.window.pre_present_notify();
             crate::spans::time("present", || self.queue.present(drawable));
+            #[cfg(target_os = "ios")]
+            self.record_ios_touch(touch);
             self.last_wait += present.elapsed();
             self.queue.take_waited();
         }
@@ -14136,6 +14173,8 @@ impl Renderer {
                 startup_step(format_args!("presenting the first frame"));
             }
             crate::spans::time("present", || self.queue.present(surface_frame));
+            #[cfg(target_os = "ios")]
+            self.record_ios_touch(touch);
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {
