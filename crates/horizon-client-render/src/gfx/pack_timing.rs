@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -189,8 +189,9 @@ enum Stage {
     Recording,
     /// Submitted; the flag is set once the GPU has finished it.
     Running(Arc<AtomicBool>),
+    Resolving(u64),
     /// Resolved and copied; the flag is set once the copy is mapped.
-    Reading(Arc<AtomicBool>, u64),
+    Reading(Arc<AtomicU8>, u64),
 }
 
 pub struct PassTiming {
@@ -376,34 +377,41 @@ impl PassTiming {
     /// At the start of a frame's passes: moves the last timed frame along, and decides whether
     /// this one is timed.
     pub fn begin(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.begin_frame(device, queue, None);
+    }
+
+    pub(super) fn begin_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: Option<&mut wgpu::CommandEncoder>,
+    ) {
+        if matches!(self.stage, Stage::Resolving(_)) {
+            self.stage = Stage::Running(Arc::new(AtomicBool::new(true)));
+        }
         match &self.stage {
             // A timed frame that was never submitted: time this one instead.
             Stage::Recording => self.stage = Stage::Idle,
             Stage::Running(done) if done.load(Ordering::Acquire) => {
-                let mut bytes = u64::from(self.stamps_used) * 16;
-                let mut encoder = device.create_command_encoder(&Default::default());
-                encoder.resolve_query_set(&self.queries, 0..self.stamps_used * 2, &self.resolve, 0);
-                let stats_used = self.segments.len() as u32;
-                if let Some(stats) = self.stats.as_ref().filter(|_| stats_used > 0) {
-                    encoder.resolve_query_set(stats, 0..stats_used, &self.resolve, TIMESTAMP_BYTES);
-                    bytes = TIMESTAMP_BYTES + u64::from(stats_used) * STAT_BYTES;
+                if let Some(encoder) = frame {
+                    let bytes = self.resolve_results(encoder);
+                    self.stage = Stage::Resolving(bytes);
+                } else {
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    let bytes = self.resolve_results(&mut encoder);
+                    queue.submit([encoder.finish()]);
+                    self.map_results(bytes);
                 }
-                encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, bytes);
-                queue.submit([encoder.finish()]);
-                let mapped = Arc::new(AtomicBool::new(false));
-                let flag = mapped.clone();
-                self.read
-                    .slice(..bytes)
-                    .map_async(wgpu::MapMode::Read, move |r| {
-                        flag.store(r.is_ok(), Ordering::Release)
-                    });
-                self.stage = Stage::Reading(mapped, bytes);
             }
-            Stage::Reading(mapped, bytes) if mapped.load(Ordering::Acquire) => {
-                let bytes = *bytes;
-                self.collect(bytes);
-                self.stage = Stage::Idle;
-            }
+            Stage::Reading(mapped, bytes) => match mapped.load(Ordering::Acquire) {
+                0 => {}
+                1 => {
+                    let bytes = *bytes;
+                    self.collect(bytes);
+                    self.stage = Stage::Idle;
+                }
+                _ => self.stage = Stage::Idle,
+            },
             _ => {}
         }
         if self.want_detail && self.counters && self.stats.is_none() {
@@ -558,8 +566,35 @@ impl PassTiming {
         pass.draw(0..3, 0..1);
     }
 
+    fn resolve_results(&self, encoder: &mut wgpu::CommandEncoder) -> u64 {
+        let mut bytes = u64::from(self.stamps_used) * 16;
+        encoder.resolve_query_set(&self.queries, 0..self.stamps_used * 2, &self.resolve, 0);
+        let stats_used = self.segments.len() as u32;
+        if let Some(stats) = self.stats.as_ref().filter(|_| stats_used > 0) {
+            encoder.resolve_query_set(stats, 0..stats_used, &self.resolve, TIMESTAMP_BYTES);
+            bytes = TIMESTAMP_BYTES + u64::from(stats_used) * STAT_BYTES;
+        }
+        encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, bytes);
+        bytes
+    }
+
+    fn map_results(&mut self, bytes: u64) {
+        let mapped = Arc::new(AtomicU8::new(0));
+        let flag = mapped.clone();
+        self.read
+            .slice(..bytes)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                flag.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
+            });
+        self.stage = Stage::Reading(mapped, bytes);
+    }
+
     /// After the frame is submitted.
     pub fn submitted(&mut self, queue: &wgpu::Queue) {
+        if let Stage::Resolving(bytes) = self.stage {
+            self.map_results(bytes);
+            return;
+        }
         if !matches!(self.stage, Stage::Recording) {
             return;
         }
@@ -1298,6 +1333,33 @@ mod tests {
         for (g, w) in got.iter().zip(want) {
             assert!((g.expect("timed") - w).abs() < 1e-4, "{got:?} vs {want:?}");
         }
+    }
+
+    #[test]
+    fn a_discarded_frame_can_retry_the_previous_pass_readback() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let Some(mut timing) = PassTiming::new(&device, &queue) else {
+            return;
+        };
+        timing.keep_frames(true);
+        timing.begin(&device, &queue);
+        let mut first = device.create_command_encoder(&Default::default());
+        drop(first.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: timing.compute_writes("timed"),
+        }));
+        finish(&mut timing, &device, &queue, first);
+        let mut discarded = device.create_command_encoder(&Default::default());
+        timing.begin_frame(&device, &queue, Some(&mut discarded));
+        drop(discarded);
+        let mut retry = device.create_command_encoder(&Default::default());
+        timing.begin_frame(&device, &queue, Some(&mut retry));
+        finish(&mut timing, &device, &queue, retry);
+        timing.begin(&device, &queue);
+        assert_eq!(timing.take_frames().len(), 1);
     }
 
     #[test]
