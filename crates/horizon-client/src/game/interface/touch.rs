@@ -706,34 +706,35 @@ impl Game<'_> {
         }
     }
 
+    pub(super) fn touch_hotbar_offset(&self, batch: &HudBatch) -> (f32, f32) {
+        if !TOUCH_CONTROLS {
+            return (0.0, 0.0);
+        }
+        let Some(renderer) = &self.renderer else {
+            return (0.0, 0.0);
+        };
+        let Some((layout, scale)) = self.touch_layout() else {
+            return (0.0, 0.0);
+        };
+        let size = [renderer.config.width, renderer.config.height];
+        if horizon_client::viewport::gui_size(size) == size {
+            return layout.hotbar_offset();
+        }
+        let (cx, cy) = layout.hotbar().centre();
+        let at = horizon_client::viewport::physical_to_gui(
+            [f64::from(cx * scale), f64::from(cy * scale)],
+            size,
+        );
+        (
+            at[0] as f32 / batch.scale - 91.0 - ((batch.width - 182.0) / 2.0).floor(),
+            at[1] as f32 / batch.scale - 11.0 - (batch.height - 22.0),
+        )
+    }
+
     /// Moves what was drawn into `batch` since `from` (a vertex count) by the
     /// hotbar's offset in the touch layout: the hotbar, hearts, food and
     /// experience bar follow the hotbar wherever the player put it.
-    pub(super) fn touch_follow_hotbar(&self, batch: &mut HudBatch, from: usize) {
-        if !TOUCH_CONTROLS {
-            return;
-        }
-        let Some((layout, scale)) = self.touch_layout() else {
-            return;
-        };
-        let (dx, dy) = if let Some(renderer) = &self.renderer {
-            let size = [renderer.config.width, renderer.config.height];
-            if horizon_client::viewport::gui_size(size) == size {
-                layout.hotbar_offset()
-            } else {
-                let (cx, cy) = layout.hotbar().centre();
-                let at = horizon_client::viewport::physical_to_gui(
-                    [f64::from(cx * scale), f64::from(cy * scale)],
-                    size,
-                );
-                (
-                    at[0] as f32 / batch.scale - 91.0 - ((batch.width - 182.0) / 2.0).floor(),
-                    at[1] as f32 / batch.scale - 11.0 - (batch.height - 22.0),
-                )
-            }
-        } else {
-            return;
-        };
+    pub(super) fn touch_follow_hotbar(batch: &mut HudBatch, from: usize, (dx, dy): (f32, f32)) {
         if (dx, dy) == (0.0, 0.0) {
             return;
         }
