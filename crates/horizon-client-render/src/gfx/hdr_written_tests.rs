@@ -40,6 +40,9 @@ fn test_terrain(i: u32) -> TerrainOut {
 @vertex fn test_cutout_vertex(@builtin(vertex_index) i: u32) -> CutoutWire {
     return to_cutout_wire(test_terrain(i));
 }
+@vertex fn test_opaque_vertex(@builtin(vertex_index) i: u32) -> OpaqueWire {
+    return to_opaque_wire(test_terrain(i));
+}
 "#;
 const ENTITY_VERTEX: &str = r#"
 override TEST_TIER: u32 = 0u;
@@ -691,6 +694,7 @@ impl<'a> Draw<'a> {
         let vertex = match entry {
             "fs_sky" | "fs_sky_base" => "vs_sky",
             "fs_cutout_still" => "test_cutout_vertex",
+            "fs_opaque_still" => "test_opaque_vertex",
             "fs_sunrise" => "test_sunrise",
             "fs_native_model" => "test_model",
             "fs_native_fluid" => "test_fluid",
@@ -1785,6 +1789,10 @@ fn non_dithered_cutout_keeps_fog_light_and_alpha_coverage() {
                 let actual = draw.render(written, "fs_cutout_still", tier, overlay, background);
                 assert_eq!(actual, expected,
                     "alpha {alpha}, distance {distance}, visibility {visibility}, opaque {opaque}, tier {tier}, overlay {overlay}, HDR {written}, linear {linear}");
+                let full = draw.render(written, "fs_opaque", tier, overlay, background);
+                let compact = draw.render(written, "fs_opaque_still", tier, overlay, background);
+                assert_eq!(compact, full,
+                    "opaque alpha {alpha}, distance {distance}, visibility {visibility}, tier {tier}, overlay {overlay}, HDR {written}, linear {linear}");
             }
         }
     }
