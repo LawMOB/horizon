@@ -1,11 +1,12 @@
 //! HUD-only subset of Overtone's LRCLIB client and LRC parser (see LICENSE).
 
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Track;
 
+const MAX_BODY: u64 = 512 * 1024;
 const USER_AGENT: &str = concat!(
     "Overtone Lyrics iOS 1.1.0 (https://github.com/cosmo-jar/",
     "Overtone-Lyrics-PRO-MAX-SUPER-ULTRA-MEGA-GIGA-PLUS)"
@@ -27,11 +28,14 @@ pub(super) fn lookup(track: &Track) -> Vec<(u64, String)> {
     if retry_at.is_some_and(|deadline| Instant::now() < deadline) {
         return Vec::new();
     }
-    let mut request = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout_connect(Duration::from_secs(4))
-        .timeout(Duration::from_secs(8))
-        .build()
+    static LRCLIB: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout_connect(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .build()
+    });
+    let mut request = LRCLIB
         .get("https://lrclib.net/api/get")
         .set("User-Agent", USER_AGENT)
         .query("track_name", title)
@@ -56,9 +60,10 @@ pub(super) fn lookup(track: &Track) -> Vec<(u64, String)> {
     let mut body = Vec::new();
     if response
         .into_reader()
-        .take(512 * 1024)
+        .take(MAX_BODY + 1)
         .read_to_end(&mut body)
         .is_err()
+        || body.len() as u64 > MAX_BODY
     {
         return Vec::new();
     }
