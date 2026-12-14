@@ -47,6 +47,8 @@ pub(super) fn observe(
     if g.dynamic_resolution {
         let pace = if r.shader_pack_kind().is_some() {
             Pace::Gentle
+        } else if cfg!(target_os = "ios") && g.target_fps == 60 {
+            Pace::Mobile
         } else {
             Pace::Quick
         };
