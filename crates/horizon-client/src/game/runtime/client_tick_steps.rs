@@ -17,6 +17,11 @@ impl Game<'_> {
             horizon_client::social::set_presence_status(self.presence_status());
             horizon_client::social::tick();
             // Minecraft.tick: every client tick, paused or not, in menus too.
+            #[cfg(feature = "horizon-extras")]
+            if blazematica::client_tick_enabled() {
+                let _owner = mod_api::__private::enter(blazematica::ID, "client_tick_pre");
+                crate::game::blazematica_game::tick(self);
+            }
             self.native_client_tick_pre();
             if self.title.is_none() && !self.pause {
                 if let Some(event_loop) = event_loop
