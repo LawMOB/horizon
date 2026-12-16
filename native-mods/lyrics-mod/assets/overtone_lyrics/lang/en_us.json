@@ -33,5 +33,10 @@
   "gui.overtone_lyrics.save_error": "Could not save the HUD layout.",
   "gui.overtone_lyrics.hud_size": "HUD size",
   "gui.overtone_lyrics.shrink_button": "−",
-  "gui.overtone_lyrics.enlarge_button": "+"
+  "gui.overtone_lyrics.enlarge_button": "+",
+  "gui.overtone_lyrics.lyric_sync": "Lyric sync",
+  "gui.overtone_lyrics.seconds_short": "s",
+  "gui.overtone_lyrics.reset_sync": "Reset",
+  "gui.overtone_lyrics.sync_save_error": "Could not save lyric timing.",
+  "gui.overtone_lyrics.drag_hint": "Drag the cover or title to move the HUD"
 }
