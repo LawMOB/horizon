@@ -1,6 +1,7 @@
 //! Music search uses Horizon widgets for touch, text input and controller focus.
 use super::draw::{ACCENT, EDGE, INK, MUTED, PANEL, PaintButton, ThemedWidgets, rounded_box};
 use super::layout::{Layout, MAX_PERCENT, MIN_PERCENT};
+use super::timing::LIMIT_MS;
 use super::{Track, fit_text, tr};
 use mod_api::client::widgets::{Button, TextField, WidgetId, Widgets};
 use mod_api::{ClientHost, DrawContext, Text};
@@ -16,6 +17,7 @@ pub(super) enum Action {
     Corner,
     Smaller,
     Larger,
+    Timing(i32),
     Close,
 }
 
@@ -40,6 +42,8 @@ pub(super) struct Screen {
     counter: String,
     size_label: String,
     size_y: f32,
+    timing_label: String,
+    timing_y: f32,
 }
 
 impl Screen {
@@ -50,18 +54,18 @@ impl Screen {
         query: &str,
         tracks: &[Track],
         page: usize,
-        hud: (Option<&str>, Layout),
+        hud: (Option<&str>, Layout, i32),
     ) -> Self {
-        let (current_id, layout) = hud;
+        let (current_id, layout, offset_ms) = hud;
         let w = (width - 16.0).clamp(224.0, 354.0);
         let pages = tracks.len().div_ceil(PER_PAGE).max(1);
         let page = page.min(pages - 1);
         let show_footer = pages > 1 || current_id.is_some();
         let rows = tracks.len().min(PER_PAGE);
-        let h = 86.0 + rows as f32 * 22.0 + if show_footer { 24.0 } else { 0.0 };
+        let h = 110.0 + rows as f32 * 22.0 + if show_footer { 24.0 } else { 0.0 };
         let x = ((width - w) * 0.5).round();
         // Keep the query in place as results arrive or the keyboard opens.
-        let y = ((height - 198.0) * 0.5).round();
+        let y = ((height - 222.0) * 0.5).round();
         let left = x + 8.0;
         let inner = w - 16.0;
         let right = left + inner;
@@ -83,6 +87,8 @@ impl Screen {
             counter: if pages > 1 { format!("{}/{}", page + 1, pages) } else { String::new() },
             size_label: format!("{}: {}%", tr(host, "hud_size"), layout.percent()),
             size_y: y + 67.0 + rows as f32 * 22.0,
+            timing_label: format!("{}: {:+.1}{}", tr(host, "lyric_sync"), offset_ms as f32 / 1000.0, tr(host, "seconds_short")),
+            timing_y: y + 91.0 + rows as f32 * 22.0,
         };
         screen.button(
             [right - 52.0, y + 25.0, 52.0, 18.0],
@@ -123,6 +129,25 @@ impl Screen {
             tr(host, "enlarge_button"),
             Action::Larger,
             layout.percent() < MAX_PERCENT,
+        );
+        let timing_y = resize_y + 24.0;
+        screen.button(
+            [right - 106.0, timing_y, 28.0, 18.0],
+            tr(host, "shrink_button"),
+            Action::Timing(-100),
+            current_id.is_some() && offset_ms > -LIMIT_MS,
+        );
+        screen.button(
+            [right - 74.0, timing_y, 42.0, 18.0],
+            tr(host, "reset_sync"),
+            Action::Timing(0),
+            current_id.is_some() && offset_ms != 0,
+        );
+        screen.button(
+            [right - 28.0, timing_y, 28.0, 18.0],
+            tr(host, "enlarge_button"),
+            Action::Timing(100),
+            current_id.is_some() && offset_ms < LIMIT_MS,
         );
         let bottom = y + h - 24.0;
         if pages > 1 {
@@ -199,6 +224,8 @@ impl Screen {
         }
         let size = fit_text(draw, &self.size_label, w - 84.0);
         draw.text(&size, [left, self.size_y], MUTED, false);
+        let timing = fit_text(draw, &self.timing_label, w - 126.0);
+        draw.text(&timing, [left, self.timing_y], MUTED, false);
         let mut themed = ThemedWidgets { draw, buttons: &self.buttons };
         let _ = self.widgets.draw(&mut themed, host, mouse);
         for row in &self.rows {
