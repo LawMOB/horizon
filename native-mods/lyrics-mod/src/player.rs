@@ -115,20 +115,7 @@ define_class!(
     impl HudDragTarget {
         #[unsafe(method(gestureRecognizer:shouldReceiveTouch:))]
         fn should_receive_touch(&self, gesture: &AnyObject, touch: &AnyObject) -> bool {
-            let state = self.ivars().output.lock().unwrap();
-            if state.stopped || state.hidden { return false; }
-            drop(state);
-            // SAFETY: UIKit supplies its recognizer and touch. Restrict the pan
-            // to the cover/title header, excluding the size and corner tools.
-            unsafe {
-                let web: Option<Retained<AnyObject>> = msg_send![gesture, view];
-                let Some(web) = web else { return false };
-                let bounds: CGRect = msg_send![&*web, bounds];
-                let point: CGPoint = msg_send![touch, locationInView: &*web];
-                let scale = bounds.size.width / 340.0;
-                scale > 0.0 && point.x >= 0.0 && point.y >= 0.0
-                    && point.x < 230.0 * scale && point.y <= 48.0 * scale
-            }
+            self.accepts_touch(gesture, touch)
         }
 
         #[unsafe(method(overtoneDrag:))]
@@ -171,6 +158,25 @@ define_class!(
 );
 
 impl HudDragTarget {
+    // Keep early returns in an ordinary Rust bool method. The selector macro
+    // converts only the helper result to Objective-C BOOL at the ABI boundary.
+    fn accepts_touch(&self, gesture: &AnyObject, touch: &AnyObject) -> bool {
+        let state = self.ivars().output.lock().unwrap();
+        if state.stopped || state.hidden { return false; }
+        drop(state);
+        // SAFETY: UIKit supplies its recognizer and touch. Restrict the pan
+        // to the cover/title header, excluding the size and corner tools.
+        unsafe {
+            let web: Option<Retained<AnyObject>> = msg_send![gesture, view];
+            let Some(web) = web else { return false };
+            let bounds: CGRect = msg_send![&*web, bounds];
+            let point: CGPoint = msg_send![touch, locationInView: &*web];
+            let scale = bounds.size.width / 340.0;
+            scale > 0.0 && point.x >= 0.0 && point.y >= 0.0
+                && point.x < 230.0 * scale && point.y <= 48.0 * scale
+        }
+    }
+
     fn new(output: Shared) -> Retained<Self> {
         let mtm = MainThreadMarker::new().expect("HUD drag target is created on the main queue");
         let this = Self::alloc(mtm).set_ivars(DragIvars {
