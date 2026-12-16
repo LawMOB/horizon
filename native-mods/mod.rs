@@ -1,6 +1,8 @@
 //! Source-only mods linked into the host by its horizon-extras feature.
 //! Keep this registry and sources.toml in sync when adding another source mod.
 
+#[path = "spectra/src/lib.rs"]
+mod spectra;
 #[path = "waypoints/src/lib.rs"]
 mod waypoints;
 #[path = "stretched-resolution/src/lib.rs"]
@@ -34,12 +36,18 @@ const BLAZEMATICA: BuiltMod = BuiltMod {
     version: blazematica::VERSION,
     side: Side::Client,
 };
+const SPECTRA: BuiltMod = BuiltMod {
+    id: "horizon_spectra",
+    version: "0.1.0",
+    side: Side::Client,
+};
 const SOURCES: &[BuiltMod] = &[
     WAYPOINTS,
     STRETCHED,
     #[cfg(target_os = "ios")]
     LYRICS,
     BLAZEMATICA,
+    SPECTRA,
 ];
 
 type Inventory = (Vec<ModEntry>, &'static [BuiltMod]);
@@ -66,6 +74,7 @@ pub(crate) fn with_builtins(
     #[cfg(target_os = "ios")]
     entries.push(ModEntry::new(LYRICS.id, lyrics::hooks()));
     entries.push(ModEntry::new(BLAZEMATICA.id, blazematica::hooks()));
+    entries.push(ModEntry::new(SPECTRA.id, spectra::hooks()));
     let mut inventory = built.to_vec();
     inventory.extend_from_slice(SOURCES);
     Ok((entries, Box::leak(inventory.into_boxed_slice())))
