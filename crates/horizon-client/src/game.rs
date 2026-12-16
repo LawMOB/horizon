@@ -85,6 +85,9 @@ include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
 #[cfg(feature = "horizon-extras")]
 #[path = "../../../native-mods/blazematica/src/native/game_support.rs"]
 mod blazematica_game;
+#[cfg(feature = "horizon-extras")]
+#[path = "../../../native-mods/spectra/src/client.rs"]
+pub mod spectra;
 mod host;
 mod native_hooks;
 use editor_overlay::EditorOverlay;
@@ -5069,6 +5072,8 @@ impl Game<'_> {
         batch
     }
     fn hud_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
+        let mut phases = horizon_client::spans::laps();
+        let mut touch_layout = None;
         // Off a world (title, options, Win, a prompt before joining) the HUD shows nothing to
         // keep clear of; `hud_layers_into` fills it in once the world's HUD draws.
         let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
@@ -5085,8 +5090,9 @@ impl Game<'_> {
         {
             batch.reset_with_gui_size(gui.gui);
         } else {
-            self.hud_layers_into(size, batch);
+            self.hud_layers_into(gui.gui, batch, &mut touch_layout);
         }
+        phases.lap("hud_layers");
         // Vanilla's confirmation replaces the dialog as the screen.
         if self.command_prompt.is_none() {
             self.draw_dialog(batch);
@@ -5098,23 +5104,39 @@ impl Game<'_> {
         // The ToastManager draws over every screen, the title and the
         // options included: the narrator's toast follows the player there.
         self.draw_narrator_toast(batch);
+        phases.lap("hud_prompts");
         // Gui.extractRenderState: the debug overlay comes after the screen
         // and the toasts, so it is over everything, menus included.
         self.draw_debug_overlay(batch, size);
-        self.frame_graph
-            .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
+        phases.lap("hud_debug");
+        self.frame_graph.draw_with_scratch(
+            self.settings.horizon.overlay,
+            batch,
+            &self.gui.atlas,
+            &mut self.hud_glyph_scratch,
+        );
+        phases.lap("hud_graph");
         self.draw_pad_over_hud(batch);
-        self.draw_native_touch_overlay(batch, size);
+        phases.lap("hud_pad");
+        self.draw_native_touch_overlay(batch, size, touch_layout);
+        phases.lap("hud_touch");
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
         let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        self.hud_layers_into(size, &mut batch);
+        let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
+        self.hud_layers_into(gui.gui, &mut batch, &mut None);
         batch
     }
-    fn hud_layers_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
+    fn hud_layers_into(
+        &mut self,
+        gui: horizon_client_input::window::GuiSize,
+        batch: &mut HudBatch,
+        touch_layout: &mut Option<(horizon_client_input::touch::Layout, f32)>,
+    ) {
+        let mut layers = horizon_client::spans::laps();
         self.input_hud_begin();
-        batch.reset(size, self.settings.gui_scale_inputs());
+        batch.reset_with_gui_size(gui);
         batch.glint_colour = self.pvp_glint_texel();
         // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
         batch.game_time = ((self.world.game_time.rem_euclid(24000)) as f32
@@ -5256,6 +5278,7 @@ impl Game<'_> {
         let mut guide_from = 0;
         let mut draws = std::mem::take(&mut self.hud_draws);
         let mut glyph_scratch = std::mem::take(&mut self.hud_glyph_scratch);
+        layers.lap("hud_setup");
         if show_hud {
             self.draw_spyglass(batch);
             guide_from = batch.vertices.len();
@@ -5267,8 +5290,10 @@ impl Game<'_> {
             } else {
                 self.settings.attack_indicator
             };
-            let delay = horizon_client::attack_strength::delay(self.main_hand_attack_speed());
-            let strength = self.hand_strength.scale(0.0, self.main_hand_attack_speed());
+            let attack = matches!(indicator, 1 | 2).then(|| {
+                let speed = self.main_hand_attack_speed();
+                (self.hand_strength.scale(0.0, speed), speed)
+            });
             // The 3D crosshair (F3) takes the 2D one's place.
             // Hud.extractCrosshair: a spectator only sees it over something to open.
             if self.camera_type.is_first_person()
@@ -5276,12 +5301,15 @@ impl Game<'_> {
                 && !self.debug_crosshair()
                 && !self.overlay_holds_view()
             {
-                let attack = (indicator == 1).then_some(strength);
-                let full = attack.is_some_and(|a| {
-                    hud_layout::full_attack_indicator(a, delay, self.crosshair_living())
+                let crosshair = attack.filter(|_| indicator == 1);
+                let full = crosshair.is_some_and(|(strength, speed)| {
+                    let delay = horizon_client::attack_strength::delay(speed);
+                    hud_layout::full_attack_indicator_with(strength, delay, || {
+                        self.crosshair_living()
+                    })
                 });
                 draws.clear();
-                hud_layout::crosshair_into(wi, hi, attack, full, &mut draws);
+                hud_layout::crosshair_into(wi, hi, crosshair.map(|a| a.0), full, &mut draws);
                 self.gui_layer("minecraft:crosshair", batch, |g, batch| {
                     // The custom crosshair takes the sprite's place (the first draw); the
                     // attack indicator stays.
@@ -5303,12 +5331,13 @@ impl Game<'_> {
                     }
                 });
             }
+            layers.lap("hud_crosshair");
             let touch_hotbar_from = batch.vertices.len();
             self.gui_layer("minecraft:hotbar", batch, |g, batch| {
                 if spectator {
                     g.draw_spectator_hotbar(batch);
                 } else {
-                    let attack = (indicator == 2).then(|| {
+                    let attack = attack.filter(|_| indicator == 2).map(|(strength, _)| {
                         let mut progress = strength;
                         g.native_hotbar_attack_indicator_progress(&mut progress);
                         if (0.0..=1.0).contains(&progress) {
@@ -5350,8 +5379,10 @@ impl Game<'_> {
                 }
             });
             batch.stock_hotbar_origin = None;
-            let touch_offset = self.touch_hotbar_offset(batch);
+            layers.lap("hud_hotbar");
+            let touch_offset = self.touch_hotbar_offset(batch, touch_layout);
             Self::touch_follow_hotbar(batch, touch_hotbar_from, touch_offset);
+            layers.lap("hud_touch_layout");
             self.gui_layer("minecraft:effects", batch, |g, batch| {
                 // The PvP & HUD effects widget takes the icons' place.
                 if !g.pvp_effects_shown() {
@@ -5363,6 +5394,7 @@ impl Game<'_> {
                 g.draw_boss_bars(batch);
             });
             self.draw_extras(batch);
+            layers.lap("hud_extras");
             // Hud.nextContextualInfoState: the jump bar, the experience bar or
             // the locator bar above the hotbar.
             let has_experience = !self.creative && !spectator;
@@ -5510,6 +5542,7 @@ impl Game<'_> {
         }
         draws.clear();
         self.hud_draws = draws;
+        layers.lap("hud_status");
         // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
         let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
         self.gui_layer("minecraft:sleep_overlay", batch, |g, batch| {
@@ -5552,6 +5585,7 @@ impl Game<'_> {
                 &mut glyph_scratch,
             );
         }
+        layers.lap("hud_messages");
         // The chat screen draws the focused chat itself; F1 hides the rest.
         if self.screen == Screen::Chat {
             // The mod layers under the chat stay under the focused chat.
@@ -5567,6 +5601,7 @@ impl Game<'_> {
         // The mod layers above the last vanilla layer drawn.
         self.draw_mod_gui_layers(None, batch);
         self.hud_layer_next = None;
+        layers.lap("hud_chat_tab");
         // Screen.extractBlurredBackground blurs the world and HUD, while the
         // screen's background, widgets, toasts and debug overlay stay sharp.
         batch.blur_at = batch.vertices.len() as u32;
@@ -5644,6 +5679,7 @@ impl Game<'_> {
         if !dialog {
             self.draw_screen_with_post_hook(batch);
         }
+        layers.lap("hud_screen");
         self.draw_saving_indicator(batch);
         self.draw_every_toast(batch, !show_hud);
         if !dialog && self.server_packs.prompt.is_none() {
@@ -5654,6 +5690,7 @@ impl Game<'_> {
         if show_hud {
             self.draw_pad_guide(batch, guide_from);
         }
+        layers.lap("hud_toasts_guides");
     }
 
     pub(super) fn close_container(&mut self) {
