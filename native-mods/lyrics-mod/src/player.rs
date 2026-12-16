@@ -3,9 +3,9 @@
 use super::{audio, hud, layout::Layout};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::{Allocated, Retained};
-use objc2::runtime::AnyObject;
-use objc2::{class, msg_send};
-use objc2_core_foundation::CGRect;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, extern_protocol, msg_send, sel};
+use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::NSString;
 use serde_json::Value;
 use std::cell::RefCell;
@@ -20,6 +20,7 @@ struct Mailbox {
     commands: Vec<String>,
     events: Vec<(u64, String)>,
     layout: Layout,
+    committed_layout: Option<Layout>,
     hidden: bool,
     stopped: bool,
 }
@@ -57,12 +58,15 @@ impl Player {
         self.0.lock().unwrap().commands.push(json);
     }
 
-    pub fn update(&self, layout: Layout, hidden: bool) -> Option<Vec<(u64, String)>> {
+    pub fn update(&self, layout: Layout, hidden: bool) -> Option<(Vec<(u64, String)>, Option<Layout>)> {
         let mut mailbox = self.0.lock().unwrap();
         if mailbox.stopped { return None; }
-        mailbox.layout = layout;
+        let committed = mailbox.committed_layout.take();
+        // The game may still hold the pre-drag layout on this tick. A commit
+        // wins once, then the returned layout becomes the game's saved value.
+        mailbox.layout = committed.unwrap_or(layout);
         mailbox.hidden = hidden;
-        Some(std::mem::take(&mut mailbox.events))
+        Some((std::mem::take(&mut mailbox.events), committed))
     }
 }
 
@@ -82,9 +86,106 @@ thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
 }
 
+// UIKit drives dragging at the display's touch rate. No coordinates are sent
+// through the title bridge or game tick; only the final layout is committed.
+struct DragIvars {
+    output: Shared,
+    origin: std::cell::Cell<Option<CGPoint>>,
+}
+
+extern_protocol!(
+    // SAFETY: UIKit defines this protocol and it inherits NSObjectProtocol.
+    // Its delegate methods are optional; the implemented selector is below.
+    #[name = "UIGestureRecognizerDelegate"]
+    unsafe trait HudGestureDelegate: NSObjectProtocol {}
+);
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements. UIKit invokes these
+    // target/delegate methods on the main thread, and no UI object leaves it.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "OvertoneLyricsHUDDragTarget"]
+    #[ivars = DragIvars]
+    struct HudDragTarget;
+
+    unsafe impl NSObjectProtocol for HudDragTarget {}
+    unsafe impl HudGestureDelegate for HudDragTarget {}
+
+    impl HudDragTarget {
+        #[unsafe(method(gestureRecognizer:shouldReceiveTouch:))]
+        fn should_receive_touch(&self, gesture: &AnyObject, touch: &AnyObject) -> bool {
+            let state = self.ivars().output.lock().unwrap();
+            if state.stopped || state.hidden { return false; }
+            drop(state);
+            // SAFETY: UIKit supplies its recognizer and touch. Restrict the pan
+            // to the cover/title header, excluding the size and corner tools.
+            unsafe {
+                let web: Option<Retained<AnyObject>> = msg_send![gesture, view];
+                let Some(web) = web else { return false };
+                let bounds: CGRect = msg_send![&*web, bounds];
+                let point: CGPoint = msg_send![touch, locationInView: &*web];
+                let scale = bounds.size.width / 340.0;
+                scale > 0.0 && point.x >= 0.0 && point.y >= 0.0
+                    && point.x < 230.0 * scale && point.y <= 48.0 * scale
+            }
+        }
+
+        #[unsafe(method(overtoneDrag:))]
+        fn drag(&self, gesture: &AnyObject) {
+            // SAFETY: This callback is installed only on our WKWebView's pan.
+            // Its window and safe-area guide share the frame coordinate space.
+            unsafe {
+                let state: isize = msg_send![gesture, state];
+                let web: Option<Retained<AnyObject>> = msg_send![gesture, view];
+                let Some(web) = web else { return };
+                let window: Option<Retained<AnyObject>> = msg_send![&*web, window];
+                let Some(window) = window else { return };
+                let guide: Retained<AnyObject> = msg_send![&*window, safeAreaLayoutGuide];
+                let safe: CGRect = msg_send![&*guide, layoutFrame];
+                if state == 1 {
+                    let frame: CGRect = msg_send![&*web, frame];
+                    self.ivars().origin.set(Some(frame.origin));
+                }
+                if matches!(state, 1 | 2 | 3)
+                    && let Some(origin) = self.ivars().origin.get()
+                {
+                    let translation: CGPoint = msg_send![gesture, translationInView: &*window];
+                    let layout = self.ivars().output.lock().unwrap().layout;
+                    let desired = CGPoint::new(origin.x + translation.x, origin.y + translation.y);
+                    let frame = layout.positioned(safe, desired).frame(safe);
+                    let _: () = msg_send![&*web, setFrame: frame];
+                }
+                if matches!(state, 3 | 4 | 5) && self.ivars().origin.take().is_some() {
+                    let frame: CGRect = msg_send![&*web, frame];
+                    let mut output = self.ivars().output.lock().unwrap();
+                    if !output.stopped {
+                        let layout = output.layout.positioned(safe, frame.origin);
+                        output.layout = layout;
+                        output.committed_layout = Some(layout);
+                    }
+                }
+            }
+        }
+    }
+);
+
+impl HudDragTarget {
+    fn new(output: Shared) -> Retained<Self> {
+        let mtm = MainThreadMarker::new().expect("HUD drag target is created on the main queue");
+        let this = Self::alloc(mtm).set_ivars(DragIvars {
+            output, origin: std::cell::Cell::new(None),
+        });
+        // SAFETY: NSObject's designated initializer has this exact signature.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
 struct View {
     web: Retained<AnyObject>,
     window: Retained<AnyObject>,
+    pan: Retained<AnyObject>,
+    drag_target: Retained<HudDragTarget>,
     output: Shared,
     started: Instant,
     ready: bool,
@@ -116,8 +217,17 @@ impl View {
             let _: () = msg_send![&*scroll, setBackgroundColor: &*clear];
             let _: () = msg_send![&*scroll, setScrollEnabled: false];
             let _: () = msg_send![&*web, setHidden: true];
+            let drag_target = HudDragTarget::new(output.clone());
+            let alloc: Allocated<AnyObject> = msg_send![class!(UIPanGestureRecognizer), alloc];
+            let pan: Retained<AnyObject> = msg_send![alloc, initWithTarget: &*drag_target, action: sel!(overtoneDrag:)];
+            let _: () = msg_send![&*pan, setDelegate: &*drag_target];
+            let _: () = msg_send![&*pan, setMinimumNumberOfTouches: 1_usize];
+            let _: () = msg_send![&*pan, setMaximumNumberOfTouches: 1_usize];
+            let _: () = msg_send![&*pan, setDelaysTouchesBegan: false];
+            let _: () = msg_send![&*pan, setDelaysTouchesEnded: false];
+            let _: () = msg_send![&*web, addGestureRecognizer: &*pan];
             let view = Self {
-                web, window, output, started: Instant::now(), ready: false, hidden: true, last_seq: 0,
+                web, window, pan, drag_target, output, started: Instant::now(), ready: false, hidden: true, last_seq: 0,
             };
             let layout = view.output.lock().unwrap().layout;
             view.layout(layout);
@@ -136,8 +246,12 @@ impl View {
         unsafe {
             let guide: Retained<AnyObject> = msg_send![&*self.window, safeAreaLayoutGuide];
             let safe: CGRect = msg_send![&*guide, layoutFrame];
-            let frame = layout.frame(safe);
             let current: CGRect = msg_send![&*self.web, frame];
+            let frame = if self.drag_target.ivars().origin.get().is_some() {
+                // Do not snap back while the finger is moving. Still clamp
+                // after a safe-area change or rotation during that gesture.
+                layout.positioned(safe, current.origin).frame(safe)
+            } else { layout.frame(safe) };
             if current != frame {
                 let _: () = msg_send![&*self.web, setFrame: frame];
             }
@@ -158,7 +272,7 @@ impl View {
         } else {
             None
         };
-        let (layout, hidden, commands) = {
+        let (layout, hidden, mut commands) = {
             let mut state = self.output.lock().unwrap();
             if state.stopped { return false; }
             let mut commands = if self.ready { std::mem::take(&mut state.commands) } else { Vec::new() };
@@ -178,6 +292,7 @@ impl View {
             self.hidden = hidden;
             // SAFETY: This view was created on and remains on the main queue.
             unsafe { let _: () = msg_send![&*self.web, setHidden: hidden]; }
+            commands.push(format!(r#"{{"type":"visibility","value":{}}}"#, !hidden));
         }
         if !commands.is_empty() {
             // Commands are serialized data, never HTML. Batch a cache hit and
@@ -205,6 +320,10 @@ impl Drop for View {
         // media first so a pending play request cannot outlive the HUD.
         let done: Option<&block2::DynBlock<dyn Fn()>> = None;
         unsafe {
+            let _: () = msg_send![&*self.pan, setEnabled: false];
+            let delegate: Option<&AnyObject> = None;
+            let _: () = msg_send![&*self.pan, setDelegate: delegate];
+            let _: () = msg_send![&*self.web, removeGestureRecognizer: &*self.pan];
             let _: () = msg_send![&*self.web, setAllMediaPlaybackSuspended: true, completionHandler: done];
             let _: () = msg_send![&*self.web, stopLoading];
             let _: () = msg_send![&*self.web, removeFromSuperview];
