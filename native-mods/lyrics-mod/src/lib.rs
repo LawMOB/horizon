@@ -22,6 +22,7 @@ mod media;
 #[allow(unsafe_code)]
 mod player;
 mod queue;
+mod timing;
 mod youtube;
 
 use gui::{Action, Screen};
@@ -83,6 +84,8 @@ struct State {
     layout: Layout,
     layout_loaded: bool,
     layout_dirty: bool,
+    timing: timing::Timing,
+    timing_dirty: bool,
     gui_hidden: bool,
 }
 
@@ -107,18 +110,29 @@ impl State {
         let labels: serde_json::Map<String, serde_json::Value> = [
             "loading", "unavailable", "play_hint", "no_lyrics", "play", "pause", "shuffle",
             "previous", "next", "repeat", "repeat_all", "repeat_one", "move", "smaller",
-            "larger", "seek", "retry",
+            "larger", "seek", "retry", "drag_hint",
         ].into_iter().map(|key| (key.to_owned(), tr(host, key).into())).collect();
         playback.player.send(json!({
             "type": "track", "gen": playback.generation, "title": track.title,
             "artist": track.artist, "cover": track.cover, "duration": track.duration,
             "shuffle": self.queue.shuffle(), "repeat": self.queue.repeat(), "labels": labels,
+            "offset_ms": self.timing.offset(&track.id),
         }));
         self.invalidate(host);
     }
 
     fn adjust(&mut self, action: &str) {
         self.layout_dirty |= self.layout.change(action);
+    }
+
+    fn adjust_timing(&mut self, delta: i32) {
+        let Some(playback) = &self.current else { return };
+        let adjustment = if delta == 0 { None } else { Some(delta) };
+        let Some(offset_ms) = self.timing.change(&playback.track.id, adjustment) else { return };
+        self.timing_dirty = true;
+        playback.player.send(json!({
+            "type": "timing", "gen": playback.generation, "offset_ms": offset_ms,
+        }));
     }
 
     fn hud_action(&mut self, host: &dyn ClientHost, generation: u64, action: &str) {
@@ -176,12 +190,16 @@ impl State {
             playback.player.send(json!({ "type": "suspend", "value": suspend }));
         }
         let hidden = searching || suspend || self.gui_hidden;
-        let Some(events) = playback.player.update(self.layout, hidden) else {
+        let Some((events, committed_layout)) = playback.player.update(self.layout, hidden) else {
             self.current = None;
             self.status = "unavailable";
             self.invalidate(host);
             return;
         };
+        if let Some(layout) = committed_layout {
+            self.layout = layout;
+            self.layout_dirty = true;
+        }
         for (generation, action) in events {
             self.hud_action(host, generation, &action);
         }
@@ -225,6 +243,7 @@ impl State {
             Action::Corner => self.adjust("move"),
             Action::Smaller => self.adjust("smaller"),
             Action::Larger => self.adjust("larger"),
+            Action::Timing(delta) => self.adjust_timing(delta),
             Action::Stop => self.current = None,
             Action::Close => {}
         }
@@ -297,6 +316,7 @@ impl Hooks for LyricsMod {
         let mut state = self.state.lock().unwrap();
         if !state.layout_loaded {
             state.layout = Layout::load(host);
+            state.timing = timing::Timing::load(host);
             state.layout_loaded = true;
         }
         if host.mod_screen() != Some(MOD_ID) {
@@ -310,6 +330,10 @@ impl Hooks for LyricsMod {
         if state.layout_dirty {
             state.layout_dirty = false;
             if !state.layout.save(host) { state.status = "save_error"; }
+        }
+        if state.timing_dirty {
+            state.timing_dirty = false;
+            if !state.timing.save(host) { state.status = "sync_save_error"; }
         }
     }
 
@@ -326,7 +350,7 @@ impl Hooks for LyricsMod {
         let [width, height] = event.draw.size();
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 { return; }
         let mut state = self.state.lock().unwrap();
-        let scale = (width / 240.0).min(height / 210.0).min(1.0);
+        let scale = (width / 240.0).min(height / 240.0).min(1.0);
         state.animation.ensure_open(host.millis());
         let frame = state.animation.frame(host.millis());
         let transform = animation::Transform::window(scale, [width, height], frame);
@@ -336,7 +360,11 @@ impl Hooks for LyricsMod {
             state.invalidate(host);
             state.screen = Some(Screen::new(
                 host, w, h, &state.query, &state.tracks, state.page,
-                (state.current.as_ref().map(|p| p.track.id.as_str()), state.layout),
+                (
+                    state.current.as_ref().map(|p| p.track.id.as_str()),
+                    state.layout,
+                    state.current.as_ref().map_or(0, |p| state.timing.offset(&p.track.id)),
+                ),
             ));
         }
         let status = if !state.status.is_empty() {
