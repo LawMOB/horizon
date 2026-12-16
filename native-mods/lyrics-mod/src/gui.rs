@@ -1,5 +1,6 @@
 //! Music search uses Horizon widgets for touch, text input and controller focus.
 use super::draw::{ACCENT, EDGE, INK, MUTED, PANEL, PaintButton, ThemedWidgets, rounded_box};
+use super::layout::{Layout, MAX_PERCENT, MIN_PERCENT};
 use super::{Track, fit_text, tr};
 use mod_api::client::widgets::{Button, TextField, WidgetId, Widgets};
 use mod_api::{ClientHost, DrawContext, Text};
@@ -13,6 +14,8 @@ pub(super) enum Action {
     Page(usize),
     Stop,
     Corner,
+    Smaller,
+    Larger,
     Close,
 }
 
@@ -35,6 +38,8 @@ pub(super) struct Screen {
     rows: Vec<Row>,
     title: String,
     counter: String,
+    size_label: String,
+    size_y: f32,
 }
 
 impl Screen {
@@ -45,17 +50,18 @@ impl Screen {
         query: &str,
         tracks: &[Track],
         page: usize,
-        current_id: Option<&str>,
+        hud: (Option<&str>, Layout),
     ) -> Self {
+        let (current_id, layout) = hud;
         let w = (width - 16.0).clamp(224.0, 354.0);
         let pages = tracks.len().div_ceil(PER_PAGE).max(1);
         let page = page.min(pages - 1);
         let show_footer = pages > 1 || current_id.is_some();
         let rows = tracks.len().min(PER_PAGE);
-        let h = 62.0 + rows as f32 * 22.0 + if show_footer { 24.0 } else { 0.0 };
+        let h = 86.0 + rows as f32 * 22.0 + if show_footer { 24.0 } else { 0.0 };
         let x = ((width - w) * 0.5).round();
         // Keep the query in place as results arrive or the keyboard opens.
-        let y = ((height - 174.0) * 0.5).round();
+        let y = ((height - 198.0) * 0.5).round();
         let left = x + 8.0;
         let inner = w - 16.0;
         let right = left + inner;
@@ -75,6 +81,8 @@ impl Screen {
             rows: Vec::new(),
             title: tr(host, "title"),
             counter: if pages > 1 { format!("{}/{}", page + 1, pages) } else { String::new() },
+            size_label: format!("{}: {}%", tr(host, "hud_size"), layout.percent()),
+            size_y: y + 67.0 + rows as f32 * 22.0,
         };
         screen.button(
             [right - 52.0, y + 25.0, 52.0, 18.0],
@@ -103,6 +111,19 @@ impl Screen {
                 selected,
             });
         }
+        let resize_y = y + 62.0 + rows as f32 * 22.0;
+        screen.button(
+            [right - 62.0, resize_y, 28.0, 18.0],
+            tr(host, "shrink_button"),
+            Action::Smaller,
+            layout.percent() > MIN_PERCENT,
+        );
+        screen.button(
+            [right - 28.0, resize_y, 28.0, 18.0],
+            tr(host, "enlarge_button"),
+            Action::Larger,
+            layout.percent() < MAX_PERCENT,
+        );
         let bottom = y + h - 24.0;
         if pages > 1 {
             screen.button(
@@ -176,6 +197,8 @@ impl Screen {
             let counter_x = left + 43.0 - draw.text_width(&self.counter) * 0.5;
             draw.text(&self.counter, [counter_x, y + h - 19.0], MUTED, false);
         }
+        let size = fit_text(draw, &self.size_label, w - 84.0);
+        draw.text(&size, [left, self.size_y], MUTED, false);
         let mut themed = ThemedWidgets { draw, buttons: &self.buttons };
         let _ = self.widgets.draw(&mut themed, host, mouse);
         for row in &self.rows {
