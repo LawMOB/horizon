@@ -80,7 +80,9 @@ const line = byId('line'), cover = byId('cover');
 const actions = ['smaller','larger','move','previous','next','shuffle','repeat'];
 let gen = 0, labels = {}, lines = null, duration = 0, hint = '';
 let sourced = false, suspended = false, wanted = false, scrubbing = false;
-let attempt = 0, seq = 0;
+let attempt = 0, seq = 0, recoveries = 0, refreshing = false, resumeAt = 0;
+let restoring = false, stallTimer = 0, queuedRefresh = "";
+const MAX_RECOVERIES = 2, STALL_MS = 15000;
 
 // One outstanding title at a time. Preserve consecutive taps until Rust has
 // consumed them, even when multiple actions arrive within the same tick.
@@ -89,13 +91,13 @@ function publish() {
   document.title = pending.length ? JSON.stringify(pending[0]) : 'ot-ready';
 }
 function send(action) {
-  if (!gen || pending.length >= 32) return;
+  if (!gen || pending.length >= 32) return false;
   pending.push([++seq,gen,action]);
   if (pending.length === 1) publish();
+  return true;
 }
 for (const action of actions) byId(action).onclick = () => send(action);
 function modes(m) {
-  // Let WebKit replay the same buffered audio without another URL lookup.
   audio.loop = m.repeat === 'one';
   byId('shuffle').setAttribute('aria-pressed',String(m.shuffle));
   const repeat = byId('repeat');
@@ -119,7 +121,7 @@ function text(el, value) {
   if (el.textContent !== value) el.textContent = value;
 }
 function progress() {
-  const t = scrubbing ? Number(seek.value) : sourced ? audio.currentTime || 0 : 0;
+  const t = scrubbing ? Number(seek.value) : restoring || refreshing ? resumeAt : sourced ? audio.currentTime || 0 : resumeAt;
   if (!scrubbing) seek.value = t;
   seek.style.setProperty('--at',(duration ? Math.min(100,100*t/duration) : 0) + '%');
   text(byId('elapsed'),clock(t));
@@ -131,43 +133,87 @@ function render() {
   const active = wanted && !suspended;
   toggle.classList.toggle('playing',active);
   toggle.setAttribute('aria-label',hint === 'unavailable' ? labels.retry : active ? labels.pause : labels.play);
-  seek.disabled = !sourced || !audio.readyState || !duration;
+  seek.disabled = !sourced || restoring || !audio.readyState || !duration;
   seek.max = duration || 1;
   text(byId('duration'),clock(duration));
   progress();
 }
-function fail() {
+function clearStall() {
+  if (stallTimer) clearTimeout(stallTimer);
+  stallTimer = 0;
+}
+function watchStall() {
+  if (stallTimer || !wanted || suspended || !sourced) return;
+  const token = attempt;
+  stallTimer = setTimeout(() => {
+    stallTimer = 0;
+    if (token === attempt && wanted && !suspended && sourced) fail();
+  },STALL_MS);
+}
+function releaseSource() {
   ++attempt;
-  sourced = wanted = scrubbing = false;
+  clearStall();
+  if (sourced && !restoring && Number.isFinite(audio.currentTime) && audio.currentTime >= 0) {
+    resumeAt = audio.currentTime;
+  }
+  sourced = scrubbing = restoring = false;
+  audio.pause();
+  if (audio.getAttribute('src')) {
+    audio.removeAttribute('src');
+    audio.load();
+  }
+}
+function refresh(manual) {
+  if (refreshing) return;
+  releaseSource();
+  refreshing = true;
+  hint = 'loading';
+  if (manual) {
+    recoveries = 0;
+    wanted = true;
+  }
+  render();
+  const action = manual ? 'retry' : 'refresh';
+  if (!send(action)) queuedRefresh = action;
+}
+function fail() {
+  if (refreshing) return;
+  // Both the rejected play promise and media error can describe the same
+  // failure. releaseSource invalidates that promise before requesting a URL.
+  if (recoveries < MAX_RECOVERIES) {
+    ++recoveries;
+    refresh(false);
+    return;
+  }
+  releaseSource();
+  wanted = false;
   hint = 'unavailable';
   render();
 }
 function transport() {
   const token = ++attempt;
-  if (wanted && !suspended && sourced) {
+  clearStall();
+  if (wanted && !suspended && sourced && !restoring) {
     if (audio.ended) audio.currentTime = 0;
     audio.play().catch(error => {
-      if (token !== attempt) return;
-      if (error.name === 'NotSupportedError' || audio.error) return fail();
+      if (token !== attempt || error.name === 'AbortError') return;
+      if (error.name !== 'NotAllowedError') return fail();
       wanted = false;
       hint = 'play_hint';
       render();
     });
+    watchStall();
   } else {
     audio.pause();
-    if (hint === 'loading' && !wanted) hint = '';
+    if (hint === 'loading' && !wanted && !refreshing) hint = '';
+    // A refreshed URL may still be loading metadata while paused.
+    if (restoring) watchStall();
   }
   render();
 }
 toggle.onclick = () => {
   if (!gen) return;
-  if (hint === 'unavailable') {
-    hint = 'loading';
-    wanted = true;
-    render();
-    send('retry');
-    return;
-  }
+  if (hint === 'unavailable') return refresh(true);
   wanted = !wanted;
   if (hint === 'play_hint') hint = '';
   transport();
@@ -188,36 +234,49 @@ cover.onerror = () => { cover.style.opacity = 0; };
 audio.onloadedmetadata = audio.ondurationchange = () => {
   if (!sourced || !audio.readyState) return;
   if (Number.isFinite(audio.duration) && audio.duration > 0) duration = audio.duration;
+  if (restoring) {
+    restoring = false;
+    if (resumeAt > 0) audio.currentTime = Math.min(resumeAt,Math.max(0,duration - 0.05));
+    hint = '';
+    transport();
+  }
   render();
 };
-audio.ontimeupdate = audio.onseeked = progress;
+audio.ontimeupdate = () => {
+  // Safari can emit a final timeupdate for an old load. It must not cancel
+  // the startup timeout until the current stream is actually playing.
+  if (sourced && !restoring && !audio.paused && audio.readyState >= 3) clearStall();
+  progress();
+};
+audio.onseeked = progress;
+audio.onwaiting = audio.onstalled = watchStall;
 audio.onplaying = () => {
-  if (!sourced || suspended || audio.paused) return;
+  if (!sourced || suspended || audio.paused || restoring) return;
+  clearStall();
   hint = '';
   wanted = true;
   render();
 };
 audio.onpause = () => {
-  if (!sourced || suspended || !audio.paused || audio.ended) return;
+  if (!sourced || suspended || !audio.paused || audio.ended || audio.error || restoring) return;
+  clearStall();
   wanted = false;
   render();
 };
 audio.onerror = () => { if (sourced && audio.error) fail(); };
 audio.onended = () => {
-  if (!sourced || !audio.ended) return;
+  if (!sourced || !audio.ended || restoring) return;
+  clearStall();
   wanted = false;
   render();
   send('ended');
 };
 function track(m) {
-  ++attempt;
+  releaseSource();
   gen = m.gen;
-  sourced = scrubbing = false;
-  if (audio.getAttribute('src')) {
-    audio.pause();
-    audio.removeAttribute('src');
-    audio.load();
-  }
+  refreshing = false;
+  queuedRefresh = '';
+  recoveries = resumeAt = 0;
   wanted = true;
   hint = 'loading';
   labels = m.labels;
@@ -237,6 +296,11 @@ window.overtone = m => {
   if (m.type === 'ack') {
     if (pending.length && m.seq === pending[0][0]) {
       pending.shift();
+      if (queuedRefresh) {
+        const action = queuedRefresh;
+        queuedRefresh = '';
+        send(action);
+      }
       publish();
     }
   } else if (m.type === 'suspend') {
@@ -248,9 +312,12 @@ window.overtone = m => {
   } else if (m.type === 'track') {
     if (m.gen > gen) track(m);
   } else if (m.gen === gen && m.type === 'stream') {
+    refreshing = false;
     if (!m.url) return fail();
     sourced = true;
+    restoring = resumeAt > 0;
     audio.src = m.url;
+    if (restoring) audio.load();
     transport();
   } else if (m.gen === gen && m.type === 'lyrics') {
     lines = m.lines;
