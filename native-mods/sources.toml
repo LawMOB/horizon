@@ -22,3 +22,8 @@ version = "1.1.0"
 path = "blazematica"
 id = "blazematica"
 version = "1.1.5"
+
+[[mod]]
+path = "spectra"
+id = "horizon_spectra"
+version = "0.1.0"
