@@ -33,5 +33,10 @@
   "gui.overtone_lyrics.save_error": "Posisi dan ukuran HUD gagal disimpan.",
   "gui.overtone_lyrics.hud_size": "Ukuran HUD",
   "gui.overtone_lyrics.shrink_button": "−",
-  "gui.overtone_lyrics.enlarge_button": "+"
+  "gui.overtone_lyrics.enlarge_button": "+",
+  "gui.overtone_lyrics.lyric_sync": "Sinkron",
+  "gui.overtone_lyrics.seconds_short": "s",
+  "gui.overtone_lyrics.reset_sync": "Reset",
+  "gui.overtone_lyrics.sync_save_error": "Penyesuaian waktu lirik gagal disimpan.",
+  "gui.overtone_lyrics.drag_hint": "Geser sampul atau judul untuk memindahkan HUD"
 }
