@@ -30,5 +30,8 @@
   "gui.overtone_lyrics.larger": "Perbesar HUD",
   "gui.overtone_lyrics.seek": "Geser posisi lagu",
   "gui.overtone_lyrics.retry": "Coba lagi",
-  "gui.overtone_lyrics.save_error": "Posisi dan ukuran HUD gagal disimpan."
+  "gui.overtone_lyrics.save_error": "Posisi dan ukuran HUD gagal disimpan.",
+  "gui.overtone_lyrics.hud_size": "Ukuran HUD",
+  "gui.overtone_lyrics.shrink_button": "−",
+  "gui.overtone_lyrics.enlarge_button": "+"
 }
