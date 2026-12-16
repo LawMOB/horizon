@@ -2,8 +2,7 @@
 //! frame, CPU, GPU and wait times, and a graph of recent frame times.
 use crate::{
     graphics::Overlay,
-    hud::{HudAtlas, HudBatch, rgba},
-    text::Text,
+    hud::{HudAtlas, HudBatch, HudGlyphScratch, rgba},
 };
 use std::collections::VecDeque;
 
@@ -29,13 +28,30 @@ impl FrameGraph {
         self.frames.push_back((frame_ms, cpu_ms, gpu, wait_ms));
     }
     pub fn draw(&self, mode: Overlay, batch: &mut HudBatch, atlas: &HudAtlas) {
+        self.draw_with_scratch(mode, batch, atlas, &mut HudGlyphScratch::new());
+    }
+    /// Use the frame's glyph buffer for all nine plain text runs.
+    pub fn draw_with_scratch(
+        &self,
+        mode: Overlay,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        glyphs: &mut HudGlyphScratch,
+    ) {
         if mode == Overlay::Off || self.frames.is_empty() {
             return;
         }
         let n = self.frames.len() as f32;
-        let avg = |f: fn(&(f32, f32, f32, f32)) -> f32| self.frames.iter().map(f).sum::<f32>() / n;
-        let (frame, cpu, gpu, wait) = (avg(|f| f.0), avg(|f| f.1), avg(|f| f.2), avg(|f| f.3));
-        let worst = self.frames.iter().map(|f| f.0).fold(0.0f32, f32::max);
+        let mut totals = [0.0; 4];
+        let mut worst = 0.0f32;
+        for &(frame, cpu, gpu, wait) in &self.frames {
+            totals[0] += frame;
+            totals[1] += cpu;
+            totals[2] += gpu;
+            totals[3] += wait;
+            worst = worst.max(frame);
+        }
+        let [frame, cpu, gpu, wait] = totals.map(|sum| sum / n);
         let lines = [
             match self.dynamic_scale {
                 Some(scale) => format!("{:.0} fps  res {scale}%", 1000.0 / frame.max(0.001)),
@@ -45,17 +61,18 @@ impl FrameGraph {
         ];
         // The times on a line of their own, each right-aligned in a slot as wide as the widest
         // two-digit time, so neither they nor the box move as they change.
-        let times = [("cpu ", cpu), ("  gpu ", gpu), ("  wait ", wait)]
-            .map(|(label, ms)| (label, format!("{ms:.1}")));
-        let digit = (0..10)
-            .map(|d| atlas.font.width(&d.to_string()))
+        let digit = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+            .into_iter()
+            .map(|d| atlas.font.width(d))
             .fold(0.0, f32::max);
-        let slot = |value: &str| (3.0 * digit + atlas.font.width(".")).max(atlas.font.width(value));
-        let times_width = times
-            .iter()
-            .map(|(label, value)| atlas.font.width(label) + slot(value.as_str()))
-            .sum::<f32>()
-            + atlas.font.width(" ms");
+        let slot = 3.0 * digit + atlas.font.width(".");
+        let times = [("cpu ", cpu), ("  gpu ", gpu), ("  wait ", wait)].map(|(label, ms)| {
+            let value = format!("{ms:.1}");
+            let width = atlas.font.width(&value);
+            let advance = atlas.font.width(label) + slot.max(width);
+            (label, value, width, advance)
+        });
+        let times_width = times.iter().map(|t| t.3).sum::<f32>() + atlas.font.width(" ms");
         let rows = lines.len() + 1;
         let width = 120.0f32.max(
             lines
@@ -80,25 +97,25 @@ impl FrameGraph {
             } else {
                 rgba(200, 200, 200, 255)
             };
-            batch.text_styled(
+            batch.text_with_scratch(
                 atlas,
-                &Text::literal(line.clone()),
+                line,
                 x + 3.0,
                 4.0 + i as f32 * 10.0,
                 color,
                 true,
+                glyphs,
             );
         }
         let grey = rgba(200, 200, 200, 255);
         let y = 4.0 + lines.len() as f32 * 10.0;
         let mut tx = x + 3.0;
-        for (label, value) in &times {
-            batch.text_styled(atlas, &Text::literal(*label), tx, y, grey, true);
-            tx += atlas.font.width(label) + slot(value.as_str());
-            let vx = tx - atlas.font.width(value);
-            batch.text_styled(atlas, &Text::literal(value.clone()), vx, y, grey, true);
+        for (label, value, width, advance) in times {
+            batch.text_with_scratch(atlas, label, tx, y, grey, true, glyphs);
+            tx += advance;
+            batch.text_with_scratch(atlas, &value, tx - width, y, grey, true, glyphs);
         }
-        batch.text_styled(atlas, &Text::literal(" ms"), tx, y, grey, true);
+        batch.text_with_scratch(atlas, " ms", tx, y, grey, true, glyphs);
         if mode != Overlay::Graph {
             return;
         }
