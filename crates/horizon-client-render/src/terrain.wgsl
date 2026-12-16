@@ -762,20 +762,24 @@ fn emissive_overlay_layer(sprite_layer: u32, count: u32) -> u32 {
 }
 fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
+    var out = lit_vertex(position, uv, layer, color, light, origin, w);
+    out.emissive_layer = emissive_overlay_layer(layer & 0x7fffu, globals.emissive_count.x);
+    out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
+    return out;
+}
+fn lit_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
+    light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
     var out: TerrainOut;
     out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), w);
     out.local = position;
     out.uv = uv;
     out.layer = layer;
-    let sprite_layer = layer & 0x7fffu;
-    out.emissive_layer = emissive_overlay_layer(sprite_layer, globals.emissive_count.x);
     let block = max(f32(light.y), dynamic_block_light(pos));
     out.color = vec4(color.rgb, 1.0) * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
     if globals.colored_count.x > 0u {
         out.color = vec4(min(out.color.rgb + color.rgb * native_colored_light(pos), vec3(1.0)), out.color.a);
     }
-    out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
     out.height = pos.y;
     if any(globals.fog.xz != vec2(1e9)) {
         let eye = pos - globals.view_origin.xyz;
@@ -803,6 +807,46 @@ fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
     let f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
+}
+// Flat iOS terrain with the vanilla lightmap, no HDR or emissive overlay and no
+// dithering. Lightmap alpha is one, so cutouts can carry visibility in its place.
+// Keep opaque and cutout entry points separate for Metal's hidden surface removal.
+struct BasicWire {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) tint_visibility: vec4<f32>,
+    @location(1) uv_fog: vec4<f32>,
+    @location(2) @interpolate(flat) layer: u32,
+}
+fn to_basic_wire(out: TerrainOut) -> BasicWire {
+    return BasicWire(out.clip, vec4(out.color.rgb, out.visibility),
+        vec4(out.uv, out.spherical, out.cylindrical), out.layer);
+}
+fn basic_corner(vertex: u32, opaque: bool) -> BasicWire {
+    let s = section_corner(vertex);
+    let origin = slot_origins[block_slots[s.slot >> 6u]];
+    if opaque_quad(corner_layer(s.c), origin.w) != opaque { return to_basic_wire(left_out()); }
+    let i = corner_inputs(s.c);
+    return to_basic_wire(lit_vertex(i.position, terrain_uv(i.uv, origin.w), i.layer, i.color,
+        i.light, origin.xyz, origin.w));
+}
+@vertex fn vs_basic_opaque(@builtin(vertex_index) vertex: u32) -> BasicWire {
+    return basic_corner(vertex, true);
+}
+@vertex fn vs_basic_cutout(@builtin(vertex_index) vertex: u32) -> BasicWire {
+    return basic_corner(vertex, false);
+}
+fn basic_finish(wire: BasicWire, texel: vec4<f32>) -> vec4<f32> {
+    let rgb = mix(globals.fog_color.rgb, texel.rgb * wire.tint_visibility.rgb, wire.tint_visibility.w);
+    return solid_light(apply_fog(vec4(rgb, 1.0), wire.uv_fog.z, wire.uv_fog.w));
+}
+@fragment fn fs_basic_opaque(wire: BasicWire) -> @location(0) vec4<f32> {
+    return basic_finish(wire, sprite(wire.uv_fog.xy, wire.layer & 0x7fffu));
+}
+@fragment fn fs_basic_cutout(wire: BasicWire) -> @location(0) vec4<f32> {
+    let texel = sprite(wire.uv_fog.xy, wire.layer & 0x7fffu);
+    let coverage = mix(globals.fog_color.a * texel.a, texel.a, wire.tint_visibility.w);
+    if coverage < 0.5 && (wire.layer & 0x8000u) == 0u { discard; }
+    return basic_finish(wire, texel);
 }
 @fragment fn fs_cutout_still(wire: CutoutWire) -> @location(0) vec4<f32> {
     let in = from_cutout_wire(wire);
