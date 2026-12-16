@@ -379,7 +379,17 @@ pub fn hotbar_into(w: i32, h: i32, i: &HotbarInputs, out: &mut Vec<GuiDraw>) {
 /// `MIN_CROSSHAIR_ATTACK_SPEED` (`delay` is
 /// `getCurrentItemAttackStrengthDelay`).
 pub fn full_attack_indicator(scale: f32, delay: f32, target: Option<bool>) -> bool {
-    scale >= 1.0 && delay > 5.0 && target == Some(true)
+    full_attack_indicator_with(scale, delay, || target)
+}
+
+/// Picking a target scans nearby entities. Only a fully charged, slow weapon
+/// can use that result, so let the live HUD defer the pick until then.
+pub fn full_attack_indicator_with(
+    scale: f32,
+    delay: f32,
+    target: impl FnOnce() -> Option<bool>,
+) -> bool {
+    scale >= 1.0 && delay > 5.0 && target() == Some(true)
 }
 
 /// `Hud.extractCrosshair` (first person, not hidden for spectators), every
@@ -1204,6 +1214,18 @@ mod heart_blink_tests {
 mod tests {
     use super::*;
     use crate::hud::{HudAtlas, HudBatch, HudVertex};
+
+    #[test]
+    fn full_indicator_only_picks_a_target_when_it_can_show() {
+        for (scale, delay) in [(0.99, 10.0), (1.0, 5.0), (1.0, 4.0)] {
+            assert!(!full_attack_indicator_with(scale, delay, || {
+                panic!("no target can light this indicator")
+            }));
+        }
+        assert!(full_attack_indicator_with(1.0, 5.01, || Some(true)));
+        assert!(!full_attack_indicator_with(1.0, 10.0, || Some(false)));
+        assert!(!full_attack_indicator_with(1.0, 10.0, || None));
+    }
 
     fn test_atlas() -> HudAtlas {
         HudAtlas::build(&crate::resource_source::ResourceSource::directory(
