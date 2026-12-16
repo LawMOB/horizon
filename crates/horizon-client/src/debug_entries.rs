@@ -17,6 +17,14 @@ pub enum Status {
 }
 
 impl Status {
+    fn shown(self, overlay: bool) -> bool {
+        match self {
+            Self::AlwaysOn => true,
+            Self::InOverlay => overlay,
+            Self::Never => false,
+        }
+    }
+
     /// `getSerializedName`.
     pub fn name(self) -> &'static str {
         match self {
@@ -447,12 +455,7 @@ impl DebugEntries {
     /// `isCurrentlyEnabled` (`rebuildCurrentList`): on always, or in the
     /// `overlay` while it is open, and allowed with the debug info `reduced`.
     pub fn enabled(&self, path: &str, overlay: bool, reduced: bool) -> bool {
-        let shown = match self.status(path) {
-            Status::AlwaysOn => true,
-            Status::InOverlay => overlay,
-            Status::Never => false,
-        };
-        shown && entry(path).is_some_and(|e| e.reduced || !reduced)
+        self.status(path).shown(overlay) && entry(path).is_some_and(|e| e.reduced || !reduced)
     }
     /// `DebugScreenEntryList.rebuildCurrentList`: invalidate even if the enabled set is unchanged.
     pub fn invalidate(&mut self) {
@@ -486,10 +489,23 @@ impl DebugEntries {
     /// `getCurrentlyEnabled().isEmpty()` negated: something to draw. Asked every frame, F3 closed
     /// or not, so it walks the few statuses kept rather than every entry.
     pub fn any_enabled(&self, overlay: bool, reduced: bool) -> bool {
-        self.statuses
-            .keys()
-            .map(|id| id.strip_prefix("minecraft:").unwrap_or(id))
-            .any(|path| self.enabled(path, overlay, reduced))
+        self.any_matching(overlay, reduced, |_| true)
+    }
+
+    /// F3+B and other renderer-only entries draw in the world. With F3 closed
+    /// they need no text pass. When open, even a renderer has the chart footer.
+    pub fn needs_overlay(&self, overlay: bool, reduced: bool) -> bool {
+        self.any_matching(overlay, reduced, |e| overlay || e.category == Category::Text)
+    }
+
+    fn any_matching(&self, overlay: bool, reduced: bool, keep: impl Fn(Entry) -> bool) -> bool {
+        self.statuses.iter().any(|(id, status)| {
+            if !status.shown(overlay) {
+                return false;
+            }
+            let path = id.strip_prefix("minecraft:").unwrap_or(id);
+            entry(path).is_some_and(|e| (e.reduced || !reduced) && keep(e))
+        })
     }
 }
 
@@ -562,6 +578,19 @@ mod tests {
         assert_eq!(e.status("chunk_borders"), Status::InOverlay);
         assert!(!e.toggle_status("chunk_borders", true));
         assert!(!e.is_using_profile(Profile::Default));
+    }
+
+    #[test]
+    fn hitboxes_alone_only_need_debug_text_with_the_overlay_open() {
+        let mut e = DebugEntries::default();
+        e.statuses.clear();
+        e.set_status("entity_hitboxes", Status::AlwaysOn);
+        assert!(e.any_enabled(false, false));
+        assert!(!e.needs_overlay(false, false));
+        assert!(e.needs_overlay(true, false));
+        assert!(!e.needs_overlay(true, true));
+        e.set_status("fps", Status::AlwaysOn);
+        assert!(e.needs_overlay(false, true));
     }
 
     #[test]
