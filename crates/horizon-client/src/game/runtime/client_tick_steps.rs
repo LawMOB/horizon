@@ -47,6 +47,8 @@ impl Game<'_> {
             self.tick_music();
             self.tick_sound_engine();
             // ClientTickEvent.Post, the tick's work done.
+            #[cfg(feature = "horizon-extras")]
+            crate::game::spectra::tick(self);
             self.native_client_tick_post();
             self.clock.record(started.elapsed());
             if let Some(report) = self.clock.take_sprint_report() {
