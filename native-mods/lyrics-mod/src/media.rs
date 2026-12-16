@@ -122,6 +122,15 @@ impl Media {
         self.prefetch = None;
     }
 
+    /// Refresh only the audio URL. The HUD keeps its lyrics, play/pause intent
+    /// and position; a retry must not become another track selection.
+    pub fn refresh(&mut self) {
+        let Some(current) = &self.track else { return };
+        self.streams.invalidate(&current.id);
+        self.streams.waiting = true;
+        self.prefetch = None;
+    }
+
     /// Emit each result once. A missing URL becomes null on the HUD, and a
     /// missing transcript becomes an empty array so playback can continue.
     pub fn poll(&mut self, upcoming: Option<&Track>) -> (Option<Option<String>>, Option<String>) {
@@ -186,7 +195,10 @@ mod tests {
         let (new, new_rx) = mpsc::channel();
         media.streams.cache.push_back(("a".into(), Instant::now(), "expired".into()));
         media.streams.in_flight.push(("a".into(), old_rx));
-        media.select(&song("a"), true);
+        media.select(&song("a"), false);
+        media.lyrics.waiting = false;
+        media.refresh();
+        assert!(!media.lyrics.waiting);
         media.streams.in_flight.push(("a".into(), new_rx));
         old.send(Some((Instant::now(), "ignored".into()))).unwrap();
         let poll = |jobs: &mut Jobs| jobs.poll(&song("a"), 2, STREAM_TTL, |_| None);
