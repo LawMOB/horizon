@@ -251,7 +251,7 @@ fn enhanced(rest: &str) -> (String, Vec<(u64, String)>) {
 }
 
 fn parse(lrc: &str) -> Vec<Line> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<Line> = Vec::new();
     let mut offset = 0_i64;
     for line in lrc.trim_start_matches('\u{feff}').lines() {
         let mut rest = line.trim();
@@ -270,7 +270,9 @@ fn parse(lrc: &str) -> Vec<Line> {
         let (text, words) = enhanced(rest);
         for time in times {
             let shift = time - base;
-            let words = words.iter().map(|(at, word)| (at.saturating_add(shift), word.clone())).collect();
+            let words: Vec<(u64, String)> = words.iter()
+                .map(|(at, word)| (at.saturating_add(shift), word.clone()))
+                .collect();
             lines.push((time, text.clone(), words));
         }
     }
@@ -278,7 +280,7 @@ fn parse(lrc: &str) -> Vec<Line> {
     // transcript. The HUD's user adjustment is separate and explicitly a delay.
     for (time, _, words) in &mut lines {
         *time = time.saturating_add_signed(-offset);
-        for (at, _) in words { *at = at.saturating_add_signed(-offset); }
+        for (at, _) in words.iter_mut() { *at = at.saturating_add_signed(-offset); }
     }
     lines.sort_by_key(|line| line.0);
     lines
