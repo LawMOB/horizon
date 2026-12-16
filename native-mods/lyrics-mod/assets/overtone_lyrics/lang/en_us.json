@@ -30,5 +30,8 @@
   "gui.overtone_lyrics.larger": "Enlarge HUD",
   "gui.overtone_lyrics.seek": "Seek in song",
   "gui.overtone_lyrics.retry": "Retry",
-  "gui.overtone_lyrics.save_error": "Could not save the HUD layout."
+  "gui.overtone_lyrics.save_error": "Could not save the HUD layout.",
+  "gui.overtone_lyrics.hud_size": "HUD size",
+  "gui.overtone_lyrics.shrink_button": "−",
+  "gui.overtone_lyrics.enlarge_button": "+"
 }
