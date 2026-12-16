@@ -20,9 +20,8 @@ use std::sync::Arc;
 struct Stored {
     first: u32,
     parts: Vec<StoredPart>,
-    /// The model's bounds in its parts' own space, per part: min and max of
-    /// its own vertices (none: no polygons).
-    bounds: Vec<Option<([f32; 3], [f32; 3])>>,
+    /// Local center and half extent per GPU slot, computed once at registration.
+    bounds: Vec<(glam::Vec3, glam::Vec3)>,
     /// The model's render type culls back faces (the bat, the baby turtle).
     cull: bool,
 }
@@ -34,6 +33,9 @@ struct StoredPart {
     count: u32,
     /// One past the last part of its subtree.
     end: u32,
+    /// Dense pose index for parts with polygons. Empty parents still transform
+    /// their children in the walk, but no vertex needs their matrices on the GPU.
+    slot: u32,
 }
 
 /// The models on the GPU, by the `Arc` they are drawn from. An entry holds
@@ -294,16 +296,17 @@ fn flatten(model: &Part, first: u32, out: &mut Vec<SkinVertex>) -> Option<Stored
         start: usize,
         out: &mut Vec<SkinVertex>,
         parts: &mut Vec<StoredPart>,
-        bounds: &mut Vec<Option<([f32; 3], [f32; 3])>>,
+        bounds: &mut Vec<(glam::Vec3, glam::Vec3)>,
     ) -> bool {
         let index = parts.len();
         let own = (out.len() - start) as u32;
+        let slot = bounds.len() as u32;
         parts.push(StoredPart {
             first: own,
             count: 0,
             end: 0,
+            slot,
         });
-        bounds.push(None);
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for poly in &part.polygons {
@@ -320,13 +323,14 @@ fn flatten(model: &Part, first: u32, out: &mut Vec<SkinVertex>) -> Option<Stored
                     pos,
                     uv: [v[3], v[4]],
                     axis,
-                    part: index as u32,
+                    part: slot,
                 });
             }
         }
         parts[index].count = (out.len() - start) as u32 - own;
         if !part.polygons.is_empty() {
-            bounds[index] = Some((lo, hi));
+            let (lo, hi) = (glam::Vec3::from_array(lo), glam::Vec3::from_array(hi));
+            bounds.push(((lo + hi) * 0.5, (hi - lo) * 0.5));
         }
         for child in &part.children {
             if !walk(child, start, out, parts, bounds) {
@@ -470,7 +474,7 @@ impl<'a> Skin<'a> {
         let jobs = self.frame.jobs.len();
         let first_part = self.frame.parts.len() as u32;
         self.frame.parts.resize(
-            self.frame.parts.len() + stored.parts.len(),
+            self.frame.parts.len() + stored.bounds.len(),
             bytemuck::Zeroable::zeroed(),
         );
         if cache_enabled {
@@ -543,17 +547,13 @@ impl Paint {
 impl Stored {
     fn include_part(
         &self,
-        index: u32,
+        slot: u32,
         matrix: glam::Mat4,
         bounds: &mut Option<(glam::Vec3, glam::Vec3)>,
         view: Option<&JoinedFrusta>,
     ) -> bool {
-        let Some((lo, hi)) = self.bounds[index as usize] else {
-            return true;
-        };
-        let (lo, hi) = (glam::Vec3::from_array(lo), glam::Vec3::from_array(hi));
-        let center = matrix.transform_point3((lo + hi) * 0.5);
-        let half = (hi - lo) * 0.5;
+        let (center, half) = self.bounds[slot as usize];
+        let center = matrix.transform_point3(center);
         let basis = glam::Mat3::from_mat4(matrix);
         let extent = basis.x_axis.abs() * half.x
             + basis.y_axis.abs() * half.y
@@ -581,6 +581,24 @@ impl Stored {
     }
 }
 
+/// Only drawn geometry needs normalized columns. Descendants always inherit
+/// the unmodified normal stack, including through skipped geometry and pivots.
+fn skin_part(matrix: glam::Mat4, normals: ModelNormals) -> SkinPart {
+    let n = if normals.trusted {
+        normals.matrix
+    } else {
+        glam::Mat3::from_cols(
+            normals.matrix.x_axis.normalize_or_zero(),
+            normals.matrix.y_axis.normalize_or_zero(),
+            normals.matrix.z_axis.normalize_or_zero(),
+        )
+    };
+    SkinPart {
+        matrix: matrix.to_cols_array(),
+        normal: n.to_cols_array(),
+    }
+}
+
 struct Walk<'a> {
     stored: &'a Stored,
     poses: &'a Poses,
@@ -602,30 +620,20 @@ impl Walk<'_> {
         let index = self.index;
         let stored = self.stored.parts[index as usize];
         let p = self.poses.pose(part);
-        let m = super::render::posed(base, p);
         if self.poses.is_hidden(part) || p[6] == 0.0 && p[7] == 0.0 && p[8] == 0.0 {
             // The whole subtree is left out.
             self.index = stored.end;
             return;
         }
+        let m = super::render::posed(base, p);
         let normals = normals.part(p);
-        let n = if normals.trusted {
-            normals.matrix
-        } else {
-            glam::Mat3::from_cols(
-                normals.matrix.x_axis.normalize_or_zero(),
-                normals.matrix.y_axis.normalize_or_zero(),
-                normals.matrix.z_axis.normalize_or_zero(),
-            )
-        };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
         if stored.count > 0
             && !self.poses.skips(part)
-            && self.stored.include_part(index, m, self.bounds, self.part_view)
+            && self
+                .stored
+                .include_part(stored.slot, m, self.bounds, self.part_view)
         {
+            self.parts[stored.slot as usize] = skin_part(m, normals);
             self.emit(stored);
         }
         self.index += 1;
@@ -689,23 +697,13 @@ impl CachedWalk<'_> {
         let rotation = self.rotations.get(p);
         let m = super::render::posed_rotated(base, p, rotation.matrix);
         let normals = normals.part_rotated(p, rotation.normal);
-        let n = if normals.trusted {
-            normals.matrix
-        } else {
-            glam::Mat3::from_cols(
-                normals.matrix.x_axis.normalize_or_zero(),
-                normals.matrix.y_axis.normalize_or_zero(),
-                normals.matrix.z_axis.normalize_or_zero(),
-            )
-        };
-        self.parts[index as usize] = SkinPart {
-            matrix: m.to_cols_array(),
-            normal: n.to_cols_array(),
-        };
         if stored.count > 0
             && !self.poses.skips(part)
-            && self.stored.include_part(index, m, self.bounds, self.part_view)
+            && self
+                .stored
+                .include_part(stored.slot, m, self.bounds, self.part_view)
         {
+            self.parts[stored.slot as usize] = skin_part(m, normals);
             self.emit(stored);
         }
         self.index += 1;
@@ -759,13 +757,19 @@ mod tests {
             )
         };
         let mut root = face("root");
+        // Empty pivot between two drawn parts. Its transform must survive
+        // even though it contributes no vertices or uploaded pose of its own.
+        let mut pivot = face("pivot");
+        pivot.polygons.clear();
         let mut parent = face("outside");
         parent.children.push(face("inside"));
-        root.children.push(parent);
+        pivot.children.push(parent);
+        root.children.push(pivot);
         root.children.push(face("edge"));
         let model = Arc::new(root);
         let mut poses = Poses::new(&model);
-        poses.get("outside")[0] = 32.0;
+        poses.get("pivot")[0] = 4.0;
+        poses.get("outside")[0] = 28.0;
         poses.get("inside")[0] = -24.0;
         poses.get("edge")[0] = 16.25;
         let view = JoinedFrusta::from(crate::gfx::Frustum::boxed(-glam::Vec3::ONE, glam::Vec3::ONE));
