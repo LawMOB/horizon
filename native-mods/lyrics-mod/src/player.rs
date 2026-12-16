@@ -1,6 +1,6 @@
 //! A single transparent WKWebView owns the media element and its touch targets.
 //! Only plain data crosses between the game and UIKit's main queue.
-use super::{hud, layout::Layout};
+use super::{audio, hud, layout::Layout};
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::AnyObject;
@@ -107,6 +107,8 @@ impl View {
             let _: () = msg_send![&*config, setMediaTypesRequiringUserActionForPlayback: 0_usize];
             let alloc: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
             let web: Retained<AnyObject> = msg_send![alloc, initWithFrame: CGRect::default(), configuration: &*config];
+            let user_agent = NSString::from_str(audio::USER_AGENT);
+            let _: () = msg_send![&*web, setCustomUserAgent: &*user_agent];
             let clear: Retained<AnyObject> = msg_send![class!(UIColor), clearColor];
             let scroll: Retained<AnyObject> = msg_send![&*web, scrollView];
             let _: () = msg_send![&*web, setOpaque: false];
