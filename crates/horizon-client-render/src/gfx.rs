@@ -8794,6 +8794,36 @@ impl Renderer {
         self.world_post.scale = scale;
         drawn
     }
+    /// Collect the CPU's primary list in the renderer's scratch space. A failed
+    /// acquire can keep the allocation, but never reuses the list next frame.
+    fn walk_primary(&mut self, frame: &Frame, frusta: Frusta, gpu_frame: bool) {
+        let reachable = &self.occlusion;
+        let cutout = &self.lod_cutout;
+        let culling = !frame.title && frame.cave_culling;
+        // Sections fading out beyond the render distance stay until the fade ends.
+        self.lod_leaving_scratch.clear();
+        self.lod_leaving_scratch
+            .extend(self.lod_leaving.iter().map(|&((x, _, z), _)| (x, z)));
+        let leaving = &self.lod_leaving_scratch;
+        self.visible.clear();
+        crate::spans::time("visibility", || {
+            // GPU culling draws the near whole sections with records. Only
+            // translucent, fading or unrecorded ones need listing there.
+            self.sections.walk(
+                frame.camera,
+                (frame.detail_distance / 16.0) as i32,
+                &frusta,
+                |k| !culling || reachable.contains(k),
+                |x, z| {
+                    (!cutout.is_empty() && cutout.contains(&(x, z)))
+                        || (!leaving.is_empty() && leaving.contains(&(x, z)))
+                },
+                gpu_frame,
+                &mut self.visible,
+            )
+        });
+    }
+
     /// `checks`: the error scopes of a scaled screenshot's frame, checked before its PNG is written.
     /// `output`: what this frame is drawn for, the window's output or a screenshot's.
     fn draw_frame(
@@ -9004,6 +9034,28 @@ impl Renderer {
         } else {
             self.frame_gen.stop();
         }
+        // Use part of the FIFO wait budget for CPU work before taking a Metal
+        // drawable. No GPU commands, timestamp slots or uploads are consumed here.
+        let early_walk = (cfg!(target_os = "ios")
+            && self.surface.is_some()
+            && self.config.present_mode == wgpu::PresentMode::Fifo
+            && !fg
+            && !frame.gui_only
+            && !frame.title
+            && self.frame_export.is_none()
+            && self.screenshot.is_none()
+            && self.gpu_culling.is_none()
+            && self.shader_pack_kind().is_none())
+        .then(|| {
+            let _span = crate::spans::guard("ios_before_acquire");
+            let views = self.views(frame);
+            let projection = views.cull().view_proj(frame.bob * frame.spin);
+            let view = Frustum {
+                planes: frustum(projection),
+            };
+            self.walk_primary(frame, Frusta(view, None), false);
+            (views, projection, view, self.occlusion.generation())
+        });
         // Waits for the submit thread since the last frame's present (this frame's uploads).
         let queued = self.queue.take_waited();
         let acquire = Instant::now();
@@ -9248,7 +9300,7 @@ impl Renderer {
             frame.block_flicker,
             frame.boss_darken,
         );
-        let views = self.views(frame);
+        let views = early_walk.map_or_else(|| self.views(frame), |early| early.0);
         let pose = frame.bob * frame.spin;
         let view_proj = views.primary().view_proj(pose);
         laps.lap("r_acquire");
@@ -9509,9 +9561,14 @@ impl Renderer {
                 pack_surface,
             );
         // Frustum culling and camera-relative origins.
-        let cull_proj = views.cull().view_proj(pose);
-        let view = Frustum {
-            planes: frustum(cull_proj),
+        let (cull_proj, view) = if let Some((_, projection, view, _)) = early_walk {
+            (projection, view)
+        } else {
+            let projection = views.cull().view_proj(pose);
+            let view = Frustum {
+                planes: frustum(projection),
+            };
+            (projection, view)
         };
         let camera = frame.camera;
         let camera_section = camera_section(camera, self.layout.min_y());
@@ -9649,33 +9706,14 @@ impl Renderer {
             }
         }
         self.gpu_frame = gpu_frame;
-        let reachable = &self.occlusion;
-        let cutout = &self.lod_cutout;
-        // Sections fading out (`leave_section`) are past the render distance:
-        // drawn there until they have, or they popped out at once.
-        self.lod_leaving_scratch.clear();
-        self.lod_leaving_scratch
-            .extend(self.lod_leaving.iter().map(|&((x, _, z), _)| (x, z)));
-        let leaving = &self.lod_leaving_scratch;
+        // An occlusion search can finish while nextDrawable blocks. After the
+        // normal update above, only reuse a walk of the same visibility graph.
+        if early_walk.is_none_or(|(_, _, _, generation)| {
+            gpu_frame || mirror.is_some() || (culling && self.occlusion.generation() != generation)
+        }) {
+            self.walk_primary(frame, Frusta(view, mirror), gpu_frame);
+        }
         let mut visible = std::mem::take(&mut self.visible);
-        visible.clear();
-        crate::spans::time("visibility", || {
-            // GPU culling draws the solid quads of the near whole sections it has records of:
-            // within the render distance the walk lists only those with translucent quads,
-            // without a record or fading (`SectionGpu::listed`).
-            self.sections.walk(
-                camera,
-                radius,
-                &Frusta(view, mirror),
-                |k| !culling || reachable.contains(k),
-                |x, z| {
-                    (!cutout.is_empty() && cutout.contains(&(x, z)))
-                        || (!leaving.is_empty() && leaving.contains(&(x, z)))
-                },
-                gpu_frame,
-                &mut visible,
-            )
-        });
         #[cfg(debug_assertions)]
         assert!(
             !gpu_frame || self.occlusion.generation() == graph_given,
@@ -12269,6 +12307,10 @@ impl Renderer {
                     let phase2_split = phase2_split - flat.phase1_calls;
                     let phase2_fade = phase2_fade - flat.phase1_calls;
                     let phase2_calls = flat.solid_calls - flat.phase1_calls;
+                    let [opaque_pipeline, still_pipeline] = flat.still_pipelines(
+                        hdr,
+                        self.lightmap_from_cpu && frame.emissive_layers.is_empty(),
+                    );
                     type Calls = std::ops::Range<usize>;
                     let passes: &[(&wgpu::RenderPipeline, Calls, Calls)] = match pack_flat {
                         Some(p) => match depth_flat {
@@ -12287,9 +12329,9 @@ impl Renderer {
                             )],
                         },
                         None if split_solid => &[
-                            (flat.solid_opaque.get(hdr), 0..opaque, 0..phase2_split),
+                            (opaque_pipeline, 0..opaque, 0..phase2_split),
                             (
-                                flat.solid_cutout_still.get(hdr),
+                                still_pipeline,
                                 cutout..fade_start,
                                 phase2_split..phase2_fade,
                             ),
@@ -13954,7 +13996,19 @@ impl Renderer {
         // below, a frame without a readback of its own goes to the submit thread and returns
         // before the collection after the submission, so a finished screenshot waited for the
         // next screenshot's frame (#19213).
-        if self.screenshot_result.is_none() {
+        // A regular iOS FIFO frame presents here. The ordinary poll after
+        // presentation is enough, without a second one on the way to submit.
+        let ios_fifo_present = cfg!(target_os = "ios")
+            && surface_frame.is_some()
+            && self.config.present_mode == wgpu::PresentMode::Fifo
+            && !exporting;
+        let direct_ios_present = ios_fifo_present
+            && !first_frame
+            && !reconfigure
+            && readback.is_none()
+            && checks.is_none()
+            && self.hdr_marker.is_none();
+        if self.screenshot_result.is_none() && !direct_ios_present {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
         let (encoder, mut surface_frame, after) = if !exporting
@@ -14047,27 +14101,19 @@ impl Renderer {
         let submission = crate::spans::time("submit", || {
             self.queue.submit(copies.into_iter().chain([commands]))
         });
-        let ios_fifo_present = cfg!(target_os = "ios")
-            && surface_frame.is_some()
-            && self.config.present_mode == wgpu::PresentMode::Fifo
-            && !exporting;
         #[cfg(target_os = "ios")]
         let touch = self
             .ios_touch_received
             .take()
             .filter(|_| ios_fifo_present)
             .map(|received| (received, received.elapsed()));
-        if ios_fifo_present
-            && !first_frame
-            && !reconfigure
-            && readback.is_none()
-            && checks.is_none()
-            && self.hdr_marker.is_none()
+        if direct_ios_present
             && let Some(drawable) = surface_frame.take()
         {
             self.last_wait += self.queue.take_waited();
             let present = Instant::now();
-            self.window.pre_present_notify();
+            // UIKit's pre_present_notify is empty. Present directly after submit,
+            // before polling readbacks or running any completion callbacks.
             crate::spans::time("present", || self.queue.present(drawable));
             #[cfg(target_os = "ios")]
             self.record_ios_touch(touch);
