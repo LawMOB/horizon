@@ -122,6 +122,14 @@ impl State {
     }
 
     fn hud_action(&mut self, host: &dyn ClientHost, generation: u64, action: &str) {
+        if matches!(action, "refresh" | "retry") {
+            if let Some(playback) = &mut self.current
+                && generation == playback.generation
+            {
+                playback.media.refresh();
+            }
+            return;
+        }
         let Some(playback) = &self.current else { return };
         match action {
             "move" | "smaller" | "larger" => self.adjust(action),
@@ -132,12 +140,12 @@ impl State {
                     "type": "modes", "shuffle": self.queue.shuffle(), "repeat": self.queue.repeat(),
                 }));
             }
-            // A late ended/retry from an older track must never interrupt the new one.
-            "ended" | "retry" if generation != playback.generation => {}
-            "next" | "previous" | "ended" | "retry" => {
-                let direction = match action { "previous" => -1, "retry" => 0, _ => 1 };
+            // A late end from an older track must never interrupt the new one.
+            "ended" if generation != playback.generation => {}
+            "next" | "previous" | "ended" => {
+                let direction = if action == "previous" { -1 } else { 1 };
                 if let Some(track) = self.queue.step(direction, action == "ended") {
-                    self.start(host, track, action == "retry");
+                    self.start(host, track, false);
                 }
             }
             _ => {}
@@ -215,6 +223,8 @@ impl State {
             }
             Action::Page(page) => self.page = page,
             Action::Corner => self.adjust("move"),
+            Action::Smaller => self.adjust("smaller"),
+            Action::Larger => self.adjust("larger"),
             Action::Stop => self.current = None,
             Action::Close => {}
         }
@@ -316,7 +326,7 @@ impl Hooks for LyricsMod {
         let [width, height] = event.draw.size();
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 { return; }
         let mut state = self.state.lock().unwrap();
-        let scale = (width / 240.0).min(height / 180.0).min(1.0);
+        let scale = (width / 240.0).min(height / 210.0).min(1.0);
         state.animation.ensure_open(host.millis());
         let frame = state.animation.frame(host.millis());
         let transform = animation::Transform::window(scale, [width, height], frame);
@@ -326,7 +336,7 @@ impl Hooks for LyricsMod {
             state.invalidate(host);
             state.screen = Some(Screen::new(
                 host, w, h, &state.query, &state.tracks, state.page,
-                state.current.as_ref().map(|p| p.track.id.as_str()),
+                (state.current.as_ref().map(|p| p.track.id.as_str()), state.layout),
             ));
         }
         let status = if !state.status.is_empty() {
