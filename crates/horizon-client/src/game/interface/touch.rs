@@ -730,14 +730,19 @@ impl Game<'_> {
         }
     }
 
-    pub(super) fn touch_hotbar_offset(&self, batch: &HudBatch) -> (f32, f32) {
+    pub(super) fn touch_hotbar_offset(
+        &self,
+        batch: &HudBatch,
+        prepared: &mut Option<(Layout, f32)>,
+    ) -> (f32, f32) {
         if !TOUCH_CONTROLS {
             return (0.0, 0.0);
         }
         let Some(renderer) = &self.renderer else {
             return (0.0, 0.0);
         };
-        let Some((layout, scale)) = self.touch_layout() else {
+        *prepared = self.touch_layout();
+        let Some((layout, scale)) = prepared.as_ref() else {
             return (0.0, 0.0);
         };
         let size = [renderer.config.width, renderer.config.height];
@@ -745,6 +750,7 @@ impl Game<'_> {
             return layout.hotbar_offset();
         }
         let (cx, cy) = layout.hotbar().centre();
+        let scale = *scale;
         let at = horizon_client::viewport::physical_to_gui(
             [f64::from(cx * scale), f64::from(cy * scale)],
             size,
@@ -770,7 +776,12 @@ impl Game<'_> {
 
     /// Project the controls into the stretched batch once. Keep the exact native
     /// rectangles and scale that produced the visible icons for the next tap.
-    pub(super) fn draw_native_touch_overlay(&mut self, batch: &mut HudBatch, size: [u32; 2]) {
+    pub(super) fn draw_native_touch_overlay(
+        &mut self,
+        batch: &mut HudBatch,
+        size: [u32; 2],
+        prepared: Option<(Layout, f32)>,
+    ) {
         if !TOUCH_CONTROLS {
             return;
         }
@@ -782,10 +793,26 @@ impl Game<'_> {
                 return;
             }
         }
+        // Only reuse this frame's hotbar layout in normal play. Loading the
+        // settings, editing or rendering at another size needs a fresh layout.
+        let reuse = self.pad.touch_loaded
+            && !self.pad.touch.editing()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| [r.config.width, r.config.height] == size);
         self.touch_load();
         batch.with_native_metrics(size, self.settings.gui_scale_inputs(), |native| {
             if controls {
-                let layout = self.native_control_layout(native);
+                let layout = prepared
+                    .filter(|(layout, scale)| {
+                        reuse
+                            && *scale == native.scale
+                            && layout.width == native.width
+                            && layout.height == native.height
+                    })
+                    .map(|(layout, _)| layout)
+                    .unwrap_or_else(|| self.native_control_layout(native));
                 self.draw_touch_controls(native, &layout);
                 self.pad.touch_layout = Some((layout, native.scale));
             } else if let Some(control) = close {
