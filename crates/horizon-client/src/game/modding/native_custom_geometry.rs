@@ -75,7 +75,9 @@ impl Game<'_> {
             view,
             [(white.u0 + white.u1) * 0.5, (white.v0 + white.v1) * 0.5],
         );
+        self.begin_native_text_view();
         if title {
+            self.end_native_text_view();
             return;
         }
         draw.set_model_cut(entities.len() as u32);
@@ -97,6 +99,7 @@ impl Game<'_> {
         }
         self.native_render_level_stage(*last, &view, draw);
         self.commit_model_instances(draw, DVec3::from(camera), entities);
+        self.end_native_text_view();
     }
     /// Submit unlit ARGB world lines atomically. Invalid coordinates or widths,
     /// or a batch exceeding the view's fixed capacity, leave the batch unchanged.
@@ -174,14 +177,13 @@ impl Game<'_> {
             Text::colored(text.text.as_str(), text.color & 0xFF_FFFF),
             f64::from(unit * 4.5),
         )];
-        let mut quads = Vec::new();
-        let patches = self.name_tag_quads(
+        let mut quads = self.native_text_quads.borrow_mut();
+        quads.clear();
+        let patches = self.native_name_tag_quads(
             offset,
             &line,
             text.color >> 24,
             text.background,
-            0,
-            0,
             unit,
             &mut quads,
         );
