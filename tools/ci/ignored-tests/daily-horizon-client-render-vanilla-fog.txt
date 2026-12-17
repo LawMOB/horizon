@@ -1,0 +1,1 @@
+horizon-client-render gfx::hdr::written_tests::fully_fogged_chunk_opaque_keeps_original_pixels_and_partial_fog lib daily slow
