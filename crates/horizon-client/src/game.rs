@@ -1689,6 +1689,9 @@ struct Game<'a> {
     /// page and their last pixels, kept through resource reloads.
     dynamic_textures: horizon_client::hud::dynamic_textures::DynamicTextures,
     name_tag_layouts: names::NameTagLayouts,
+    /// Native world text keeps local glyphs; camera transforms stay per view.
+    native_text_layouts: std::cell::RefCell<names::NameTagLayouts>,
+    native_text_quads: std::cell::RefCell<Vec<Vertex>>,
     text_displays: std::collections::HashMap<i32, text_displays::RemoteTextDisplay>,
     interactions: std::collections::HashMap<i32, interactions::RemoteInteraction>,
     /// The fence knots a server tracks to this client, by entity id, at their
@@ -11181,6 +11184,7 @@ impl Game<'_> {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
                         horizon_threads::work::tick_end(cpu.as_nanos() as u64);
                         if rendered {
+                            self.upload_pace.observe_gpu(&r.gpu_times);
                             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
                             perf_times = Some((ms(cpu), r.gpu_times.last().copied()));
                             self.frame_graph.record(
@@ -11860,6 +11864,8 @@ impl<'a> Game<'a> {
             map_patches: Vec::new(),
             dynamic_textures: Default::default(),
             name_tag_layouts: Default::default(),
+            native_text_layouts: Default::default(),
+            native_text_quads: Default::default(),
             text_displays: Default::default(),
             interactions: Default::default(),
             remote_knots: Default::default(),
