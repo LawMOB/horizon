@@ -27,9 +27,47 @@ const BACKLOG_STEP: usize = 256;
 #[derive(Default)]
 pub struct UploadPace {
     frame: Option<Duration>,
+    gpu: Option<Duration>,
 }
 
 impl UploadPace {
+    /// Non-blocking readbacks from preceding frames. Missing/invalid batches keep the
+    /// last estimate. Respond immediately to pressure and recover gradually.
+    pub fn observe_gpu(&mut self, samples: &[f32]) {
+        let mut total = 0.0f64;
+        let mut count = 0u32;
+        for &sample in samples {
+            if sample.is_finite() && sample > 0.0 {
+                total += f64::from(sample.min(100.0));
+                count += 1;
+            }
+        }
+        if count > 0 {
+            let sample = Duration::from_secs_f64(total / f64::from(count) / 1000.0);
+            self.gpu = Some(match self.gpu {
+                Some(previous) if sample < previous => (previous * 7 + sample) / 8,
+                _ => sample,
+            });
+        }
+    }
+
+    /// iOS at 60 FPS: reserve half the GPU headroom for uploads, capped at 2 ms
+    /// even on world entry. A caller still admits at least one section each frame:
+    /// an individual upload cannot be preempted by this admission budget.
+    pub fn mobile_budget(&self, backlog: usize, arriving: bool) -> Duration {
+        let base = self.budget(backlog, arriving).min(AUTO_UPLOAD_TIME);
+        let Some(gpu) = self.gpu else {
+            return base;
+        };
+        let headroom = Duration::from_secs_f64(1.0 / 60.0).saturating_sub(gpu);
+        base.min((headroom / 2).max(AUTO_UPLOAD_MIN))
+    }
+
+    /// Bound staging bytes as well as CPU time, allowing one oversized section.
+    pub fn mobile_bytes(time: Duration) -> u64 {
+        (time.as_micros() as u64).saturating_mul(1024)
+    }
+
     /// One frame's interval (start to start).
     pub fn frame(&mut self, elapsed: Duration) {
         // A frame longer than a tick (a hitch, the window hidden) says nothing of the pace.
@@ -103,5 +141,27 @@ mod tests {
         pace.frame(Duration::from_millis(40));
         // (15 x 1 ms + 40 ms) / 16 = 3.4375 ms: a quarter is 0.86 ms, not 10.
         assert_eq!(pace.budget(0, false), Duration::from_nanos(859_375));
+    }
+
+    #[test]
+    fn mobile_uploads_leave_headroom_without_stopping_terrain_progress() {
+        let mut pace = paced(16_667);
+        assert_eq!(pace.mobile_budget(8192, true), Duration::from_millis(2));
+        pace.observe_gpu(&[15.0]);
+        let budget = pace.mobile_budget(8192, false);
+        assert!((833_332..=833_334).contains(&budget.as_nanos()));
+        pace.observe_gpu(&[20.0]);
+        assert_eq!(pace.mobile_budget(8192, true), Duration::from_micros(250));
+        pace.observe_gpu(&[f32::NAN, f32::INFINITY, 0.0, -1.0]);
+        assert_eq!(pace.mobile_budget(8192, false), Duration::from_micros(250));
+        pace.observe_gpu(&[]);
+        assert_eq!(pace.mobile_budget(8192, false), Duration::from_micros(250));
+        for _ in 0..64 {
+            pace.observe_gpu(&[8.0]);
+        }
+        assert_eq!(pace.mobile_budget(8192, false), Duration::from_millis(2));
+        assert_eq!(UploadPace::mobile_bytes(Duration::from_micros(250)), 256_000);
+        // Explicit budgets and other platforms continue to use the existing path.
+        assert_eq!(pace.budget(8192, true), Duration::from_millis(6));
     }
 }
