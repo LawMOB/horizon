@@ -989,7 +989,20 @@ pub fn update_light_layers<L: AsRef<[u8]>>(
     layers: &[(Option<L>, Option<L>)],
     sky_light: bool,
 ) -> Vec<usize> {
+    update_light_layers_precise(chunk, layers, sky_light).0
+}
+
+/// Applies the same packet light, retaining which boundary cells changed so
+/// only meshes that sample those cells rebuild. The section list also serves
+/// native light-emission hooks, in packet order, without changing that API.
+pub fn update_light_layers_precise<L: AsRef<[u8]>>(
+    chunk: &mut Chunk,
+    layers: &[(Option<L>, Option<L>)],
+    sky_light: bool,
+) -> (Vec<usize>, LightChanges) {
     let mut changed = Vec::new();
+    let mut cells = LightChanges::default();
+    cells.keyed(chunk.layout());
     let sections = chunk.sections.len();
     for (si, (sky, block)) in layers.iter().enumerate().take(sections) {
         let sky = sky.as_ref().filter(|_| sky_light);
@@ -998,21 +1011,27 @@ pub fn update_light_layers<L: AsRef<[u8]>>(
         }
         let old = &chunk.sections[si].light;
         let mut data = [0u8; 4096];
+        let mut classes = 0;
         for (i, packed) in data.iter_mut().enumerate() {
             let was = old.get(i);
             let s = sky.map_or(was >> 4, |a| nibble(a.as_ref(), i));
             let b = block.as_ref().map_or(was & 15, |a| nibble(a.as_ref(), i));
             *packed = s << 4 | b;
+            if was != *packed {
+                let (x, y, z) = (i as i32 & 15, (i >> 8) as i32, (i >> 4) as i32 & 15);
+                classes |= 1 << LightChanges::class(x, y, z);
+            }
         }
-        if (0..4096).all(|i| old.get(i) == data[i]) {
+        if classes == 0 {
             continue;
         }
+        cells.add((chunk.x, si as i32, chunk.z), classes);
         let section = Arc::make_mut(&mut chunk.sections[si]);
         section.light = Light::from_slice(&data);
         section.compact();
         changed.push(si);
     }
-    changed
+    (changed, cells)
 }
 
 /// Resident chunks the incremental relighter reads and writes.
@@ -2302,6 +2321,64 @@ pub(crate) mod tests {
             Vec::<usize>::new(),
             "no sky storage"
         );
+    }
+
+    #[test]
+    fn packet_light_invalidates_only_meshes_sampling_changed_cells() {
+        let cases: &[(usize, usize, usize, &[(i32, i32, i32)])] = &[
+            (5, 6, 7, &[(-3, 5, 7)]),
+            (0, 6, 7, &[(-4, 5, 7), (-3, 5, 7)]),
+            (
+                15,
+                15,
+                15,
+                &[
+                    (-3, 5, 7),
+                    (-3, 5, 8),
+                    (-3, 6, 7),
+                    (-3, 6, 8),
+                    (-2, 5, 7),
+                    (-2, 5, 8),
+                    (-2, 6, 7),
+                    (-2, 6, 8),
+                ],
+            ),
+        ];
+        for &(x, y, z, expected) in cases {
+            let mut chunk = Chunk::empty(-3, 7);
+            Arc::make_mut(&mut chunk.sections[5]).light = Light::Uniform(0xA3);
+            let snapshot = chunk.sections[5].clone();
+            let index = y << 8 | z << 4 | x;
+            let mut block = vec![0x33u8; 2048];
+            let shift = (index & 1) * 4;
+            block[index >> 1] = (block[index >> 1] & !(15 << shift)) | (4 << shift);
+            let mut layers: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> =
+                vec![(None, None); SECTIONS];
+            layers[5] = (None, Some(block));
+            let (sections, cells) = update_light_layers_precise(&mut chunk, &layers, true);
+            assert_eq!(sections, [5]);
+            let mut dirty = Vec::new();
+            cells.dirty_sections(|key| dirty.push(key));
+            dirty.sort_unstable();
+            assert_eq!(dirty, expected, "changed cell ({x}, {y}, {z})");
+            for i in 0..4096 {
+                assert_eq!(
+                    chunk.sections[5].light.get(i),
+                    if i == index { 0xA4 } else { 0xA3 }
+                );
+                assert_eq!(snapshot.light.get(i), 0xA3, "worker snapshot is immutable");
+            }
+            let unchanged = chunk.sections[5].clone();
+            let (sections, cells) = update_light_layers_precise(&mut chunk, &layers, true);
+            assert!(sections.is_empty() && cells.is_empty());
+            assert!(Arc::ptr_eq(&unchanged, &chunk.sections[5]));
+
+            // A missing sky store ignores supplied sky, preserving block light.
+            layers[5] = (Some(vec![0xFF; 2048]), None);
+            let (sections, cells) = update_light_layers_precise(&mut chunk, &layers, false);
+            assert!(sections.is_empty() && cells.is_empty());
+            assert!(Arc::ptr_eq(&unchanged, &chunk.sections[5]));
+        }
     }
 
     #[test]
