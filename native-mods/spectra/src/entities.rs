@@ -13,6 +13,8 @@ pub(super) struct Target {
     pub player: bool,
     pub name: Option<String>,
     pub health: Option<(f32, f32)>,
+    pub label: String,
+    label_options: (bool, bool),
     current: [Point; 2],
     motion: Point,
     yaw: f32,
@@ -21,7 +23,6 @@ pub(super) struct Target {
     limb_speed: f32,
     previous_limb_speed: f32,
     humanoid: bool,
-    distance_squared: f64,
 }
 
 fn fraction(partial_tick: f32) -> f64 {
@@ -104,7 +105,7 @@ impl Target {
         }
     }
 
-    fn read(&mut self, body: &Body, config: &Config, host: &dyn ClientHost, distance_squared: f64) {
+    fn read(&mut self, body: &Body, config: &Config, host: &dyn ClientHost) {
         self.player = body.kind == "minecraft:player";
         let layer = config.layers[if self.player { PLAYERS } else { ENTITIES }];
         self.current = body.bounds;
@@ -114,7 +115,6 @@ impl Target {
         self.limb_position = body.limb_position;
         self.limb_speed = body.limb_speed;
         self.previous_limb_speed = body.previous_limb_speed;
-        self.distance_squared = distance_squared;
         self.health = (layer.health && body.hp.is_finite() && body.max_hp.is_finite() && body.max_hp > 0.0)
             .then_some((body.hp.max(0.0), body.max_hp));
         let (namespace, kind) = body.kind.split_once(':').unwrap_or(("minecraft", &body.kind));
@@ -136,13 +136,62 @@ impl Target {
                 name.push_str(&body.name);
             }
         } else { self.name = None; }
+        // Tick-owned text is reused by every interpolated render of this
+        // snapshot. Preserve sanitization, character limit and health rounding.
+        self.label_options = (layer.names, layer.health);
+        self.refresh_label();
     }
+
+    fn refresh_label(&mut self) {
+        format_label(&mut self.label, self.name.as_deref(), self.health);
+    }
+
+    pub fn write_label(&self, names: bool, health: bool, out: &mut String) {
+        if self.label_options == (names, health) {
+            out.clone_from(&self.label);
+        } else {
+            // GUI settings may change between a snapshot tick and its render.
+            // Respect the new flags while waiting for the next snapshot.
+            format_label(out, if names { self.name.as_deref() } else { None },
+                if health { self.health } else { None });
+        }
+    }
+}
+
+fn format_label(out: &mut String, name: Option<&str>, health: Option<(f32, f32)>) {
+    out.clear();
+    if let Some(name) = name {
+        out.extend(name.chars().filter(|c| !c.is_control()).take(36));
+    }
+    if let Some((hp, max)) = health {
+        use std::fmt::Write;
+        if !out.is_empty() { out.push_str("  "); }
+        let _ = write!(out, "{hp:.1}/{max:.0} \u{2665}");
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    index: usize,
+    distance_squared: f64,
+}
+
+fn nearest(candidates: &mut Vec<Candidate>) {
+    let compare = |a: &Candidate, b: &Candidate| {
+        a.distance_squared.total_cmp(&b.distance_squared).then_with(|| a.index.cmp(&b.index))
+    };
+    if candidates.len() > MAX_TARGETS {
+        candidates.select_nth_unstable_by(MAX_TARGETS, compare);
+        candidates.truncate(MAX_TARGETS);
+    }
+    candidates.sort_unstable_by(compare);
 }
 
 #[derive(Default)]
 pub(super) struct Entities {
     level: Option<LevelRef>,
     items: Vec<Target>,
+    candidates: Vec<Candidate>,
     count: usize,
 }
 
@@ -161,11 +210,12 @@ impl Entities {
         if self.level != Some(level) { self.clear(); }
         self.level = Some(level);
         self.count = 0;
+        self.candidates.clear();
         let distance = f64::from(host.graphics_options().render_distance.max(1)) * 16.0;
         let maximum = distance * distance;
         let names = (players && config.layers[PLAYERS].names) || (mobs && config.layers[ENTITIES].names);
         spectra::with_bodies(level, center, distance, players, mobs, names, |bodies| {
-            for body in bodies {
+            for (index, body) in bodies.iter().enumerate() {
                 let player = body.kind == "minecraft:player";
                 if !(if player { players } else { mobs }) || body.hp <= 0.0 { continue; }
                 let [lo, hi] = body.bounds;
@@ -176,14 +226,17 @@ impl Entities {
                 let dz = (lo[2] + hi[2]) * 0.5 - center[2];
                 let squared = dx * dx + dz * dz;
                 if squared > maximum { continue; }
+                self.candidates.push(Candidate { index, distance_squared: squared });
+            }
+            // Select the renderable subset before translating names, copying
+            // strings and formatting health. The nearest targets keep priority.
+            nearest(&mut self.candidates);
+            for candidate in &self.candidates {
                 if self.items.len() == self.count { self.items.push(Target::default()); }
-                self.items[self.count].read(body, config, host, squared);
+                self.items[self.count].read(&bodies[candidate.index], config, host);
                 self.count += 1;
             }
         });
-        // The renderer has a shared draw budget; nearby targets receive it first.
-        self.items[..self.count].sort_unstable_by(|a, b| a.distance_squared.total_cmp(&b.distance_squared));
-        self.count = self.count.min(MAX_TARGETS);
     }
 
     pub fn targets(&self) -> &[Target] { &self.items[..self.count] }
@@ -191,6 +244,7 @@ impl Entities {
     pub fn clear(&mut self) {
         self.level = None;
         self.count = 0;
+        self.candidates.clear();
         spectra::clear_bodies();
     }
 }
@@ -211,5 +265,51 @@ mod tests {
         assert_eq!(target.bounds(1.0), [[10.0, 20.0, 30.0], [11.0, 22.0, 31.0]]);
         assert_eq!(target.bounds(f32::NAN), target.current);
         assert_eq!(angle(179.0, -179.0, 0.5), 180.0);
+    }
+
+    #[test]
+    fn nearest_subset_preserves_distance_priority_before_enrichment() {
+        let mut candidates: Vec<_> = (0..1024).map(|index| Candidate {
+            index, distance_squared: (1024 - index) as f64,
+        }).collect();
+        nearest(&mut candidates);
+        let expected: Vec<_> = (256..1024).rev().collect();
+        assert_eq!(candidates.iter().map(|candidate| candidate.index).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn cached_label_preserves_name_sanitization_and_health_format() {
+        let mut target = Target {
+            name: Some("  A\nB\u{7f}C❤".to_owned()),
+            health: Some((9.96, 20.0)),
+            ..Target::default()
+        };
+        target.refresh_label();
+        assert_eq!(target.label, "  ABC❤  10.0/20 \u{2665}");
+        target.name = Some("a".repeat(40));
+        target.health = None;
+        target.refresh_label();
+        assert_eq!(target.label, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        target.name = None;
+        target.refresh_label();
+        assert!(target.label.is_empty());
+    }
+
+    #[test]
+    fn cached_labels_follow_render_flags_before_the_next_snapshot_tick() {
+        let mut target = Target {
+            name: Some("Pig".to_owned()), health: Some((5.0, 10.0)),
+            label_options: (true, true), ..Target::default()
+        };
+        target.refresh_label();
+        let mut text = String::new();
+        target.write_label(false, true, &mut text);
+        assert_eq!(text, "5.0/10 \u{2665}");
+        target.write_label(true, false, &mut text);
+        assert_eq!(text, "Pig");
+        target.write_label(false, false, &mut text);
+        assert!(text.is_empty());
+        target.write_label(true, true, &mut text);
+        assert_eq!(text, "Pig  5.0/10 \u{2665}");
     }
 }
