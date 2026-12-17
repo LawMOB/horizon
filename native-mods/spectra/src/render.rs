@@ -93,7 +93,7 @@ impl Renderer {
         self.origin = tracer_origin(camera);
         self.lines.clear();
         self.quads.clear();
-        self.tags.clear();
+        let mut tag_count = 0;
         for target in entities.targets() {
             let layer = config.layers[if target.player { PLAYERS } else { ENTITIES }];
             if !layer.enabled { continue; }
@@ -111,25 +111,22 @@ impl Renderer {
                     }
                 }
             }
-            if !layer.names && !layer.health { continue; }
-            let mut label = String::new();
-            if layer.names && let Some(name) = &target.name {
-                label.extend(name.chars().filter(|c| !c.is_control()).take(36));
-            }
-            if layer.health && let Some((hp, max)) = target.health {
-                use std::fmt::Write;
-                if !label.is_empty() { label.push_str("  "); }
-                let _ = write!(label, "{hp:.1}/{max:.0} \u{2665}");
-            }
-            if !label.is_empty() {
+            if !target.label.is_empty() && (layer.names || layer.health) {
                 let distance = (0..3).map(|i| (center[i] - view.camera[i]).powi(2)).sum::<f64>().sqrt();
                 let at = [center[0], hi[1] + 0.12 + distance * 0.018, center[2]];
-                self.tags.push(WorldText::new(at, label, color, DEPTH).scale(0.88).scale_with_distance().background());
+                if tag_count == self.tags.len() {
+                    self.tags.push(WorldText::new(at, String::new(), color, DEPTH).scale(0.88).scale_with_distance().background());
+                }
+                let tag = &mut self.tags[tag_count];
+                tag.at = at;
+                tag.color = color;
+                target.write_label(layer.names, layer.health, &mut tag.text);
+                if !tag.text.is_empty() { tag_count += 1; }
             }
         }
         // Give names/health and skeletons priority over dense ore veins.
         if !self.quads.is_empty() { let _ = draw.quads(&self.quads); self.quads.clear(); }
-        for tag in &self.tags {
+        for tag in &self.tags[..tag_count] {
             if draw.text(tag).is_err() { break; }
         }
         let layer = config.layers[XRAY];
