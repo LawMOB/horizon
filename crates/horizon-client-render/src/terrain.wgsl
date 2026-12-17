@@ -808,6 +808,14 @@ fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
 }
+// Beyond opaque distance/environment fog, a regular chunk still writes depth but its
+// texture and vertex tint cannot affect the picture. Partial fog must keep the full path.
+fn fully_fogged(spherical: f32, cylindrical: f32) -> bool {
+    return globals.fog_color.a == 1.0
+        && ((spherical > globals.fog.x && spherical >= globals.fog.y)
+            || (cylindrical > globals.fog.z && cylindrical >= globals.fog.w));
+}
+
 // Flat iOS terrain with the vanilla lightmap, no HDR or emissive overlay and no
 // dithering. Lightmap alpha is one, so cutouts can carry visibility in its place.
 // Keep opaque and cutout entry points separate for Metal's hidden surface removal.
@@ -840,7 +848,13 @@ fn basic_finish(wire: BasicWire, texel: vec4<f32>) -> vec4<f32> {
     return solid_light(apply_fog(vec4(rgb, 1.0), wire.uv_fog.z, wire.uv_fog.w));
 }
 @fragment fn fs_basic_opaque(wire: BasicWire) -> @location(0) vec4<f32> {
-    return basic_finish(wire, sprite(wire.uv_fog.xy, wire.layer & 0x7fffu));
+    // Evaluate gradients before the non-uniform branch; the remaining sample is explicit.
+    let du = dpdx(wire.uv_fog.xy);
+    let dv = dpdy(wire.uv_fog.xy);
+    if fully_fogged(wire.uv_fog.z, wire.uv_fog.w) {
+        return solid_light(vec4(globals.fog_color.rgb, 1.0));
+    }
+    return basic_finish(wire, sprite_at(wire.uv_fog.xy, wire.layer & 0x7fffu, du, dv));
 }
 @fragment fn fs_basic_cutout(wire: BasicWire) -> @location(0) vec4<f32> {
     let texel = sprite(wire.uv_fog.xy, wire.layer & 0x7fffu);
@@ -895,6 +909,12 @@ struct TerrainMsaa {
 fn opaque_color(in: TerrainOut) -> vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
+    // HDR marks and emissive overlays keep their original path. No discard is introduced:
+    // Metal's opaque pass can still use hidden-surface removal.
+    if !HDR_LIGHTING && in.emissive_layer == 0xffffffffu
+        && fully_fogged(in.spherical, in.cylindrical) {
+        return solid_light(vec4(globals.fog_color.rgb, 1.0));
+    }
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
     return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
