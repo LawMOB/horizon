@@ -1180,8 +1180,8 @@ impl Game<'_> {
             return;
         }
         let layers = format.light_slices(&p.light);
-        let Some(changed) = self.world.chunks.mutate_chunk((p.x, p.z), |chunk| {
-            horizon_client::light::update_light_layers(
+        let Some((changed, cells)) = self.world.chunks.mutate_chunk((p.x, p.z), |chunk| {
+            horizon_client::light::update_light_layers_precise(
                 Arc::make_mut(chunk),
                 &layers,
                 format.has_skylight,
@@ -1189,7 +1189,9 @@ impl Game<'_> {
         }) else {
             return;
         };
-        Streaming::light_updated(&mut self.world, p.x, p.z, &changed);
+        cells.dirty_sections(|section| {
+            self.world.dirty_sections.insert(section);
+        });
         self.ask_updated_light_emission((p.x, p.z), &changed);
     }
 }
