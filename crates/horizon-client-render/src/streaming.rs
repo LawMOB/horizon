@@ -911,6 +911,8 @@ pub struct Streaming {
     /// `ChunkGenerator::decorates_beside_final`.
     saves_beside_final: bool,
     lighting: FxHashMap<(i32, i32), u64>,
+    /// One outstanding worker job per section. An edit during that job stays
+    /// dirty until it returns, then a single fresh snapshot replaces it.
     meshing: FxHashMap<(i32, i32, i32), u64>,
     /// The sequence each section's latest accepted mesh was dispatched at
     /// (`CompiledSectionMesh.compileTaskStartTimeNs`).
@@ -2236,18 +2238,10 @@ impl Streaming {
                     self.apply_lit(world, x, z, sections, snapshot);
                 }
                 Done::Meshed(x, sy, z, mesh, seq) => {
-                    if self.meshing.get(&(x, sy, z)) != Some(&seq) {
+                    if !finish_mesh_job(world, &mut self.meshing, (x, sy, z), seq) {
                         resume.stale.push(((x, sy, z), mesh));
                         continue;
                     }
-                    // Its column unloaded while it was meshed: nothing would
-                    // ever remove the uploaded section.
-                    if !world.chunks.contains_key(&(x, z)) {
-                        self.meshing.remove(&(x, sy, z));
-                        resume.stale.push(((x, sy, z), mesh));
-                        continue;
-                    }
-                    self.meshing.remove(&(x, sy, z));
                     self.compile_started.insert((x, sy, z), seq);
                     self.meshed_total += 1;
                     resume.uploads.push(((x, sy, z), mesh));
@@ -4034,6 +4028,23 @@ fn forget_pending_sections(
     }
 }
 
+/// Releases this job's slot. A newer edit remains dirty for the next snapshot,
+/// while this completed mesh can make progress even under sustained edits.
+/// Old completions cannot release a newer job's slot, and unloaded columns
+/// cannot retain a mesh.
+fn finish_mesh_job(
+    world: &World,
+    meshing: &mut FxHashMap<(i32, i32, i32), u64>,
+    section: (i32, i32, i32),
+    sequence: u64,
+) -> bool {
+    if meshing.get(&section) != Some(&sequence) {
+        return false;
+    }
+    meshing.remove(&section);
+    world.chunks.contains_key(&(section.0, section.2))
+}
+
 /// Orders dirty section indices of a column so the visible surface section
 /// (highest non-air section) and its immediate neighbours mesh first, before
 /// deep underground caves and empty sky sections. Returns how many indices were
@@ -4083,6 +4094,16 @@ fn submit_mesh_candidates(
     // stop submitting once `remaining` sections are filled so we never
     // queue thousands of sections and pin hundreds of 3x3 `Region` snapshots
     // in a single frame.
+    // Repeated edits coalesce in the dirty mask while a section's previous
+    // snapshot is queued or running. Do this before selecting columns: busy
+    // near columns must not hide ready work farther away from a small batch.
+    candidates.retain_mut(|(_, x, z, sections)| {
+        *sections = sections
+            .iter()
+            .filter(|&sy| !meshing.contains_key(&(*x, sy as i32, *z)))
+            .collect();
+        !sections.is_empty()
+    });
     nearest_first(candidates, room);
     let air = world.air.0;
     let mut remaining = room;
@@ -4095,7 +4116,9 @@ fn submit_mesh_candidates(
         let Some(region) = Streaming::region(world, x, z) else {
             continue;
         };
-        world.dirty_sections.take_column(x, z);
+        // A column may also contain sections still being meshed. Keep those
+        // dirty, as well as everything outside this frame's section budget.
+        let mut leftover = world.dirty_sections.take_column(x, z);
         let count = order_column_sections(sections, region[1][1].as_deref(), air, &mut order_buf);
         if count == 0 {
             continue;
@@ -4109,6 +4132,7 @@ fn submit_mesh_candidates(
         let bias = if first { 2 } else { 0 };
         let priority = dist * 4 + bias;
         for &sy in &order_buf[..take] {
+            leftover.remove(sy as usize);
             *sequence += 1;
             *order += 1;
             meshing.insert((x, sy, z), *sequence);
@@ -4122,11 +4146,7 @@ fn submit_mesh_candidates(
             submitted += 1;
             remaining -= 1;
         }
-        if take < count {
-            let mut leftover = SectionMask::EMPTY;
-            for &sy in &order_buf[take..count] {
-                leftover.insert(sy as usize);
-            }
+        if !leftover.is_empty() {
             world.dirty_sections.insert_column_mask((x, z), leftover);
         }
     }
@@ -5329,6 +5349,174 @@ mod tests {
             .collect();
         assert_eq!(all.len(), 28);
         assert_eq!(meshing.len(), 28);
+    }
+
+    #[test]
+    fn repeated_edits_coalesce_without_holding_back_ready_far_sections() {
+        let mut world = World::new(horizon_world::registry::BlockStateId(0), 0);
+        for center in [0, 12] {
+            for z in -1..=1 {
+                for x in center - 1..=center + 1 {
+                    world.chunks.insert((x, z), Arc::new(Chunk::empty(x, z)));
+                }
+            }
+        }
+        let settings = MeshSettings {
+            nether: false,
+            shader_pack_lighting: false,
+            separate_ao: false,
+            shader_pack: false,
+            looks: false,
+            zoom: BiomeZoom::new(0),
+            blend_radius: 0,
+            smooth_lighting: true,
+            cutout_leaves: true,
+            no_block_shading: false,
+            better_grass_mode: Default::default(),
+            opaque_ice: false,
+            translucent_layers: Arc::from([]),
+            block_layers: Arc::default(),
+            leaf_culling: LeafCullingMode::Off,
+        };
+        let near = (0, 5, 0);
+        let far = (12, 5, 0);
+        let mut meshed = FxHashSet::default();
+        let mut meshing = FxHashMap::default();
+        let (mut sequence, mut order) = (0, 0);
+        let mut jobs = Vec::new();
+        let candidates = |world: &World| -> Vec<_> {
+            world
+                .dirty_sections
+                .columns()
+                .map(|((x, z), mask)| (i64::from(x * x + z * z), x, z, mask))
+                .collect()
+        };
+        world.dirty_sections.insert(near);
+        let mut first_candidates = candidates(&world);
+        assert_eq!(
+            submit_mesh_candidates(
+                &mut world,
+                &mut first_candidates,
+                1,
+                &settings,
+                &mut meshed,
+                &mut meshing,
+                &mut sequence,
+                &mut order,
+                &mut jobs,
+            ),
+            1
+        );
+        let first = meshing[&near];
+        let Job::Mesh(_, _, _, snapshot, _, _) = &jobs[0].job else {
+            panic!("section mesh expected")
+        };
+        assert_eq!(snapshot[1][1].as_ref().unwrap().get(8, 16, 8), 0);
+        for state in 1..=3 {
+            Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap()).set(8, 16, 8, state);
+            world.dirty_sections.insert(near);
+            world.dirty_sections.insert(far);
+            let mut next = candidates(&world);
+            let submitted = submit_mesh_candidates(
+                &mut world,
+                &mut next,
+                1,
+                &settings,
+                &mut meshed,
+                &mut meshing,
+                &mut sequence,
+                &mut order,
+                &mut jobs,
+            );
+            assert_eq!(submitted, usize::from(state == 1));
+            assert_eq!(meshing[&near], first);
+            assert!(world.dirty_sections.contains(&near));
+        }
+        assert_eq!(jobs.len(), 2, "one job per section, including the far one");
+        // Ready sections of a partly busy column still dispatch, leaving the
+        // repeated edit on its original section dirty until that job returns.
+        let adjacent = (0, 6, 0);
+        world.dirty_sections.insert(adjacent);
+        let mut next = candidates(&world);
+        assert_eq!(
+            submit_mesh_candidates(
+                &mut world,
+                &mut next,
+                1,
+                &settings,
+                &mut meshed,
+                &mut meshing,
+                &mut sequence,
+                &mut order,
+                &mut jobs,
+            ),
+            1
+        );
+        assert!(world.dirty_sections.contains(&near));
+        assert!(!world.dirty_sections.contains(&adjacent));
+        let adjacent_sequence = meshing[&adjacent];
+        assert!(finish_mesh_job(&world, &mut meshing, adjacent, adjacent_sequence));
+        assert!(finish_mesh_job(&world, &mut meshing, near, first));
+        assert!(!meshing.contains_key(&near));
+        assert!(world.dirty_sections.contains(&near), "the latest edit still rebuilds");
+        let mut next = candidates(&world);
+        assert_eq!(
+            submit_mesh_candidates(
+                &mut world,
+                &mut next,
+                1,
+                &settings,
+                &mut meshed,
+                &mut meshing,
+                &mut sequence,
+                &mut order,
+                &mut jobs,
+            ),
+            1
+        );
+        let newest = meshing[&near];
+        let Job::Mesh(_, _, _, snapshot, _, _) = &jobs.last().unwrap().job else {
+            panic!("section mesh expected")
+        };
+        assert_eq!(snapshot[1][1].as_ref().unwrap().get(8, 16, 8), 3);
+        assert!(!finish_mesh_job(&world, &mut meshing, near, first));
+        assert_eq!(meshing[&near], newest, "old results retain the new slot");
+        assert!(finish_mesh_job(&world, &mut meshing, near, newest));
+        // Every snapshot is edited again while queued/running. Completed
+        // meshes must remain publishable, and the next revision must stay dirty.
+        for state in 4..=8 {
+            Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap()).set(8, 16, 8, state);
+            world.dirty_sections.insert(near);
+            let mut next = candidates(&world);
+            assert_eq!(
+                submit_mesh_candidates(
+                    &mut world,
+                    &mut next,
+                    1,
+                    &settings,
+                    &mut meshed,
+                    &mut meshing,
+                    &mut sequence,
+                    &mut order,
+                    &mut jobs,
+                ),
+                1
+            );
+            let current = meshing[&near];
+            let Job::Mesh(_, _, _, snapshot, _, _) = &jobs.last().unwrap().job else {
+                panic!("section mesh expected")
+            };
+            assert_eq!(snapshot[1][1].as_ref().unwrap().get(8, 16, 8), state);
+            Arc::make_mut(world.chunks.get_mut(&(0, 0)).unwrap()).set(8, 16, 8, state + 1);
+            world.dirty_sections.insert(near);
+            assert!(finish_mesh_job(&world, &mut meshing, near, current));
+            assert!(world.dirty_sections.contains(&near));
+            assert!(!meshing.contains_key(&near));
+        }
+        let far_sequence = meshing[&far];
+        world.chunks.remove(&(12, 0));
+        assert!(!finish_mesh_job(&world, &mut meshing, far, far_sequence));
+        assert!(meshing.is_empty());
     }
 
     /// Whether the forgotten columns are few (looked up by key) or many
