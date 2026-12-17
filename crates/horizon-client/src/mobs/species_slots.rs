@@ -7,31 +7,41 @@ use super::{Seen, Species};
 pub struct SpeciesSlots {
     order: Vec<u32>,
     starts: Vec<u32>,
+    next: Vec<u32>,
 }
 
 impl SpeciesSlots {
     /// Counting sort of the snapshot's slots by species.
     pub fn new(snapshot: &[Seen]) -> Self {
+        let mut slots = Self::default();
+        slots.rebuild(snapshot);
+        slots
+    }
+    /// Reclassify the current snapshot in the same stable order, keeping the three sort
+    /// buffers for the next tick or a mod callback that replaced the mob list.
+    pub fn rebuild(&mut self, snapshot: &[Seen]) {
         let kinds = snapshot
             .iter()
             .map(|s| s.species as usize + 1)
             .max()
             .unwrap_or(0);
-        let mut starts = vec![0u32; kinds + 1];
+        self.starts.clear();
+        self.starts.resize(kinds + 1, 0);
         for s in snapshot {
-            starts[s.species as usize + 1] += 1;
+            self.starts[s.species as usize + 1] += 1;
         }
         for i in 0..kinds {
-            starts[i + 1] += starts[i];
+            self.starts[i + 1] += self.starts[i];
         }
-        let mut next = starts.clone();
-        let mut order = vec![0u32; snapshot.len()];
+        self.next.clear();
+        self.next.extend_from_slice(&self.starts);
+        self.order.clear();
+        self.order.resize(snapshot.len(), 0);
         for (slot, s) in snapshot.iter().enumerate() {
-            let at = &mut next[s.species as usize];
-            order[*at as usize] = slot as u32;
+            let at = &mut self.next[s.species as usize];
+            self.order[*at as usize] = slot as u32;
             *at += 1;
         }
-        Self { order, starts }
     }
     /// The slots holding `species`, ascending.
     #[inline]
@@ -95,7 +105,9 @@ mod tests {
                     "minecraft:wolf",
                 ];
                 let mut rng = Lcg(99);
-                for (n, spread) in [(400usize, 120.0), (1500, 60.0)] {
+                let mut slots = SpeciesSlots::default();
+                // A smaller final snapshot catches stale slots retained after population falls.
+                for (n, spread) in [(400usize, 120.0), (1500, 60.0), (32, 60.0)] {
                     let mut snapshot: Vec<Seen> = (0..n)
                         .map(|i| {
                             let kind = Arc::new(types.types[kinds[rng.next(6) as usize]].clone());
@@ -129,7 +141,7 @@ mod tests {
                             grid.update(i, snapshot[i].bounds);
                         }
                     }
-                    let slots = SpeciesSlots::new(&snapshot);
+                    slots.rebuild(&snapshot);
                     for with_grid in [true, false] {
                         let mut view = w.clone();
                         view.others = &snapshot;
