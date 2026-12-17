@@ -727,6 +727,41 @@ impl Game<'_> {
         )
     }
 
+    /// Start a native geometry view, including empty/title views, so cache slots stay bounded.
+    pub(super) fn begin_native_text_view(&self) {
+        self.native_text_layouts.borrow_mut().begin_frame(&self.gui.atlas);
+    }
+
+    pub(super) fn end_native_text_view(&self) {
+        self.native_text_layouts.borrow_mut().end_frame();
+    }
+
+    /// Native world text shares the styled glyph cache's font/atlas invalidation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn native_name_tag_quads(
+        &self,
+        o: glam::DVec3,
+        lines: &[(Text, f64)],
+        text_alpha: u32,
+        background: bool,
+        unit: f32,
+        out: &mut Vec<Vertex>,
+    ) -> Vec<horizon_client::font::Patch> {
+        let mut layouts = self.native_text_layouts.borrow_mut();
+        self.styled_name_tag_quads(
+            o,
+            lines,
+            text_alpha,
+            background,
+            0,
+            0,
+            unit,
+            out,
+            Marks::default(),
+            Some(&mut layouts),
+        )
+    }
+
     /// [`Self::name_tag_quads`], with Horizon's marks on the last line (the name): the Horizon
     /// player's mark before the text, a name tag style's badge after it and its line under the
     /// background.
