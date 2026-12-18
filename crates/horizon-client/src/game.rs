@@ -5616,6 +5616,7 @@ impl Game<'_> {
             self.screen
         };
         let drawn = !dialog && self.draw_screen_with_pre_hook(batch);
+        layers.lap("hud_screen_pre_hook");
         match screen {
             _ if !drawn => {}
             Screen::Paused if self.pause_menu => self.draw_pause_menu(batch),
@@ -5675,6 +5676,7 @@ impl Game<'_> {
             Screen::Chat => self.draw_chat_screen(batch),
             Screen::Playing | Screen::Options | Screen::Win => {}
         }
+        layers.lap("hud_screen_contents");
         glyph_scratch.clear();
         self.hud_glyph_scratch = glyph_scratch;
         // An ordinary screen's Post follows its tooltips. Gameplay editors
@@ -5682,6 +5684,7 @@ impl Game<'_> {
         if !dialog {
             self.draw_screen_with_post_hook(batch);
         }
+        layers.lap("hud_screen_post_hook");
         layers.lap("hud_screen");
         self.draw_saving_indicator(batch);
         self.draw_every_toast(batch, !show_hud);
