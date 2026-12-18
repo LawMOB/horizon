@@ -116,7 +116,9 @@ impl Game<'_> {
         };
         let is_local = r.session.address == "local";
         let mut events = std::mem::take(&mut r.backlog);
-        r.receive_credited_backlog(&mut events);
+        horizon_client::spans::time("pr_ingress_receive", || {
+            r.receive_credited_backlog(&mut events);
+        });
         let cutoff = match gate.map(|gate| prepare_export_ingress(&mut events, gate)) {
             Some(Ok(cutoff)) => cutoff,
             Some(Err(())) => {
@@ -409,7 +411,9 @@ impl Game<'_> {
                     return Ok(());
                 }
                 Event::RawPayload(mut incoming) => {
-                    if !self.receive_client_payload(&mut incoming)? {
+                    if !horizon_client::spans::time("pr_payload_apply", || {
+                        self.receive_client_payload(&mut incoming)
+                    })? {
                         // A bundled payload's main root can defer (a busy guest).
                         // It stays at the head, so the rest of the group follows
                         // it in order once the root commits.
@@ -425,7 +429,9 @@ impl Game<'_> {
                         self.remote_perf_reply(&p.data)
                     }
                     packet => {
-                        if let Err(error) = self.handle_packet(packet) {
+                        if let Err(error) = horizon_client::spans::time("pr_packet_apply", || {
+                            self.handle_packet(packet)
+                        }) {
                             return self.packet_error(&error.to_string());
                         }
                     }
