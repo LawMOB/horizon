@@ -1838,11 +1838,17 @@ fn fully_fogged_chunk_opaque_keeps_original_pixels_and_partial_fog() {
         (20.0, 1.0, 0.0, 0, 0, false),
         (20.0, 0.75, 1.0, 0, 0, false),
         (20.0, 0.0, 1.0, 0, 0, false),
+        (0.0, 1.0, 1.0, 0, 0, true),
+        (11.99, 1.0, 0.35, 0, 0, true),
+        (12.0, 1.0, 1.0, 0, 0, true),
+        (20.0, 1.0, 0.0, 0, 0, true),
+        (20.0, 0.75, 1.0, 0, 0, true),
+        (20.0, 1.0, 1.0, 0, 1, true),
         (20.0, 1.0, 1.0, 7, 0, true),
         (20.0, 1.0, 0.35, 7, 1, true),
         (20.0, 1.0, 1.0, 0, 1, false),
     ] {
-        for written in [false, true] {
+        for (written, debug) in [(false, false), (true, false), (true, true)] {
             for linear in [false, true] {
                 let globals = super::super::Globals {
                     misc: [distance, visibility, 0.0, 0.75],
@@ -1850,7 +1856,7 @@ fn fully_fogged_chunk_opaque_keeps_original_pixels_and_partial_fog() {
                     fog: [2.0, 12.0, 4.0, 18.0],
                     fog_color: [0.2, 0.3, 0.4, fog_alpha],
                     hdr_light: [0.0, 0.0, 1.0, 1.0],
-                    hdr_settings: [5.0, 0.0, 1.0, 0.0],
+                    hdr_settings: [5.0, 0.0, 1.0, f32::from(u8::from(debug))],
                     ..bytemuck::Zeroable::zeroed()
                 };
                 let mut draw = Draw::new(&device, &queue, true, &globals, 127);
@@ -1866,7 +1872,7 @@ fn fully_fogged_chunk_opaque_keeps_original_pixels_and_partial_fog() {
                     assert_eq!(
                         draw.render(written, entry, tier, overlay, background),
                         expected,
-                        "{entry}, distance {distance}, fog {fog_alpha}, visibility {visibility}, HDR {written}, lighting {lighting}, overlay {overlay}, linear {linear}"
+                        "{entry}, distance {distance}, fog {fog_alpha}, visibility {visibility}, HDR {written}, debug {debug}, lighting {lighting}, overlay {overlay}, linear {linear}"
                     );
                 }
                 if !lighting && overlay == 0 {
