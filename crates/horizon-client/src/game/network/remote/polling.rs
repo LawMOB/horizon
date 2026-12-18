@@ -97,12 +97,14 @@ impl Game<'_> {
     /// already waited `BACKLOG_LIMIT`. A chunk packet still decoding holds
     /// back what follows it.
     pub(super) fn poll_remote_body(&mut self) -> Result<()> {
-        let polled = self.poll_remote_events();
+        let polled = horizon_client::spans::time("pr_remote_events", || {
+            self.poll_remote_events()
+        });
         // The block events and block changes of a piston clock start and end
         // thousands of moves at once: the collision view and the renderer
         // take them all in one sync, before the tick or frame reads them.
         if std::mem::take(&mut self.moving_pistons_stale) {
-            self.sync_moving_pistons();
+            horizon_client::spans::time("pr_moving_pistons", || self.sync_moving_pistons());
         }
         polled
     }
