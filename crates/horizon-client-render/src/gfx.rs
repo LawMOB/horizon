@@ -9150,7 +9150,9 @@ impl Renderer {
             && surface_frame.is_some()
             && self.config.present_mode == wgpu::PresentMode::Fifo;
         let timers_collected = if ios_fifo && let Some(timer) = &mut self.gpu_timer {
-            timer.collect(&self.device, &mut self.gpu_times);
+            crate::spans::time("gpu_collect_after_acquire", || {
+                timer.collect(&self.device, &mut self.gpu_times);
+            });
             true
         } else {
             false
@@ -11855,6 +11857,18 @@ impl Renderer {
         } else {
             "World after culling"
         };
+        let profile_world_detail =
+            profile_world && self.pass_detail && self.visbuf.is_none();
+        let profile_sky = profile_world_detail && sky_visible && (frame.skybox || frame.end_sky);
+        let first_world_pass = if profile_sky && !defer_sky {
+            "World sky"
+        } else if profile_world_detail {
+            "World terrain phase 1"
+        } else if profile_world {
+            "World terrain + sky"
+        } else {
+            "World"
+        };
         let pack_frame = |pass: &mut wgpu::RenderPass<'_>| {
             if let Some(m) = material {
                 m.bind(pass);
@@ -11934,7 +11948,7 @@ impl Renderer {
             let first_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Horizon world"),
                 timestamp_writes: self.own_timing.as_mut().and_then(|timer| {
-                    timer.writes(if profile_world { "World terrain + sky" } else { "World" })
+                    timer.writes(first_world_pass)
                 }),
                 color_attachments: &attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -11959,6 +11973,26 @@ impl Renderer {
                 world_pixels,
                 "before translucent",
             );
+            // Extra attachment boundaries are limited to sampled diagnostic frames.
+            macro_rules! world_segment {
+                ($name:literal) => {
+                    world_segment!($name, true)
+                };
+                ($name:literal, $store:expr $(,)?) => {{
+                    drop(pass);
+                    pass = world_pass_after_culling(
+                        &mut encoder,
+                        world_view,
+                        world_depth,
+                        $store,
+                        self.own_timing.as_mut(),
+                        $name,
+                        world_pixels,
+                    );
+                    pass.set_bind_group(0, &self.group, &[]);
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                }};
+            }
             pass.set_bind_group(0, &self.group, &[]);
             pack_frame(&mut pass);
             if !defer_sky && (frame.title || (sky_visible && (frame.skybox || frame.end_sky))) {
@@ -12076,6 +12110,9 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            if profile_sky && !defer_sky && !vis_frame {
+                world_segment!("World terrain phase 1", true);
             }
             let terrain_pass =
                 |encoder: &mut wgpu::CommandEncoder, surface: &wgpu::TextureView, clear: bool| {
@@ -12632,6 +12669,9 @@ impl Renderer {
                 pass = plain_pass(&mut encoder);
             }
             if defer_sky {
+                if profile_sky {
+                    world_segment!("World sky", true);
+                }
                 pass.stage(self.own_timing.as_mut(), "sky");
                 pass.set_bind_group(0, &self.group, &[]);
                 if frame.skybox {
@@ -12692,25 +12732,6 @@ impl Renderer {
             // are Horizon's own pipeline throughout, which writes the colour alone.
             let entity_surface = entity_stage.and_then(|e| e.surface);
             let prepared = !self.prepared_draws.is_empty();
-            macro_rules! world_segment {
-                ($name:literal) => {
-                    world_segment!($name, true)
-                };
-                ($name:literal, $store:expr) => {{
-                    drop(pass);
-                    pass = world_pass_after_culling(
-                        &mut encoder,
-                        world_view,
-                        world_depth,
-                        $store,
-                        self.own_timing.as_mut(),
-                        $name,
-                        world_pixels,
-                    );
-                    pass.set_bind_group(0, &self.group, &[]);
-                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                }};
-            }
             if profile_world {
                 world_segment!("World entities");
             }
@@ -13341,7 +13362,11 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
             }
             if profile_world {
-                world_segment!("World overlays", final_depth);
+                if profile_world_detail {
+                    world_segment!("World overlays text and block effects", true);
+                } else {
+                    world_segment!("World overlays", final_depth);
+                }
             }
             // Native world text is an ordinary depth-tested overlay, after
             // particles (also after the OIT composite) and before the hand.
@@ -13401,6 +13426,9 @@ impl Renderer {
                     0..1,
                 );
             }
+            if profile_world_detail {
+                world_segment!("World overlays clouds and weather", true);
+            }
             if cloud_quads > 0 && !pack_draws_clouds && !oit_on {
                 pass.stage(self.own_timing.as_mut(), "clouds");
                 pass.set_pipeline(&self.cloud_pipeline);
@@ -13429,6 +13457,12 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            if profile_world_detail {
+                world_segment!(
+                    "World overlays border, see-through and mod primitives",
+                    hand_in_world || final_depth,
+                );
             }
             // LevelRenderer: the world border after translucent terrain and weather.
             if let Some(b) = frame.border.as_ref().filter(|_| !frame.title && !oit_on) {
@@ -13468,6 +13502,9 @@ impl Renderer {
                 );
             }
             if hand_in_world {
+                if profile_world_detail {
+                    world_segment!("World hand", final_depth);
+                }
                 pass.stage(self.own_timing.as_mut(), "hand");
                 pass.set_pipeline(&self.depth_reset);
                 pass.set_bind_group(0, &self.group, &[]);
