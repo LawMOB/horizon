@@ -9057,7 +9057,11 @@ impl Renderer {
             (views, projection, view, self.occlusion.generation())
         });
         // Waits for the submit thread since the last frame's present (this frame's uploads).
-        let queued = self.queue.take_waited();
+        let queued = if cfg!(target_os = "ios") {
+            crate::spans::time("ios_queue_wait_before_acquire", || self.queue.take_waited())
+        } else {
+            self.queue.take_waited()
+        };
         let acquire = Instant::now();
         // Its frames and world target are made here, before the frame is drawn: without the room
         // for them (#13624) frame generation is off until the surface is configured again.
@@ -9101,7 +9105,11 @@ impl Renderer {
         };
         self.last_wait = landed + queued + acquire.elapsed();
         // Inside the acquire's time already.
-        self.queue.take_waited();
+        if cfg!(target_os = "ios") {
+            crate::spans::time("ios_queue_wait_after_acquire", || self.queue.take_waited());
+        } else {
+            self.queue.take_waited();
+        }
         let (surface_frame, reconfigure) = match acquired {
             None => (None, false),
             Some(wgpu::CurrentSurfaceTexture::Success(f)) => (Some(f), false),
@@ -14093,7 +14101,11 @@ impl Renderer {
                     self.handed_off = true;
                     self.handed_patches.clone_from(&frame.hud.patches);
                     // The frame's waits for the previous one on the submit thread.
-                    self.last_wait += self.queue.take_waited();
+                    self.last_wait += if cfg!(target_os = "ios") {
+                        crate::spans::time("ios_queue_wait_handoff", || self.queue.take_waited())
+                    } else {
+                        self.queue.take_waited()
+                    };
                     self.last_encode = started.elapsed().saturating_sub(self.last_wait);
                     self.restore_drawn_world(world);
                     // no face was drawn in this frame (`has_drawn`): reads those drawn before
@@ -14147,7 +14159,11 @@ impl Renderer {
         if direct_ios_present
             && let Some(drawable) = surface_frame.take()
         {
-            self.last_wait += self.queue.take_waited();
+            self.last_wait += if cfg!(target_os = "ios") {
+                crate::spans::time("ios_queue_wait_before_present", || self.queue.take_waited())
+            } else {
+                self.queue.take_waited()
+            };
             let present = Instant::now();
             // UIKit's pre_present_notify is empty. Present directly after submit,
             // before polling readbacks or running any completion callbacks.
@@ -14155,7 +14171,11 @@ impl Renderer {
             #[cfg(target_os = "ios")]
             self.record_ios_touch(touch);
             self.last_wait += present.elapsed();
-            self.queue.take_waited();
+            if cfg!(target_os = "ios") {
+                crate::spans::time("ios_queue_wait_after_present", || self.queue.take_waited());
+            } else {
+                self.queue.take_waited();
+            }
         }
         if exporting && export_result.is_ok() {
             export_result = self
@@ -14245,7 +14265,11 @@ impl Renderer {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
         // The frame's own waits for the submit thread (its queue writes and passes).
-        self.last_wait += self.queue.take_waited();
+        self.last_wait += if cfg!(target_os = "ios") {
+            crate::spans::time("ios_queue_wait_before_present", || self.queue.take_waited())
+        } else {
+            self.queue.take_waited()
+        };
         let present = Instant::now();
         if let Some(surface_frame) = surface_frame {
             // On Wayland this ties RedrawRequested to the compositor's frame
@@ -14281,7 +14305,11 @@ impl Renderer {
         }
         self.last_wait += present.elapsed();
         // Inside the present's time already.
-        self.queue.take_waited();
+        if cfg!(target_os = "ios") {
+            crate::spans::time("ios_queue_wait_after_present", || self.queue.take_waited());
+        } else {
+            self.queue.take_waited();
+        }
         self.last_encode = started.elapsed().saturating_sub(self.last_wait);
         let _ = self.started;
         self.restore_drawn_world(world);
