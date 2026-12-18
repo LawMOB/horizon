@@ -909,9 +909,10 @@ struct TerrainMsaa {
 fn opaque_color(in: TerrainOut) -> vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
-    // HDR marks and emissive overlays keep their original path. No discard is introduced:
+    // Non-emitting HDR terrain also finishes with an unmarked fog color.
+    // Emission and emissive overlays keep their original path. No discard is introduced:
     // Metal's opaque pass can still use hidden-surface removal.
-    if !HDR_LIGHTING && in.emissive_layer == 0xffffffffu
+    if (!HDR_LIGHTING || in.emission == 0u) && in.emissive_layer == 0xffffffffu
         && fully_fogged(in.spherical, in.cylindrical) {
         return solid_light(vec4(globals.fog_color.rgb, 1.0));
     }
