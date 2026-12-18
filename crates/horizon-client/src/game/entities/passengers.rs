@@ -138,46 +138,49 @@ impl Game<'_> {
                 m.extra.boarding_cooldown -= 1;
             }
         }
-        let boats: std::collections::HashSet<u32> = self.boats.iter().map(|b| b.id).collect();
-        let carts: std::collections::HashSet<u32> = self.carts.iter().map(|c| c.id).collect();
-        let cushions: std::collections::HashSet<u32> = self.cushions.iter().map(|c| c.id).collect();
-        let tnts: std::collections::HashSet<u32> = self
-            .tnts
-            .iter()
-            .map(|t| t.id)
-            .filter(|&id| id != 0)
-            .collect();
-        let index: HashMap<u32, usize> = self
-            .mobs
-            .iter()
-            .enumerate()
-            .map(|(i, m)| (m.id, i))
-            .collect();
         let mut riding: HashMap<u32, (i64, u32)> = HashMap::new();
-        for i in 0..self.mobs.len() {
-            let Some(v) = self.mobs[i].extra.mount else {
-                continue;
-            };
-            // Not a text display: a server's display mounts come through
-            // `remote_set_passengers`, which seats them in `position_riders`.
-            let valid = !self.mobs[i].removed
-                && (boats.contains(&v)
-                    || carts.contains(&v)
-                    || tnts.contains(&v)
-                    || cushions.contains(&v)
-                    || self.seat(v).is_some()
-                    || self.passenger_present(v)
-                    || index.get(&v).is_some_and(|&j| !self.mobs[j].removed));
-            if valid {
-                let place = (self.mobs[i].extra.vehicle_order, self.mobs[i].id);
-                riding
-                    .entry(v)
-                    .and_modify(|first| *first = (*first).min(place))
-                    .or_insert(place);
-            } else {
-                let m = &mut self.mobs[i];
-                m.extra.mount = None;
-                m.extra.passenger = false;
+        // Most ticks have no mounted mobs, so no vehicle lookup is needed.
+        if self.mobs.iter().any(|m| m.extra.mount.is_some()) {
+            let boats: std::collections::HashSet<u32> = self.boats.iter().map(|b| b.id).collect();
+            let carts: std::collections::HashSet<u32> = self.carts.iter().map(|c| c.id).collect();
+            let cushions: std::collections::HashSet<u32> = self.cushions.iter().map(|c| c.id).collect();
+            let tnts: std::collections::HashSet<u32> = self
+                .tnts
+                .iter()
+                .map(|t| t.id)
+                .filter(|&id| id != 0)
+                .collect();
+            let index: HashMap<u32, usize> = self
+                .mobs
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.id, i))
+                .collect();
+            for i in 0..self.mobs.len() {
+                let Some(v) = self.mobs[i].extra.mount else {
+                    continue;
+                };
+                // Not a text display: a server's display mounts come through
+                // `remote_set_passengers`, which seats them in `position_riders`.
+                let valid = !self.mobs[i].removed
+                    && (boats.contains(&v)
+                        || carts.contains(&v)
+                        || tnts.contains(&v)
+                        || cushions.contains(&v)
+                        || self.seat(v).is_some()
+                        || self.passenger_present(v)
+                        || index.get(&v).is_some_and(|&j| !self.mobs[j].removed));
+                if valid {
+                    let place = (self.mobs[i].extra.vehicle_order, self.mobs[i].id);
+                    riding
+                        .entry(v)
+                        .and_modify(|first| *first = (*first).min(place))
+                        .or_insert(place);
+                } else {
+                    let m = &mut self.mobs[i];
+                    m.extra.mount = None;
+                    m.extra.passenger = false;
+                }
             }
         }
         for m in &mut self.mobs {
@@ -723,6 +726,21 @@ mod off_level_tests {
                     Some(173),
                     "retained={retained}"
                 );
+                if !retained {
+                    for mob in &mut game.mobs {
+                        mob.extra.mount = None;
+                        mob.extra.boarding_cooldown = 2;
+                        mob.ai.body.mob_passenger = true;
+                    }
+                    game.sync_riders();
+                    for mob in &game.mobs {
+                        assert_eq!(mob.extra.rider, None);
+                        assert_eq!(mob.extra.boarding_cooldown, 1);
+                        assert!(!mob.ai.body.mob_passenger);
+                    }
+                    game.sync_riders();
+                    assert!(game.mobs.iter().all(|mob| mob.extra.boarding_cooldown == 0));
+                }
             });
         }
     }
