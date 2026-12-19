@@ -50,30 +50,18 @@ impl Game<'_> {
 
     /// Allow the input method only while a text box has focus.
     pub(super) fn sync_ime(&mut self) {
-        if cfg!(target_os = "ios") && !self.focused {
-            return;
-        }
         horizon_client::screen_keyboard::watch();
-        #[cfg(target_os = "ios")]
-        let restore = std::mem::take(&mut self.ios_restore_ime);
-        #[cfg(not(target_os = "ios"))]
-        let restore = false;
         let want = self.text_field_focused();
-        if (restore || want != self.ime_allowed)
+        if want != self.ime_allowed
             && let Some(window) = &self.window
         {
             #[cfg(target_os = "ios")]
-            let _keyboard = horizon_client::spans::guard(if restore && want == self.ime_allowed {
-                "ios_keyboard_restore"
-            } else if want {
+            let _keyboard = horizon_client::spans::guard(if want {
                 "ios_keyboard_show"
             } else {
                 "ios_keyboard_hide"
             });
             window.set_ime_allowed(want);
-            if want == self.ime_allowed {
-                return;
-            }
             self.ime_allowed = want;
             // The field lost the focus (or a new one took it): the composition
             // and the candidate window's place belong to the old one.
