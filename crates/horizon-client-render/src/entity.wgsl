@@ -186,11 +186,12 @@ struct ModelOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) fog_distance: vec2<f32>,
-    @location(3) @interpolate(flat) overlay_color: vec4<f32>,
-    @location(4) back_color: vec4<f32>,
-    @location(5) light_color: vec4<f32>,
-    // Bit 0: back-face culling; bits 8..15: HDR emission tier.
-    @location(6) @interpolate(flat) flags: u32,
+    // Cardinal lighting changes only RGB. Both sides share color.a.
+    @location(3) back_rgb: vec3<f32>,
+    @location(4) light_color: vec4<f32>,
+    // Bit 0 culls back faces. Bits 1..5 hold the model overlay (0, 1, 5,
+    // 16..31), bits 8..15 the HDR emission tier. No separate overlay varying.
+    @location(5) @interpolate(flat) flags: u32,
 }
 @vertex fn vs_entity_model(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>,
@@ -201,20 +202,21 @@ struct ModelOut {
     out.uv = entity.uv;
     out.color = entity.color;
     out.fog_distance = entity.fog_distance;
-    out.overlay_color = overlay_texel(overlay & 0xffffu);
-    out.back_color = entity.back_color;
+    out.back_rgb = entity.back_color.rgb;
     out.light_color = entity.light_color;
-    out.flags = entity.cull | (((overlay >> 16u) & 0xffu) << 8u);
+    out.flags = entity.cull | ((overlay & 31u) << 1u) | ((overlay >> 8u) & 0xff00u);
     return out;
 }
 @fragment fn fs_entity_model(in: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (in.flags & 1u) != 0u && !front { discard; }
     let texel = textureSampleLevel(atlas, atlas_sampler, in.uv, 0.0);
-    let tint = select(in.back_color, in.color, front);
-    var color = texel * tint;
-    if color.a < 0.1 { discard; }
-    if in.overlay_color.a != 1.0 {
-        color = vec4(mix(in.overlay_color.rgb, color.rgb, in.overlay_color.a), color.a);
+    let alpha = texel.a * in.color.a;
+    if alpha < 0.1 { discard; }
+    var color = vec4(texel.rgb * select(in.back_rgb, in.color.rgb, front), alpha);
+    let overlay = (in.flags >> 1u) & 31u;
+    if overlay != 0u {
+        let layer = overlay_texel(overlay);
+        color = vec4(mix(layer.rgb, color.rgb, layer.a), color.a);
     }
     color *= in.light_color;
     var fogged = 0.0;
