@@ -762,30 +762,23 @@ fn emissive_overlay_layer(sprite_layer: u32, count: u32) -> u32 {
 }
 fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
-    var out = lit_vertex(position, uv, layer, color, light, origin, w);
-    out.emissive_layer = emissive_overlay_layer(layer & 0x7fffu, globals.emissive_count.x);
-    out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
-    return out;
-}
-fn lit_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
-    light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
     var out: TerrainOut;
     out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), w);
     out.local = position;
     out.uv = uv;
     out.layer = layer;
+    out.emissive_layer = emissive_overlay_layer(layer & 0x7fffu, globals.emissive_count.x);
     let block = max(f32(light.y), dynamic_block_light(pos));
     out.color = vec4(color.rgb, 1.0) * sample_lightmap(f32(light.x) / 16.0, block / 16.0);
     if globals.colored_count.x > 0u {
         out.color = vec4(min(out.color.rgb + color.rgb * native_colored_light(pos), vec3(1.0)), out.color.a);
     }
+    out.emission = 7u - (u32(round(color.a * 255.0)) & 7u);
     out.height = pos.y;
-    if any(globals.fog.xz != vec2(1e9)) {
-        let eye = pos - globals.view_origin.xyz;
-        out.spherical = length(eye);
-        out.cylindrical = max(length(eye.xz), abs(eye.y));
-    }
+    let eye = pos - globals.view_origin.xyz;
+    out.spherical = length(eye);
+    out.cylindrical = max(length(eye.xz), abs(eye.y));
     out.fade = fade_code(w);
     const CHUNK_FULLY_VISIBLE_RANGE: f32 = 16.0;
     let vis = instance_visibility(w);
@@ -803,64 +796,9 @@ fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
     return (d - start) / (end - start);
 }
 fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
-    if spherical <= globals.fog.x && cylindrical <= globals.fog.z { return color; }
     let f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
                 linear_fog(cylindrical, globals.fog.z, globals.fog.w));
     return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
-}
-// Beyond opaque distance/environment fog, a regular chunk still writes depth but its
-// texture and vertex tint cannot affect the picture. Partial fog must keep the full path.
-fn fully_fogged(spherical: f32, cylindrical: f32) -> bool {
-    return globals.fog_color.a == 1.0
-        && ((spherical > globals.fog.x && spherical >= globals.fog.y)
-            || (cylindrical > globals.fog.z && cylindrical >= globals.fog.w));
-}
-
-// Flat iOS terrain with the vanilla lightmap, no HDR or emissive overlay and no
-// dithering. Lightmap alpha is one, so cutouts can carry visibility in its place.
-// Keep opaque and cutout entry points separate for Metal's hidden surface removal.
-struct BasicWire {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) tint_visibility: vec4<f32>,
-    @location(1) uv_fog: vec4<f32>,
-    @location(2) @interpolate(flat) layer: u32,
-}
-fn to_basic_wire(out: TerrainOut) -> BasicWire {
-    return BasicWire(out.clip, vec4(out.color.rgb, out.visibility),
-        vec4(out.uv, out.spherical, out.cylindrical), out.layer);
-}
-fn basic_corner(vertex: u32, opaque: bool) -> BasicWire {
-    let s = section_corner(vertex);
-    let origin = slot_origins[block_slots[s.slot >> 6u]];
-    if opaque_quad(corner_layer(s.c), origin.w) != opaque { return to_basic_wire(left_out()); }
-    let i = corner_inputs(s.c);
-    return to_basic_wire(lit_vertex(i.position, terrain_uv(i.uv, origin.w), i.layer, i.color,
-        i.light, origin.xyz, origin.w));
-}
-@vertex fn vs_basic_opaque(@builtin(vertex_index) vertex: u32) -> BasicWire {
-    return basic_corner(vertex, true);
-}
-@vertex fn vs_basic_cutout(@builtin(vertex_index) vertex: u32) -> BasicWire {
-    return basic_corner(vertex, false);
-}
-fn basic_finish(wire: BasicWire, texel: vec4<f32>) -> vec4<f32> {
-    let rgb = mix(globals.fog_color.rgb, texel.rgb * wire.tint_visibility.rgb, wire.tint_visibility.w);
-    return solid_light(apply_fog(vec4(rgb, 1.0), wire.uv_fog.z, wire.uv_fog.w));
-}
-@fragment fn fs_basic_opaque(wire: BasicWire) -> @location(0) vec4<f32> {
-    // Evaluate gradients before the non-uniform branch; the remaining sample is explicit.
-    let du = dpdx(wire.uv_fog.xy);
-    let dv = dpdy(wire.uv_fog.xy);
-    if fully_fogged(wire.uv_fog.z, wire.uv_fog.w) {
-        return solid_light(vec4(globals.fog_color.rgb, 1.0));
-    }
-    return basic_finish(wire, sprite_at(wire.uv_fog.xy, wire.layer & 0x7fffu, du, dv));
-}
-@fragment fn fs_basic_cutout(wire: BasicWire) -> @location(0) vec4<f32> {
-    let texel = sprite(wire.uv_fog.xy, wire.layer & 0x7fffu);
-    let coverage = mix(globals.fog_color.a * texel.a, texel.a, wire.tint_visibility.w);
-    if coverage < 0.5 && (wire.layer & 0x8000u) == 0u { discard; }
-    return basic_finish(wire, texel);
 }
 @fragment fn fs_cutout_still(wire: CutoutWire) -> @location(0) vec4<f32> {
     let in = from_cutout_wire(wire);
@@ -909,13 +847,6 @@ struct TerrainMsaa {
 fn opaque_color(in: TerrainOut) -> vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
-    // Non-emitting HDR terrain also finishes with an unmarked fog color.
-    // Emission and emissive overlays keep their original path. No discard is introduced:
-    // Metal's opaque pass can still use hidden-surface removal.
-    if (!HDR_LIGHTING || in.emission == 0u) && in.emissive_layer == 0xffffffffu
-        && fully_fogged(in.spherical, in.cylindrical) {
-        return solid_light(vec4(globals.fog_color.rgb, 1.0));
-    }
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
     return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
@@ -981,13 +912,8 @@ fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<
     var emissive = 1.0;
     var lit = color.rgb;
     // The same fog factor fades both the HDR mark and the final surface colour.
-    var fogged = 0.0;
-    if in.spherical > globals.fog.x || in.cylindrical > globals.fog.z {
-        fogged = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
-            linear_fog(in.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
-    } else if !HDR_LIGHTING && in.emissive_layer == 0xffffffffu {
-        return vec4(color.rgb, 1.0);
-    }
+    let fogged = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
+        linear_fog(in.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
     if HDR_LIGHTING && HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 && in.emission > 0u {
         let whole = in.emission > 4u;
         let tier = select(in.emission, in.emission - 4u, whole);
