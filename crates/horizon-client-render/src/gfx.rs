@@ -1762,12 +1762,6 @@ pub struct Renderer {
     /// The successful Fifo window acquire that paces this iOS frame; consumed by the FPS limiter.
     #[cfg(target_os = "ios")]
     pub acquired_at: Option<Instant>,
-    #[cfg(target_os = "ios")]
-    ios_pacing: output_apply::IosPacing,
-    #[cfg(target_os = "ios")]
-    pub ios_touch_received: Option<Instant>,
-    #[cfg(target_os = "ios")]
-    ios_touch_timings: [output_apply::TouchTimings; 2],
     /// CPU time of the last `render`, waits excluded.
     pub last_encode: std::time::Duration,
     /// What this renderer's display last reported (`DisplayWatch`), its own: another
@@ -5199,12 +5193,6 @@ impl Renderer {
             last_wait: std::time::Duration::ZERO,
             #[cfg(target_os = "ios")]
             acquired_at: None,
-            #[cfg(target_os = "ios")]
-            ios_pacing: output_apply::IosPacing::default(),
-            #[cfg(target_os = "ios")]
-            ios_touch_received: None,
-            #[cfg(target_os = "ios")]
-            ios_touch_timings: Default::default(),
             last_encode: std::time::Duration::ZERO,
             window,
             ray_scene: rt::scene::RayScene::forced(&device, settings.ray_tracing),
@@ -5925,11 +5913,6 @@ impl Renderer {
             _ => wgpu::PresentMode::Fifo,
         };
         if self.config.present_mode != mode && self.surface.is_some() {
-            #[cfg(target_os = "ios")]
-            {
-                self.ios_pacing = output_apply::IosPacing::default();
-                self.config.desired_maximum_frame_latency = output_apply::frame_latency(mode);
-            }
             self.config.present_mode = mode;
             self.configure_surface();
         }
@@ -7234,14 +7217,7 @@ impl Renderer {
     ) -> std::result::Result<(), String> {
         // Every configuration goes through here, so the frames ahead always follow the mode.
         let config = &wgpu::SurfaceConfiguration {
-            desired_maximum_frame_latency: if cfg!(target_os = "ios")
-                && config.present_mode == wgpu::PresentMode::Fifo
-                && config.desired_maximum_frame_latency == 1
-            {
-                1
-            } else {
-                output_apply::frame_latency(config.present_mode)
-            },
+            desired_maximum_frame_latency: output_apply::frame_latency(config.present_mode),
             ..config.clone()
         };
         let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -8653,11 +8629,6 @@ impl Renderer {
         #[cfg(target_os = "ios")]
         if !matches!(rendered, Ok(true)) {
             self.acquired_at = None;
-            self.ios_pacing.pause();
-        }
-        #[cfg(target_os = "ios")]
-        {
-            self.ios_touch_received = None;
         }
         // As `render` answers the game below: a scaled screenshot's frame never reached the window.
         let refusal = self.refusal.take();
@@ -8794,36 +8765,6 @@ impl Renderer {
         self.world_post.scale = scale;
         drawn
     }
-    /// Collect the CPU's primary list in the renderer's scratch space. A failed
-    /// acquire can keep the allocation, but never reuses the list next frame.
-    fn walk_primary(&mut self, frame: &Frame, frusta: Frusta, gpu_frame: bool) {
-        let reachable = &self.occlusion;
-        let cutout = &self.lod_cutout;
-        let culling = !frame.title && frame.cave_culling;
-        // Sections fading out beyond the render distance stay until the fade ends.
-        self.lod_leaving_scratch.clear();
-        self.lod_leaving_scratch
-            .extend(self.lod_leaving.iter().map(|&((x, _, z), _)| (x, z)));
-        let leaving = &self.lod_leaving_scratch;
-        self.visible.clear();
-        crate::spans::time("visibility", || {
-            // GPU culling draws the near whole sections with records. Only
-            // translucent, fading or unrecorded ones need listing there.
-            self.sections.walk(
-                frame.camera,
-                (frame.detail_distance / 16.0) as i32,
-                &frusta,
-                |k| !culling || reachable.contains(k),
-                |x, z| {
-                    (!cutout.is_empty() && cutout.contains(&(x, z)))
-                        || (!leaving.is_empty() && leaving.contains(&(x, z)))
-                },
-                gpu_frame,
-                &mut self.visible,
-            )
-        });
-    }
-
     /// `checks`: the error scopes of a scaled screenshot's frame, checked before its PNG is written.
     /// `output`: what this frame is drawn for, the window's output or a screenshot's.
     fn draw_frame(
@@ -9034,34 +8975,8 @@ impl Renderer {
         } else {
             self.frame_gen.stop();
         }
-        // Use part of the FIFO wait budget for CPU work before taking a Metal
-        // drawable. No GPU commands, timestamp slots or uploads are consumed here.
-        let early_walk = (cfg!(target_os = "ios")
-            && self.surface.is_some()
-            && self.config.present_mode == wgpu::PresentMode::Fifo
-            && !fg
-            && !frame.gui_only
-            && !frame.title
-            && self.frame_export.is_none()
-            && self.screenshot.is_none()
-            && self.gpu_culling.is_none()
-            && self.shader_pack_kind().is_none())
-        .then(|| {
-            let _span = crate::spans::guard("ios_before_acquire");
-            let views = self.views(frame);
-            let projection = views.cull().view_proj(frame.bob * frame.spin);
-            let view = Frustum {
-                planes: frustum(projection),
-            };
-            self.walk_primary(frame, Frusta(view, None), false);
-            (views, projection, view, self.occlusion.generation())
-        });
         // Waits for the submit thread since the last frame's present (this frame's uploads).
-        let queued = if cfg!(target_os = "ios") {
-            crate::spans::time("ios_queue_wait_before_acquire", || self.queue.take_waited())
-        } else {
-            self.queue.take_waited()
-        };
+        let queued = self.queue.take_waited();
         let acquire = Instant::now();
         // Its frames and world target are made here, before the frame is drawn: without the room
         // for them (#13624) frame generation is off until the surface is configured again.
@@ -9105,11 +9020,7 @@ impl Renderer {
         };
         self.last_wait = landed + queued + acquire.elapsed();
         // Inside the acquire's time already.
-        if cfg!(target_os = "ios") {
-            crate::spans::time("ios_queue_wait_after_acquire", || self.queue.take_waited());
-        } else {
-            self.queue.take_waited();
-        }
+        self.queue.take_waited();
         let (surface_frame, reconfigure) = match acquired {
             None => (None, false),
             Some(wgpu::CurrentSurfaceTexture::Success(f)) => (Some(f), false),
@@ -9158,9 +9069,7 @@ impl Renderer {
             && surface_frame.is_some()
             && self.config.present_mode == wgpu::PresentMode::Fifo;
         let timers_collected = if ios_fifo && let Some(timer) = &mut self.gpu_timer {
-            crate::spans::time("gpu_collect_after_acquire", || {
-                timer.collect(&self.device, &mut self.gpu_times);
-            });
+            timer.collect(&self.device, &mut self.gpu_times);
             true
         } else {
             false
@@ -9310,7 +9219,7 @@ impl Renderer {
             frame.block_flicker,
             frame.boss_darken,
         );
-        let views = early_walk.map_or_else(|| self.views(frame), |early| early.0);
+        let views = self.views(frame);
         let pose = frame.bob * frame.spin;
         let view_proj = views.primary().view_proj(pose);
         laps.lap("r_acquire");
@@ -9571,14 +9480,9 @@ impl Renderer {
                 pack_surface,
             );
         // Frustum culling and camera-relative origins.
-        let (cull_proj, view) = if let Some((_, projection, view, _)) = early_walk {
-            (projection, view)
-        } else {
-            let projection = views.cull().view_proj(pose);
-            let view = Frustum {
-                planes: frustum(projection),
-            };
-            (projection, view)
+        let cull_proj = views.cull().view_proj(pose);
+        let view = Frustum {
+            planes: frustum(cull_proj),
         };
         let camera = frame.camera;
         let camera_section = camera_section(camera, self.layout.min_y());
@@ -9716,14 +9620,33 @@ impl Renderer {
             }
         }
         self.gpu_frame = gpu_frame;
-        // An occlusion search can finish while nextDrawable blocks. After the
-        // normal update above, only reuse a walk of the same visibility graph.
-        if early_walk.is_none_or(|(_, _, _, generation)| {
-            gpu_frame || mirror.is_some() || (culling && self.occlusion.generation() != generation)
-        }) {
-            self.walk_primary(frame, Frusta(view, mirror), gpu_frame);
-        }
+        let reachable = &self.occlusion;
+        let cutout = &self.lod_cutout;
+        // Sections fading out (`leave_section`) are past the render distance:
+        // drawn there until they have, or they popped out at once.
+        self.lod_leaving_scratch.clear();
+        self.lod_leaving_scratch
+            .extend(self.lod_leaving.iter().map(|&((x, _, z), _)| (x, z)));
+        let leaving = &self.lod_leaving_scratch;
         let mut visible = std::mem::take(&mut self.visible);
+        visible.clear();
+        crate::spans::time("visibility", || {
+            // GPU culling draws the solid quads of the near whole sections it has records of:
+            // within the render distance the walk lists only those with translucent quads,
+            // without a record or fading (`SectionGpu::listed`).
+            self.sections.walk(
+                camera,
+                radius,
+                &Frusta(view, mirror),
+                |k| !culling || reachable.contains(k),
+                |x, z| {
+                    (!cutout.is_empty() && cutout.contains(&(x, z)))
+                        || (!leaving.is_empty() && leaving.contains(&(x, z)))
+                },
+                gpu_frame,
+                &mut visible,
+            )
+        });
         #[cfg(debug_assertions)]
         assert!(
             !gpu_frame || self.occlusion.generation() == graph_given,
@@ -11865,18 +11788,6 @@ impl Renderer {
         } else {
             "World after culling"
         };
-        let profile_world_detail =
-            profile_world && self.pass_detail && self.visbuf.is_none();
-        let profile_sky = profile_world_detail && sky_visible && (frame.skybox || frame.end_sky);
-        let first_world_pass = if profile_sky && !defer_sky {
-            "World sky"
-        } else if profile_world_detail {
-            "World terrain phase 1"
-        } else if profile_world {
-            "World terrain + sky"
-        } else {
-            "World"
-        };
         let pack_frame = |pass: &mut wgpu::RenderPass<'_>| {
             if let Some(m) = material {
                 m.bind(pass);
@@ -11956,7 +11867,7 @@ impl Renderer {
             let first_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Horizon world"),
                 timestamp_writes: self.own_timing.as_mut().and_then(|timer| {
-                    timer.writes(first_world_pass)
+                    timer.writes(if profile_world { "World terrain + sky" } else { "World" })
                 }),
                 color_attachments: &attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -11981,26 +11892,6 @@ impl Renderer {
                 world_pixels,
                 "before translucent",
             );
-            // Extra attachment boundaries are limited to sampled diagnostic frames.
-            macro_rules! world_segment {
-                ($name:literal) => {
-                    world_segment!($name, true)
-                };
-                ($name:literal, $store:expr $(,)?) => {{
-                    drop(pass);
-                    pass = world_pass_after_culling(
-                        &mut encoder,
-                        world_view,
-                        world_depth,
-                        $store,
-                        self.own_timing.as_mut(),
-                        $name,
-                        world_pixels,
-                    );
-                    pass.set_bind_group(0, &self.group, &[]);
-                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                }};
-            }
             pass.set_bind_group(0, &self.group, &[]);
             pack_frame(&mut pass);
             if !defer_sky && (frame.title || (sky_visible && (frame.skybox || frame.end_sky))) {
@@ -12118,9 +12009,6 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            }
-            if profile_sky && !defer_sky && !vis_frame {
-                world_segment!("World terrain phase 1", true);
             }
             let terrain_pass =
                 |encoder: &mut wgpu::CommandEncoder, surface: &wgpu::TextureView, clear: bool| {
@@ -12352,10 +12240,6 @@ impl Renderer {
                     let phase2_split = phase2_split - flat.phase1_calls;
                     let phase2_fade = phase2_fade - flat.phase1_calls;
                     let phase2_calls = flat.solid_calls - flat.phase1_calls;
-                    let [opaque_pipeline, still_pipeline] = flat.still_pipelines(
-                        hdr,
-                        self.lightmap_from_cpu && frame.emissive_layers.is_empty(),
-                    );
                     type Calls = std::ops::Range<usize>;
                     let passes: &[(&wgpu::RenderPipeline, Calls, Calls)] = match pack_flat {
                         Some(p) => match depth_flat {
@@ -12374,9 +12258,9 @@ impl Renderer {
                             )],
                         },
                         None if split_solid => &[
-                            (opaque_pipeline, 0..opaque, 0..phase2_split),
+                            (flat.solid_opaque.get(hdr), 0..opaque, 0..phase2_split),
                             (
-                                still_pipeline,
+                                flat.solid_cutout_still.get(hdr),
                                 cutout..fade_start,
                                 phase2_split..phase2_fade,
                             ),
@@ -12677,9 +12561,6 @@ impl Renderer {
                 pass = plain_pass(&mut encoder);
             }
             if defer_sky {
-                if profile_sky {
-                    world_segment!("World sky", true);
-                }
                 pass.stage(self.own_timing.as_mut(), "sky");
                 pass.set_bind_group(0, &self.group, &[]);
                 if frame.skybox {
@@ -12740,6 +12621,25 @@ impl Renderer {
             // are Horizon's own pipeline throughout, which writes the colour alone.
             let entity_surface = entity_stage.and_then(|e| e.surface);
             let prepared = !self.prepared_draws.is_empty();
+            macro_rules! world_segment {
+                ($name:literal) => {
+                    world_segment!($name, true)
+                };
+                ($name:literal, $store:expr) => {{
+                    drop(pass);
+                    pass = world_pass_after_culling(
+                        &mut encoder,
+                        world_view,
+                        world_depth,
+                        $store,
+                        self.own_timing.as_mut(),
+                        $name,
+                        world_pixels,
+                    );
+                    pass.set_bind_group(0, &self.group, &[]);
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                }};
+            }
             if profile_world {
                 world_segment!("World entities");
             }
@@ -13370,11 +13270,7 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
             }
             if profile_world {
-                if profile_world_detail {
-                    world_segment!("World overlays text and block effects", true);
-                } else {
-                    world_segment!("World overlays", final_depth);
-                }
+                world_segment!("World overlays", final_depth);
             }
             // Native world text is an ordinary depth-tested overlay, after
             // particles (also after the OIT composite) and before the hand.
@@ -13434,9 +13330,6 @@ impl Renderer {
                     0..1,
                 );
             }
-            if profile_world_detail {
-                world_segment!("World overlays clouds and weather", true);
-            }
             if cloud_quads > 0 && !pack_draws_clouds && !oit_on {
                 pass.stage(self.own_timing.as_mut(), "clouds");
                 pass.set_pipeline(&self.cloud_pipeline);
@@ -13465,12 +13358,6 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            }
-            if profile_world_detail {
-                world_segment!(
-                    "World overlays border, see-through and mod primitives",
-                    hand_in_world || final_depth,
-                );
             }
             // LevelRenderer: the world border after translucent terrain and weather.
             if let Some(b) = frame.border.as_ref().filter(|_| !frame.title && !oit_on) {
@@ -13510,9 +13397,6 @@ impl Renderer {
                 );
             }
             if hand_in_world {
-                if profile_world_detail {
-                    world_segment!("World hand", final_depth);
-                }
                 pass.stage(self.own_timing.as_mut(), "hand");
                 pass.set_pipeline(&self.depth_reset);
                 pass.set_bind_group(0, &self.group, &[]);
@@ -14041,19 +13925,7 @@ impl Renderer {
         // below, a frame without a readback of its own goes to the submit thread and returns
         // before the collection after the submission, so a finished screenshot waited for the
         // next screenshot's frame (#19213).
-        // A regular iOS FIFO frame presents here. The ordinary poll after
-        // presentation is enough, without a second one on the way to submit.
-        let ios_fifo_present = cfg!(target_os = "ios")
-            && surface_frame.is_some()
-            && self.config.present_mode == wgpu::PresentMode::Fifo
-            && !exporting;
-        let direct_ios_present = ios_fifo_present
-            && !first_frame
-            && !reconfigure
-            && readback.is_none()
-            && checks.is_none()
-            && self.hdr_marker.is_none();
-        if self.screenshot_result.is_none() && !direct_ios_present {
+        if self.screenshot_result.is_none() {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
         let (encoder, mut surface_frame, after) = if !exporting
@@ -14101,11 +13973,7 @@ impl Renderer {
                     self.handed_off = true;
                     self.handed_patches.clone_from(&frame.hud.patches);
                     // The frame's waits for the previous one on the submit thread.
-                    self.last_wait += if cfg!(target_os = "ios") {
-                        crate::spans::time("ios_queue_wait_handoff", || self.queue.take_waited())
-                    } else {
-                        self.queue.take_waited()
-                    };
+                    self.last_wait += self.queue.take_waited();
                     self.last_encode = started.elapsed().saturating_sub(self.last_wait);
                     self.restore_drawn_world(world);
                     // no face was drawn in this frame (`has_drawn`): reads those drawn before
@@ -14150,32 +14018,22 @@ impl Renderer {
         let submission = crate::spans::time("submit", || {
             self.queue.submit(copies.into_iter().chain([commands]))
         });
-        #[cfg(target_os = "ios")]
-        let touch = self
-            .ios_touch_received
-            .take()
-            .filter(|_| ios_fifo_present)
-            .map(|received| (received, received.elapsed()));
-        if direct_ios_present
+        if cfg!(target_os = "ios")
+            && self.config.present_mode == wgpu::PresentMode::Fifo
+            && !first_frame
+            && !reconfigure
+            && !exporting
+            && readback.is_none()
+            && checks.is_none()
+            && self.hdr_marker.is_none()
             && let Some(drawable) = surface_frame.take()
         {
-            self.last_wait += if cfg!(target_os = "ios") {
-                crate::spans::time("ios_queue_wait_before_present", || self.queue.take_waited())
-            } else {
-                self.queue.take_waited()
-            };
+            self.last_wait += self.queue.take_waited();
             let present = Instant::now();
-            // UIKit's pre_present_notify is empty. Present directly after submit,
-            // before polling readbacks or running any completion callbacks.
+            self.window.pre_present_notify();
             crate::spans::time("present", || self.queue.present(drawable));
-            #[cfg(target_os = "ios")]
-            self.record_ios_touch(touch);
             self.last_wait += present.elapsed();
-            if cfg!(target_os = "ios") {
-                crate::spans::time("ios_queue_wait_after_present", || self.queue.take_waited());
-            } else {
-                self.queue.take_waited();
-            }
+            self.queue.take_waited();
         }
         if exporting && export_result.is_ok() {
             export_result = self
@@ -14265,11 +14123,7 @@ impl Renderer {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
         // The frame's own waits for the submit thread (its queue writes and passes).
-        self.last_wait += if cfg!(target_os = "ios") {
-            crate::spans::time("ios_queue_wait_before_present", || self.queue.take_waited())
-        } else {
-            self.queue.take_waited()
-        };
+        self.last_wait += self.queue.take_waited();
         let present = Instant::now();
         if let Some(surface_frame) = surface_frame {
             // On Wayland this ties RedrawRequested to the compositor's frame
@@ -14282,8 +14136,6 @@ impl Renderer {
                 startup_step(format_args!("presenting the first frame"));
             }
             crate::spans::time("present", || self.queue.present(surface_frame));
-            #[cfg(target_os = "ios")]
-            self.record_ios_touch(touch);
             if self.hdr.is_some()
                 && let Some(marker) = self.hdr_marker.take()
             {
@@ -14305,11 +14157,7 @@ impl Renderer {
         }
         self.last_wait += present.elapsed();
         // Inside the present's time already.
-        if cfg!(target_os = "ios") {
-            crate::spans::time("ios_queue_wait_after_present", || self.queue.take_waited());
-        } else {
-            self.queue.take_waited();
-        }
+        self.queue.take_waited();
         self.last_encode = started.elapsed().saturating_sub(self.last_wait);
         let _ = self.started;
         self.restore_drawn_world(world);
