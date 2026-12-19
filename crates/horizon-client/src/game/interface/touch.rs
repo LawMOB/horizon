@@ -403,6 +403,10 @@ impl Game<'_> {
     }
 
     fn release_touch_controls(&mut self) {
+        #[cfg(target_os = "ios")]
+        if let Some(renderer) = &mut self.renderer {
+            renderer.ios_touch_received = None;
+        }
         self.pad.touch.release_all();
         self.pad.touch_layout = None;
         self.pad.touch_state = PadState::default();
@@ -413,6 +417,8 @@ impl Game<'_> {
     /// The mouse events `touch` stands for: a finger over a menu, or one that
     /// came down while a menu was open. A finger on the controls gives none.
     pub(super) fn touch_event(&mut self, touch: Touch) -> Vec<WindowEvent> {
+        #[cfg(target_os = "ios")]
+        let received = self.profile.perf.capturing().then(Instant::now);
         #[cfg(target_os = "ios")]
         let touch = {
             let mut touch = touch;
@@ -480,6 +486,12 @@ impl Game<'_> {
                     self.pad.in_use = false;
                 }
                 let at = native_touch_point(touch.location, *scale);
+                #[cfg(target_os = "ios")]
+                if !editing
+                    && let Some(renderer) = &mut self.renderer
+                {
+                    renderer.ios_touch_received = received;
+                }
                 self.pad
                     .touch
                     .touch(layout, touch.id, touch.phase, at, Instant::now());
@@ -574,21 +586,33 @@ impl Game<'_> {
             }
         }
         self.pad.touch_state = state;
-        if frame.look != (0.0, 0.0) {
+        self.apply_touch_look(frame.look);
+        if let Some(slot) = frame.slot
+            && !self.spectator()
+        {
+            self.hotbar_presses.push(slot);
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(super) fn late_touch_look(&mut self) {
+        let delta = self.pad.touch.take_look();
+        if delta != (0.0, 0.0) && !self.pad.touch.editing() && self.touch_playing() {
+            self.apply_touch_look(delta);
+        }
+    }
+
+    fn apply_touch_look(&mut self, delta: (f32, f32)) {
+        if delta != (0.0, 0.0) {
             // Like the mouse: Mouse Sensitivity (and the spyglass's slower
             // turn) scale the drag, and Invert Mouse flips it.
             let look = self.look_options();
             let scale = horizon_client::mouse::degrees_per_count(look) / 0.15;
             let flip = |inverted: bool| if inverted { -1.0 } else { 1.0 };
             self.look_turn(
-                f64::from(frame.look.0) * LOOK_SPEED * scale * flip(look.invert_x),
-                f64::from(frame.look.1) * LOOK_SPEED * scale * flip(look.invert_y),
+                f64::from(delta.0) * LOOK_SPEED * scale * flip(look.invert_x),
+                f64::from(delta.1) * LOOK_SPEED * scale * flip(look.invert_y),
             );
-        }
-        if let Some(slot) = frame.slot
-            && !self.spectator()
-        {
-            self.hotbar_presses.push(slot);
         }
     }
 
@@ -706,14 +730,19 @@ impl Game<'_> {
         }
     }
 
-    pub(super) fn touch_hotbar_offset(&self, batch: &HudBatch) -> (f32, f32) {
+    pub(super) fn touch_hotbar_offset(
+        &self,
+        batch: &HudBatch,
+        prepared: &mut Option<(Layout, f32)>,
+    ) -> (f32, f32) {
         if !TOUCH_CONTROLS {
             return (0.0, 0.0);
         }
         let Some(renderer) = &self.renderer else {
             return (0.0, 0.0);
         };
-        let Some((layout, scale)) = self.touch_layout() else {
+        *prepared = self.touch_layout();
+        let Some((layout, scale)) = prepared.as_ref() else {
             return (0.0, 0.0);
         };
         let size = [renderer.config.width, renderer.config.height];
@@ -721,6 +750,7 @@ impl Game<'_> {
             return layout.hotbar_offset();
         }
         let (cx, cy) = layout.hotbar().centre();
+        let scale = *scale;
         let at = horizon_client::viewport::physical_to_gui(
             [f64::from(cx * scale), f64::from(cy * scale)],
             size,
@@ -750,6 +780,7 @@ impl Game<'_> {
         &mut self,
         batch: &mut HudBatch,
         size: [u32; 2],
+        prepared: Option<(Layout, f32)>,
     ) {
         if !TOUCH_CONTROLS {
             return;
@@ -762,10 +793,26 @@ impl Game<'_> {
                 return;
             }
         }
+        // Only reuse this frame's hotbar layout in normal play. Loading the
+        // settings, editing or rendering at another size needs a fresh layout.
+        let reuse = self.pad.touch_loaded
+            && !self.pad.touch.editing()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| [r.config.width, r.config.height] == size);
         self.touch_load();
         batch.with_native_metrics(size, self.settings.gui_scale_inputs(), |native| {
             if controls {
-                let layout = self.native_control_layout(native);
+                let layout = prepared
+                    .filter(|(layout, scale)| {
+                        reuse
+                            && *scale == native.scale
+                            && layout.width == native.width
+                            && layout.height == native.height
+                    })
+                    .map(|(layout, _)| layout)
+                    .unwrap_or_else(|| self.native_control_layout(native));
                 self.draw_touch_controls(native, &layout);
                 self.pad.touch_layout = Some((layout, native.scale));
             } else if let Some(control) = close {
