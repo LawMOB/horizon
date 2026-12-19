@@ -1185,8 +1185,6 @@ struct Game<'a> {
     focus_after_run: Option<bool>,
     /// Whether the window currently accepts input method events.
     ime_allowed: bool,
-    #[cfg(target_os = "ios")]
-    ios_restore_ime: bool,
     /// The candidate window's area last given to the window, in pixels.
     ime_area: Option<[i32; 4]>,
     /// When the window lost focus, while it is still without
@@ -1689,9 +1687,6 @@ struct Game<'a> {
     /// page and their last pixels, kept through resource reloads.
     dynamic_textures: horizon_client::hud::dynamic_textures::DynamicTextures,
     name_tag_layouts: names::NameTagLayouts,
-    /// Native world text keeps local glyphs; camera transforms stay per view.
-    native_text_layouts: std::cell::RefCell<names::NameTagLayouts>,
-    native_text_quads: std::cell::RefCell<Vec<Vertex>>,
     text_displays: std::collections::HashMap<i32, text_displays::RemoteTextDisplay>,
     interactions: std::collections::HashMap<i32, interactions::RemoteInteraction>,
     /// The fence knots a server tracks to this client, by entity id, at their
@@ -5075,8 +5070,6 @@ impl Game<'_> {
         batch
     }
     fn hud_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
-        let mut phases = horizon_client::spans::laps();
-        let mut touch_layout = None;
         // Off a world (title, options, Win, a prompt before joining) the HUD shows nothing to
         // keep clear of; `hud_layers_into` fills it in once the world's HUD draws.
         let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
@@ -5093,9 +5086,8 @@ impl Game<'_> {
         {
             batch.reset_with_gui_size(gui.gui);
         } else {
-            self.hud_layers_into(gui.gui, batch, &mut touch_layout);
+            self.hud_layers_into(size, batch);
         }
-        phases.lap("hud_layers");
         // Vanilla's confirmation replaces the dialog as the screen.
         if self.command_prompt.is_none() {
             self.draw_dialog(batch);
@@ -5107,39 +5099,23 @@ impl Game<'_> {
         // The ToastManager draws over every screen, the title and the
         // options included: the narrator's toast follows the player there.
         self.draw_narrator_toast(batch);
-        phases.lap("hud_prompts");
         // Gui.extractRenderState: the debug overlay comes after the screen
         // and the toasts, so it is over everything, menus included.
         self.draw_debug_overlay(batch, size);
-        phases.lap("hud_debug");
-        self.frame_graph.draw_with_scratch(
-            self.settings.horizon.overlay,
-            batch,
-            &self.gui.atlas,
-            &mut self.hud_glyph_scratch,
-        );
-        phases.lap("hud_graph");
+        self.frame_graph
+            .draw(self.settings.horizon.overlay, batch, &self.gui.atlas);
         self.draw_pad_over_hud(batch);
-        phases.lap("hud_pad");
-        self.draw_native_touch_overlay(batch, size, touch_layout);
-        phases.lap("hud_touch");
+        self.draw_native_touch_overlay(batch, size);
     }
     #[cfg(test)]
     fn hud_layers(&mut self, size: [u32; 2]) -> HudBatch {
         let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let gui = Self::gui_metrics(size, self.settings.gui_scale_inputs());
-        self.hud_layers_into(gui.gui, &mut batch, &mut None);
+        self.hud_layers_into(size, &mut batch);
         batch
     }
-    fn hud_layers_into(
-        &mut self,
-        gui: horizon_client_input::window::GuiSize,
-        batch: &mut HudBatch,
-        touch_layout: &mut Option<(horizon_client_input::touch::Layout, f32)>,
-    ) {
-        let mut layers = horizon_client::spans::laps();
+    fn hud_layers_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
         self.input_hud_begin();
-        batch.reset_with_gui_size(gui);
+        batch.reset(size, self.settings.gui_scale_inputs());
         batch.glint_colour = self.pvp_glint_texel();
         // GlobalSettingsUniform's GameTime, for a resource pack's text shader.
         batch.game_time = ((self.world.game_time.rem_euclid(24000)) as f32
@@ -5281,7 +5257,6 @@ impl Game<'_> {
         let mut guide_from = 0;
         let mut draws = std::mem::take(&mut self.hud_draws);
         let mut glyph_scratch = std::mem::take(&mut self.hud_glyph_scratch);
-        layers.lap("hud_setup");
         if show_hud {
             self.draw_spyglass(batch);
             guide_from = batch.vertices.len();
@@ -5293,10 +5268,8 @@ impl Game<'_> {
             } else {
                 self.settings.attack_indicator
             };
-            let attack = matches!(indicator, 1 | 2).then(|| {
-                let speed = self.main_hand_attack_speed();
-                (self.hand_strength.scale(0.0, speed), speed)
-            });
+            let delay = horizon_client::attack_strength::delay(self.main_hand_attack_speed());
+            let strength = self.hand_strength.scale(0.0, self.main_hand_attack_speed());
             // The 3D crosshair (F3) takes the 2D one's place.
             // Hud.extractCrosshair: a spectator only sees it over something to open.
             if self.camera_type.is_first_person()
@@ -5304,15 +5277,12 @@ impl Game<'_> {
                 && !self.debug_crosshair()
                 && !self.overlay_holds_view()
             {
-                let crosshair = attack.filter(|_| indicator == 1);
-                let full = crosshair.is_some_and(|(strength, speed)| {
-                    let delay = horizon_client::attack_strength::delay(speed);
-                    hud_layout::full_attack_indicator_with(strength, delay, || {
-                        self.crosshair_living()
-                    })
+                let attack = (indicator == 1).then_some(strength);
+                let full = attack.is_some_and(|a| {
+                    hud_layout::full_attack_indicator(a, delay, self.crosshair_living())
                 });
                 draws.clear();
-                hud_layout::crosshair_into(wi, hi, crosshair.map(|a| a.0), full, &mut draws);
+                hud_layout::crosshair_into(wi, hi, attack, full, &mut draws);
                 self.gui_layer("minecraft:crosshair", batch, |g, batch| {
                     // The custom crosshair takes the sprite's place (the first draw); the
                     // attack indicator stays.
@@ -5334,13 +5304,12 @@ impl Game<'_> {
                     }
                 });
             }
-            layers.lap("hud_crosshair");
             let touch_hotbar_from = batch.vertices.len();
             self.gui_layer("minecraft:hotbar", batch, |g, batch| {
                 if spectator {
                     g.draw_spectator_hotbar(batch);
                 } else {
-                    let attack = attack.filter(|_| indicator == 2).map(|(strength, _)| {
+                    let attack = (indicator == 2).then(|| {
                         let mut progress = strength;
                         g.native_hotbar_attack_indicator_progress(&mut progress);
                         if (0.0..=1.0).contains(&progress) {
@@ -5382,10 +5351,8 @@ impl Game<'_> {
                 }
             });
             batch.stock_hotbar_origin = None;
-            layers.lap("hud_hotbar");
-            let touch_offset = self.touch_hotbar_offset(batch, touch_layout);
+            let touch_offset = self.touch_hotbar_offset(batch);
             Self::touch_follow_hotbar(batch, touch_hotbar_from, touch_offset);
-            layers.lap("hud_touch_layout");
             self.gui_layer("minecraft:effects", batch, |g, batch| {
                 // The PvP & HUD effects widget takes the icons' place.
                 if !g.pvp_effects_shown() {
@@ -5397,7 +5364,6 @@ impl Game<'_> {
                 g.draw_boss_bars(batch);
             });
             self.draw_extras(batch);
-            layers.lap("hud_extras");
             // Hud.nextContextualInfoState: the jump bar, the experience bar or
             // the locator bar above the hotbar.
             let has_experience = !self.creative && !spectator;
@@ -5545,7 +5511,6 @@ impl Game<'_> {
         }
         draws.clear();
         self.hud_draws = draws;
-        layers.lap("hud_status");
         // Hud.extractSleepOverlay: over all health/food bars, under titles and chat.
         let draws = hud_overlays::sleep_overlay(wi, hi, self.sleep_timer as i32);
         self.gui_layer("minecraft:sleep_overlay", batch, |g, batch| {
@@ -5588,7 +5553,6 @@ impl Game<'_> {
                 &mut glyph_scratch,
             );
         }
-        layers.lap("hud_messages");
         // The chat screen draws the focused chat itself; F1 hides the rest.
         if self.screen == Screen::Chat {
             // The mod layers under the chat stay under the focused chat.
@@ -5604,7 +5568,6 @@ impl Game<'_> {
         // The mod layers above the last vanilla layer drawn.
         self.draw_mod_gui_layers(None, batch);
         self.hud_layer_next = None;
-        layers.lap("hud_chat_tab");
         // Screen.extractBlurredBackground blurs the world and HUD, while the
         // screen's background, widgets, toasts and debug overlay stay sharp.
         batch.blur_at = batch.vertices.len() as u32;
@@ -5616,7 +5579,6 @@ impl Game<'_> {
             self.screen
         };
         let drawn = !dialog && self.draw_screen_with_pre_hook(batch);
-        layers.lap("hud_screen_pre_hook");
         match screen {
             _ if !drawn => {}
             Screen::Paused if self.pause_menu => self.draw_pause_menu(batch),
@@ -5676,7 +5638,6 @@ impl Game<'_> {
             Screen::Chat => self.draw_chat_screen(batch),
             Screen::Playing | Screen::Options | Screen::Win => {}
         }
-        layers.lap("hud_screen_contents");
         glyph_scratch.clear();
         self.hud_glyph_scratch = glyph_scratch;
         // An ordinary screen's Post follows its tooltips. Gameplay editors
@@ -5684,8 +5645,6 @@ impl Game<'_> {
         if !dialog {
             self.draw_screen_with_post_hook(batch);
         }
-        layers.lap("hud_screen_post_hook");
-        layers.lap("hud_screen");
         self.draw_saving_indicator(batch);
         self.draw_every_toast(batch, !show_hud);
         if !dialog && self.server_packs.prompt.is_none() {
@@ -5696,7 +5655,6 @@ impl Game<'_> {
         if show_hud {
             self.draw_pad_guide(batch, guide_from);
         }
-        layers.lap("hud_toasts_guides");
     }
 
     pub(super) fn close_container(&mut self) {
@@ -6277,7 +6235,6 @@ impl Game<'_> {
         });
         self.orb_geometry(camera, live, orb_view, &mut out);
         laps.lap("eg_orbs");
-        let mut objects = horizon_client::spans::laps();
         // Falling blocks use their baked model, including non-cubic shapes.
         self.mark_entity(out.len(), "minecraft:falling_block");
         // Packs can move vertices or draw another view; otherwise only depth
@@ -6343,7 +6300,6 @@ impl Game<'_> {
         self.moving_piston_geometry(camera, alpha, &mut out);
         // LevelRenderer.submitTransientBlocks.
         self.transient_block_geometry(camera, &mut out);
-        objects.lap("eg_transient_blocks");
         self.mark_entity(out.len(), "minecraft:tnt");
         self.lit(&mut out, |g, o| g.tnt_geometry(camera, alpha, o));
         self.mark_motion(out.len(), 0);
@@ -6357,19 +6313,15 @@ impl Game<'_> {
         self.lit(&mut out, |g, o| g.armor_stand_geometry(camera, alpha, o));
         self.mark_motion(out.len(), 0);
         self.lit(&mut out, |g, o| g.cushion_geometry(camera, o));
-        objects.lap("eg_displays_tnt");
         self.mark_entity(out.len(), "minecraft:oak_boat");
         self.lit(&mut out, |g, o| g.boat_geometry(camera, alpha, o));
-        objects.lap("eg_boats");
         self.mark_motion(out.len(), 0);
         self.mark_entity(out.len(), "minecraft:minecart");
         self.lit(&mut out, |g, o| g.cart_geometry(camera, alpha, o));
-        objects.lap("eg_minecarts");
         self.mark_motion(out.len(), 0);
         // Beams: `gbuffers_beaconbeam`, not a block entity's program (5.4 has no stage for them).
         self.mark_stage(out.len(), "NONE");
         self.beacon_geometry(camera, alpha, &mut out);
-        objects.lap("eg_beacons");
         self.mark_entity(out.len(), "minecraft:fishing_bobber");
         self.lit(&mut out, |g, o| g.fishing_geometry(camera, alpha, o));
         self.mark_entity(out.len(), "minecraft:leash_knot");
@@ -6380,7 +6332,6 @@ impl Game<'_> {
         self.rocket_geometry(camera, alpha, &mut out);
         self.mark_entity(out.len(), "minecraft:splash_potion");
         self.thrown_potion_geometry(camera, alpha, &mut out);
-        objects.lap("eg_leashes_projectiles");
         laps.lap("eg_objects");
         // Breaking progress overlays (destroy_stage_0..9): ours and the other players'.
         self.mark_stage(out.len(), "DESTROY");
@@ -9943,7 +9894,10 @@ impl Game<'_> {
                     }
                 }
                 WindowEvent::Resized(size) => {
-                    self.resize_window_surface(size);
+                    self.pad.touch_layout = None;
+                    if let Some(r) = &mut self.renderer {
+                        r.resize(size.width, size.height);
+                    }
                 }
                 WindowEvent::RedrawRequested => {
                     if let Err(error) = self.render_closing_save() {
@@ -10153,23 +10107,15 @@ impl Game<'_> {
                     horizon_client::preedit::set_preedit(None)
                 }
                 WindowEvent::Resized(size) => {
-                    self.resize_window_surface(size);
+                    self.pad.touch_layout = None;
+                    if let Some(r) = &mut self.renderer {
+                        r.resize(size.width, size.height);
+                    }
                     self.observe_fullscreen();
                 }
                 WindowEvent::Focused(focused) => {
-                    #[cfg(target_os = "ios")]
-                    let changed = self.focused != focused;
                     self.focused = focused;
                     self.focus_lost = (!focused).then(Instant::now);
-                    #[cfg(target_os = "ios")]
-                    if changed {
-                        self.redraw_requested = None;
-                        self.redraw_finished = None;
-                        if let Some(renderer) = &mut self.renderer {
-                            renderer.interrupt_ios_pacing();
-                        }
-                        self.ios_restore_ime = focused;
-                    }
                     if focused {
                         self.regrab_on_refocus();
                     } else {
@@ -11157,10 +11103,6 @@ impl Game<'_> {
                     let completed_live_frame = self.take_live_frame_update();
                     if advance_frame || completed_live_frame {
                         self.extras_retry()?;
-                        #[cfg(target_os = "ios")]
-                        if !exporting {
-                            self.late_touch_look();
-                        }
                         self.apply_mouse_look();
                         self.input_look(elapsed.as_secs_f32());
                         self.advance_flight();
@@ -11180,14 +11122,10 @@ impl Game<'_> {
                         frame_spans = horizon_client::spans::take_raw();
                     }
                     let mut perf_times = None;
-                    let settled = rendered
-                        && self.screen == Screen::Playing
-                        && !self.streaming.terrain_loading();
                     if let Some(r) = self.renderer.as_mut() {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
                         horizon_threads::work::tick_end(cpu.as_nanos() as u64);
                         if rendered {
-                            self.upload_pace.observe_gpu(&r.gpu_times);
                             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
                             perf_times = Some((ms(cpu), r.gpu_times.last().copied()));
                             self.frame_graph.record(
@@ -11200,6 +11138,8 @@ impl Game<'_> {
                                 self.gpu_utilization =
                                     f64::from(gpu) * 100.0 / f64::from(ms(cpu).max(0.001));
                             }
+                            let settled =
+                                self.screen == Screen::Playing && !self.streaming.terrain_loading();
                             if !exporting {
                                 frame_autotune::observe(
                                     &self.settings.horizon,
@@ -11225,7 +11165,7 @@ impl Game<'_> {
                         r.gpu_times.clear();
                     }
                     if !exporting {
-                        self.limit_frame(settled);
+                        self.limit_frame();
                     }
                     let paused = self.pauses_game();
                     if paused != self.pause {
@@ -11594,8 +11534,6 @@ impl<'a> Game<'a> {
             unclaimed_modifiers: None,
             focus_after_run: None,
             ime_allowed: false,
-            #[cfg(target_os = "ios")]
-            ios_restore_ime: false,
             ime_area: None,
             focus_lost: None,
             modifiers: winit::keyboard::ModifiersState::empty(),
@@ -11867,8 +11805,6 @@ impl<'a> Game<'a> {
             map_patches: Vec::new(),
             dynamic_textures: Default::default(),
             name_tag_layouts: Default::default(),
-            native_text_layouts: Default::default(),
-            native_text_quads: Default::default(),
             text_displays: Default::default(),
             interactions: Default::default(),
             remote_knots: Default::default(),
