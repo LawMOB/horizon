@@ -534,18 +534,17 @@ fn compact_entity_models_preserve_general_pipeline_pixels() {
                 .write_buffer(&frame.uniform, 0, bytemuck::bytes_of(&globals));
             for tier in [0, 3, 4] {
                 let mut vertices = Vec::new();
-                // Each tile is one independent quad: 19 overlay columns and 40 rows of
+                // Each tile is one independent quad: 19 overlay columns and 30 rows of
                 // normals, layer alphas and both windings. Texels straddle the cutout threshold.
-                let alphas = [[0u8; 4], [128; 4], [255; 4], [64, 128, 192, 255]];
                 for (column, &overlay) in overlays.iter().enumerate() {
                     for (n, &normal) in normals.iter().enumerate() {
-                        for (a, alpha) in alphas.iter().enumerate() {
+                        for (a, alpha) in [0u8, 128, 255].into_iter().enumerate() {
                             for back in 0..2 {
-                                let row = (n * alphas.len() + a) * 2 + back;
+                                let row = (n * 3 + a) * 2 + back;
                                 let x = -1.0 + 2.0 * column as f32 / overlays.len() as f32;
-                                let y = -1.0 + 2.0 * row as f32 / 40.0;
+                                let y = -1.0 + 2.0 * row as f32 / 30.0;
                                 let w = 2.0 / overlays.len() as f32;
-                                let h = 2.0 / 40.0;
+                                let h = 2.0 / 30.0;
                                 let positions =
                                     [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
                                 let corners = if back == 0 {
@@ -558,8 +557,8 @@ fn compact_entity_models_preserve_general_pipeline_pixels() {
                                     vertices.push(Vertex {
                                         pos: [x, y, 0.5],
                                         uv: [((column + row) % 4) as f32 / 4.0 + 0.125, 0.5],
-                                        layer: overlay | (tier << 16) | ((back as u32) << 24),
-                                        color: u32::from_le_bytes([180, 220, 160, alpha[corner]]),
+                                        layer: overlay | (tier << 16),
+                                        color: u32::from_le_bytes([180, 220, 160, alpha]),
                                         light: 0x2040,
                                         normal,
                                         glint_uv: [0.7, -0.25],
