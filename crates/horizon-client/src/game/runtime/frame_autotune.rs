@@ -23,13 +23,6 @@ pub(super) fn observe(
         .dynamic_resolution
         .then(|| dynamic.scale(g.resolution_scale));
     if !settled {
-        if cfg!(target_os = "ios")
-            && g.dynamic_resolution
-            && g.target_fps == 60
-            && r.shader_pack_kind().is_none()
-        {
-            dynamic.interrupt();
-        }
         return;
     }
     let gpu_ms = r.gpu_times.last().copied();
@@ -54,18 +47,12 @@ pub(super) fn observe(
     if g.dynamic_resolution {
         let pace = if r.shader_pack_kind().is_some() {
             Pace::Gentle
-        } else if cfg!(target_os = "ios") && g.target_fps == 60 {
-            Pace::Mobile
         } else {
             Pace::Quick
         };
-        if let Some(scale) = dynamic.observe_batch(
-            &r.gpu_times,
-            frame_ms,
-            g.resolution_scale,
-            g.target_fps,
-            pace,
-        ) {
+        if let Some(scale) =
+            dynamic.observe(gpu_ms, frame_ms, g.resolution_scale, g.target_fps, pace)
+        {
             // Debug only: it changes as often as the scene does, which would flood the log.
             log::debug!("Horizon: Dynamic Resolution sets the world to {scale}%");
             apply_world_post(r, g, scale);
