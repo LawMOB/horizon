@@ -1677,10 +1677,6 @@ impl TouchControls {
             .any(|r| matches!(r, Role::Button(b) if *b == button))
     }
 
-    pub fn take_look(&mut self) -> (f32, f32) {
-        std::mem::take(&mut self.look)
-    }
-
     /// The state to apply this frame; the look and the tapped slot are
     /// taken. Nothing while the editor is open.
     pub fn frame(&mut self, layout: &Layout, now: Instant) -> TouchFrame {
@@ -1748,7 +1744,7 @@ impl TouchControls {
             held,
             keys,
             stick,
-            look: self.take_look(),
+            look: std::mem::take(&mut self.look),
             slot: self.slot.take(),
         }
     }
