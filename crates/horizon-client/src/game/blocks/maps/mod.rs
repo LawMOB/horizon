@@ -225,38 +225,6 @@ pub(super) struct MapData {
 fn clip_i32(v: i64) -> i32 {
     v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
-
-fn preview_water(
-    positions: impl Iterator<Item = [i32; 3]>,
-    sample: impl FnOnce(&[[i32; 3]]) -> Vec<Option<String>>,
-    watery_biomes: &std::collections::HashSet<String>,
-) -> Vec<bool> {
-    let mut laps = horizon_client::spans::laps();
-    let mut quarts = Vec::with_capacity(128 * 128);
-    let mut water = Vec::with_capacity(128 * 128);
-    for quart in positions {
-        let changed = quarts.last() != Some(&quart);
-        water.push(changed);
-        if changed {
-            quarts.push(quart);
-        }
-    }
-    laps.lap("map_quarts");
-    let mut biomes = sample(&quarts).into_iter();
-    laps.lap("map_biomes");
-    let mut watery = false;
-    for pixel in &mut water {
-        if *pixel {
-            watery = biomes
-                .next()
-                .flatten()
-                .is_some_and(|name| watery_biomes.contains(&name));
-        }
-        *pixel = watery;
-    }
-    water
-}
-
 impl MapData {
     /// `MapItemSavedData.createFresh`: centred on the scale's grid cell.
     pub(super) fn fresh(x: f64, z: f64, scale: u8, dimension: &str) -> Self {
@@ -1082,14 +1050,13 @@ impl Game<'_> {
     ) -> bool {
         let names = self.structure_tag(&map.destination);
         let from = origin.map(|v| v.floor() as i32);
-        let found = horizon_client::spans::time("map_locate", || {
-            self.end
-                .locator()
-                .filter(|_| !names.is_empty())
-                .and_then(|terrain| {
-                    terrain.locate_for_map(&names, from, map.search_radius, map.skip_existing_chunks)
-                })
-        });
+        let found = self
+            .end
+            .locator()
+            .filter(|_| !names.is_empty())
+            .and_then(|t| {
+                t.locate_for_map(&names, from, map.search_radius, map.skip_existing_chunks)
+            });
         let Some((_, at)) = found else {
             return false;
         };
@@ -1162,21 +1129,22 @@ impl Game<'_> {
         let start_x = i64::from(m.center[0] / scale) - 64;
         let start_z = i64::from(m.center[1] / scale) - 64;
         let sea_level = crate::game::Dim::sea_level_of_id(dim);
-        let positions = (0..128i32).flat_map(|row| {
-            (0..128i32).map(move |column| {
-                zoom.quart_at_block(horizon_core::position::BlockPos::new(
-                    clip_i32((start_x + i64::from(column)) * i64::from(scale)),
-                    sea_level,
-                    clip_i32((start_z + i64::from(row)) * i64::from(scale)),
-                ))
+        let quarts: Vec<[i32; 3]> = (0..128i32)
+            .flat_map(|row| {
+                (0..128i32).map(move |column| {
+                    zoom.quart_at_block(horizon_core::position::BlockPos::new(
+                        clip_i32((start_x + i64::from(column)) * i64::from(scale)),
+                        sea_level,
+                        clip_i32((start_z + i64::from(row)) * i64::from(scale)),
+                    ))
+                })
             })
-        });
-        let watery = preview_water(
-            positions,
-            |quarts| terrain.noise_biomes(quarts),
-            &watery_biomes,
-        );
-        let _draw = horizon_client::spans::guard("map_draw");
+            .collect();
+        let watery: Vec<bool> = terrain
+            .noise_biomes(&quarts)
+            .into_iter()
+            .map(|b| b.is_some_and(|b| watery_biomes.contains(&b)))
+            .collect();
         let is_watery = |x: i32, z: i32| watery[(z * 128 + x) as usize];
         // MapColor ids and MapColor.Brightness ids.
         const ORANGE: u8 = 15;
@@ -2030,33 +1998,6 @@ mod save_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preview_keeps_the_previous_biome_on_ties_even_when_a_quart_reappears() {
-        let ocean = [0, 15, 0];
-        let border = [1, 15, 0];
-        let land = [2, 15, 0];
-        let pixels = [ocean, border, border, land, border, border];
-        let water = preview_water(
-            pixels.into_iter(),
-            |quarts| {
-                let mut previous = "plains";
-                quarts
-                    .iter()
-                    .map(|&quart| {
-                        if quart == ocean {
-                            previous = "ocean";
-                        } else if quart == land {
-                            previous = "plains";
-                        }
-                        Some(previous.to_owned())
-                    })
-                    .collect()
-            },
-            &std::collections::HashSet::from(["ocean".to_owned()]),
-        );
-        assert_eq!(water, [true, true, true, false, false, false]);
-    }
 
     #[test]
     fn painting_a_map_marks_only_what_changed_and_refuses_another_size() {
