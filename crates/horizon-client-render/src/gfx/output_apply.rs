@@ -133,18 +133,13 @@ pub(super) struct IosPacing {
 impl IosPacing {
     fn observe(
         &mut self,
-        gpu_name: &str,
         acquired: Instant,
         preset: u32,
         refresh_millihertz: Option<u32>,
         playing: bool,
         current: u32,
     ) -> u32 {
-        // A13 fell back immediately after the shorter queue missed refreshes. Keep
-        // the original FIFO configuration across menus, focus and cap changes.
-        if gpu_name == "Apple A13"
-            || gpu_name.starts_with("Apple A13 ")
-            || preset != 120
+        if preset != 120
             || refresh_millihertz.is_some_and(|rate| !(59_000..=61_000).contains(&rate))
         {
             *self = Self::default();
@@ -194,8 +189,6 @@ pub(super) struct TouchTimings {
     present: Duration,
     worst: Duration,
     late: u32,
-    drawable: Duration,
-    longest_drawable: Duration,
 }
 
 #[cfg(target_os = "ios")]
@@ -207,12 +200,8 @@ impl Renderer {
     }
 
     pub(super) fn record_ios_touch(&mut self, touch: Option<(Instant, Duration)>) {
-        if let Some((received, submit)) = touch
-            && let Some(acquired) = self.acquired_at
-        {
-            let now = Instant::now();
-            let present = now.saturating_duration_since(received);
-            let held = now.saturating_duration_since(acquired);
+        if let Some((received, submit)) = touch {
+            let present = received.elapsed();
             let index = usize::from(self.config.desired_maximum_frame_latency != 1);
             let stats = &mut self.ios_touch_timings[index];
             stats.count += 1;
@@ -220,8 +209,6 @@ impl Renderer {
             stats.present += present;
             stats.worst = stats.worst.max(present);
             stats.late += u32::from(present > Duration::from_nanos(16_666_667));
-            stats.drawable += held;
-            stats.longest_drawable = stats.longest_drawable.max(held);
         }
     }
 
@@ -232,15 +219,13 @@ impl Renderer {
             if stats.count > 0 {
                 let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
                 log::info!(
-                    "Horizon iOS touch: FIFO latency {} samples={} submit_mean={:.2}ms present_mean={:.2}ms present_max={:.2}ms over_16ms67={} acquire_to_present_mean={:.2}ms acquire_to_present_max={:.2}ms",
+                    "Horizon iOS touch: FIFO latency {} samples={} submit_mean={:.2}ms present_mean={:.2}ms present_max={:.2}ms over_16ms67={}",
                     index + 1,
                     stats.count,
                     ms(stats.submit) / f64::from(stats.count),
                     ms(stats.present) / f64::from(stats.count),
                     ms(stats.worst),
                     stats.late,
-                    ms(stats.drawable) / f64::from(stats.count),
-                    ms(stats.longest_drawable),
                 );
             }
         }
@@ -254,14 +239,9 @@ impl Renderer {
         playing: bool,
     ) {
         let current = self.config.desired_maximum_frame_latency;
-        let desired = self.ios_pacing.observe(
-            &self.info.name,
-            acquired,
-            preset,
-            refresh_millihertz,
-            playing,
-            current,
-        );
+        let desired = self
+            .ios_pacing
+            .observe(acquired, preset, refresh_millihertz, playing, current);
         if current == desired || self.config.present_mode != wgpu::PresentMode::Fifo {
             return;
         }
@@ -877,27 +857,13 @@ mod tests {
     }
 
     #[test]
-    fn a13_keeps_two_frames_even_after_sustained_steady_play() {
-        for name in ["Apple A13 GPU", "Apple A13"] {
-            let mut pacing = IosPacing::default();
-            let mut now = Instant::now();
-            let mut latency = 1;
-            for _ in 0..240 {
-                now += Duration::from_millis(17);
-                latency = pacing.observe(name, now, 120, Some(60_000), true, latency);
-                assert_eq!(latency, 2);
-            }
-        }
-    }
-
-    #[test]
     fn ios_short_queue_needs_stable_play_and_recovers_from_missed_refreshes() {
         let mut pacing = IosPacing::default();
         let mut now = Instant::now();
         let mut latency = 2;
         let mut frame = |ms, preset, refresh, playing| {
             now += Duration::from_millis(ms);
-            latency = pacing.observe("Apple A14 GPU", now, preset, refresh, playing, latency);
+            latency = pacing.observe(now, preset, refresh, playing, latency);
             latency
         };
         for refresh in [None, Some(120_000)] {
