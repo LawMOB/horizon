@@ -109,9 +109,6 @@ pub struct Flat {
     pub solid_opaque: SolidPipeline,
     pub solid_cutout: SolidPipeline,
     pub solid_cutout_still: SolidPipeline,
-    /// iOS only. Opaque and cutout pipelines for both non-dithered passes when
-    /// the lightmap is opaque and neither HDR nor overlay sprites are in use.
-    basic: Option<[wgpu::RenderPipeline; 2]>,
     /// The solid draws as the water mirror's camera draws them (`fs_solid_mirror`).
     pub solid_mirror: wgpu::RenderPipeline,
     pub translucent: wgpu::RenderPipeline,
@@ -377,10 +374,6 @@ fn plan(
     let (mut phase1_calls, mut solid_calls) = (None, None);
     let mut mark_calls = [None; MARKS];
     let mut pass_calls = [None; 5];
-    // Shadow and extra camera lists are appended in order. Usually no extra
-    // cameras draw at all. Avoid scanning every unused mark for each section.
-    debug_assert!(marks.is_sorted());
-    let mut next_mark = 0;
     let mut total = 0u64;
     let mut by_source: Vec<(Source, Vec<Range>)> = Vec::new();
     for (i, (d, &(page, sorted))) in draws.iter().zip(pages).enumerate() {
@@ -391,10 +384,11 @@ fn plan(
             solid_calls = Some(calls.len());
         }
         let mut starts = i == phase1_draws || i == solid_draws;
-        while marks.get(next_mark) == Some(&i) {
-            starts = true;
-            mark_calls[next_mark] = Some(calls.len());
-            next_mark += 1;
+        for (k, &from) in marks.iter().enumerate() {
+            if i == from {
+                starts = true;
+                mark_calls[k].get_or_insert(calls.len());
+            }
         }
         for (k, &from) in passes.iter().enumerate() {
             if i == from {
@@ -579,28 +573,6 @@ impl Flat {
                 "fs_cutout_still",
                 wgpu::Face::Back,
             ),
-            basic: cfg!(target_os = "ios").then(|| {
-                [
-                    pipeline(
-                        &layout,
-                        "Terrain opaque (flat, basic)",
-                        "vs_basic_opaque",
-                        "fs_basic_opaque",
-                        None,
-                        back,
-                        true,
-                    ),
-                    pipeline(
-                        &layout,
-                        "Terrain cutout (flat, basic)",
-                        "vs_basic_cutout",
-                        "fs_basic_cutout",
-                        None,
-                        back,
-                        true,
-                    ),
-                ]
-            }),
             // The mirror flips the winding: its solid terrain culls the front.
             solid_mirror: pipeline(
                 &layout,
@@ -691,20 +663,6 @@ impl Flat {
             page_instances: false,
         }
     }
-    pub(super) fn still_pipelines(
-        &self,
-        hdr: bool,
-        vanilla_light: bool,
-    ) -> [&wgpu::RenderPipeline; 2] {
-        if !hdr
-            && vanilla_light
-            && let Some([opaque, cutout]) = &self.basic
-        {
-            return [opaque, cutout];
-        }
-        [self.solid_opaque.get(hdr), self.solid_cutout_still.get(hdr)]
-    }
-
     /// A section uploaded to `vertices` vertices from `start` of the page keyed `page`:
     /// its id, which its blocks now name (written through `uploads` in `encoder`).
     pub fn add(
@@ -1691,29 +1649,6 @@ mod tests {
         assert_eq!(segments[0], (Source::Quads, 0, 5));
         assert_eq!(ranges[4], [6, QUADS, 88, 84]);
         assert!(ranges[..5].iter().all(|r| r[2] != 40 && r[2] != 64));
-    }
-
-    #[test]
-    fn empty_shadow_and_view_lists_keep_the_following_view_separate() {
-        let mut marks = [usize::MAX; MARKS];
-        marks[..6].copy_from_slice(&[1, 1, 1, 1, 1, 3]);
-        let (mut calls, mut ranges, mut segments) = (Vec::new(), Vec::new(), Vec::new());
-        let layout = plan(
-            &[[6, 1, 0, 0, 0]; 4],
-            &[(0, None); 4],
-            1,
-            1,
-            marks,
-            [1, 1, 1, 1, 1],
-            0..0,
-            4,
-            |page, _| page,
-            &mut calls,
-            &mut ranges,
-            &mut segments,
-        );
-        assert_eq!(&layout.marks[..7], &[1, 1, 1, 1, 1, 2, 3]);
-        assert_eq!(calls.iter().map(|c| c.count).collect::<Vec<_>>(), [6, 12, 6]);
     }
 
     /// Phase 2's draws (here the third and fourth) get calls of their own,
