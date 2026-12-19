@@ -1150,6 +1150,10 @@ impl Game<'_> {
     }
 
     fn profile_saved(&mut self, saved: std::io::Result<horizon_client::server_perf::Saved>) {
+        #[cfg(target_os = "ios")]
+        if let Some(renderer) = &mut self.renderer {
+            renderer.finish_ios_touch_timings();
+        }
         self.stop_joined_server();
         spans::record_here(self.profile.spans_were_on);
         self.profile.trace_file = None;
