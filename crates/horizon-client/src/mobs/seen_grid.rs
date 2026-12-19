@@ -12,8 +12,6 @@ const CELL: f64 = 4.0;
 #[derive(Default)]
 pub struct SeenGrid {
     cells: FxHashMap<(i32, i32), Vec<u32>>,
-    /// Empty cell lists reused when the next tick rebuilds the snapshot.
-    spare_cells: Vec<Vec<u32>>,
     cell_of: Vec<(i32, i32)>,
     /// The widest box (along x or z) the grid has held: no box reaches
     /// further than this past its minimum corner.
@@ -37,28 +35,13 @@ impl SeenGrid {
     /// The boxes of the snapshot's entries, in order.
     pub fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
         let mut grid = Self::default();
-        grid.rebuild(boxes);
-        grid
-    }
-    /// Replace every entry, retaining the table and cell-list allocations. Snapshot slots,
-    /// widths and movement history are rebuilt, so no answer from an earlier tick survives.
-    pub fn rebuild(&mut self, boxes: impl Iterator<Item = Aabb>) {
-        for (_, mut list) in self.cells.drain() {
-            list.clear();
-            self.spare_cells.push(list);
-        }
-        self.cell_of.clear();
-        self.reach = 0.0;
-        self.entries = 0;
         for (i, b) in boxes.enumerate() {
             let at = corner(b);
-            self.reach = self.reach.max(width(b));
-            self.cells
-                .entry(at)
-                .or_insert_with(|| self.spare_cells.pop().unwrap_or_default())
-                .push(i as u32);
-            self.cell_of.push(at);
+            grid.reach = grid.reach.max(width(b));
+            grid.cells.entry(at).or_default().push(i as u32);
+            grid.cell_of.push(at);
         }
+        grid
     }
     /// The widest box and the entries it has, for a grid of part of its entries that must meet
     /// the same entries in the same order (the server's parallel mob tick).
@@ -89,10 +72,7 @@ impl SeenGrid {
         {
             list.remove(k);
         }
-        let list = self
-            .cells
-            .entry(at)
-            .or_insert_with(|| self.spare_cells.pop().unwrap_or_default());
+        let list = self.cells.entry(at).or_default();
         let idx = match list.binary_search(&(i as u32)) {
             Ok(k) | Err(k) => k,
         };
@@ -314,12 +294,6 @@ mod tests {
         let mut out = Vec::new();
         let mut indexed = 0;
         for round in 0..2000 {
-            if round % 50 == 0 {
-                // A new tick replaces all entries, including their slot order. Reusing the
-                // grid must answer the same direct box-intersection oracle after that reset.
-                boxes.rotate_left(7);
-                grid.rebuild(boxes.iter().copied());
-            }
             // Move one box, sometimes far and wider, as mobs do between queries.
             let i = round % boxes.len();
             let w = if round % 97 == 0 { 3.9 } else { 0.6 };
@@ -341,27 +315,6 @@ mod tests {
             }
         }
         assert!(indexed > 1900, "the grid answered {indexed} of 2000");
-    }
-
-    #[test]
-    fn a_new_snapshot_drops_old_slots_and_query_bounds() {
-        let mut grid = SeenGrid::new(
-            [boxed(-100.0, 0.0, -100.0, 12.0), boxed(0.0, 0.0, 0.0, 0.6)].into_iter(),
-        )
-        .answering_as((40.0, 2000));
-        let mut out = Vec::new();
-        // Reordered, smaller snapshot: slot 0 is now in another cell and the old wide box
-        // no longer extends queries or leaves a stale slot in a recycled list.
-        grid.rebuild([boxed(8.0, 0.0, 8.0, 0.5)].into_iter());
-        assert_eq!(grid.bounds(), (0.5, 1));
-        assert!(grid.candidates(boxed(-100.0, 0.0, -100.0, 1.0), &mut out));
-        assert!(out.is_empty());
-        assert!(grid.candidates(boxed(8.0, 0.0, 8.0, 1.0), &mut out));
-        assert_eq!(out, [0]);
-        grid.rebuild(std::iter::empty());
-        assert_eq!(grid.bounds(), (0.0, 0));
-        assert!(grid.candidates(boxed(8.0, 0.0, 8.0, 1.0), &mut out));
-        assert!(out.is_empty());
     }
 
     #[test]
