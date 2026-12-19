@@ -381,12 +381,8 @@ impl Game<'_> {
         if let Some(renderer) = self.renderer.as_mut() {
             let g = &self.settings.horizon;
             let budgeted = g.chunk_updates > 0 || g.upload_budget_kib > 0;
-            let mobile_pacing = cfg!(target_os = "ios") && g.target_fps == 60;
             // The meshes, once copied, are freed by a worker (`Streaming::free`).
-            if !budgeted
-                && !mobile_pacing
-                && self.pending_uploads.is_empty()
-                && uploads.len() <= AUTO_UPLOADS_AT_ONCE
+            if !budgeted && self.pending_uploads.is_empty() && uploads.len() <= AUTO_UPLOADS_AT_ONCE
             {
                 horizon_client::spans::time("upload", || {
                     for (key, mesh) in &uploads {
@@ -423,18 +419,7 @@ impl Game<'_> {
                 // frame's share (`UploadPace::budget`: a quarter of the recent frame
                 // time, more with a backlog, at most 2 ms; at least one goes): a burst
                 // of finished meshes spreads over frames, nearest first.
-                let auto = (!budgeted).then(|| {
-                    if mobile_pacing {
-                        self.upload_pace.mobile_budget(pending.len(), arriving)
-                    } else {
-                        self.upload_pace.budget(pending.len(), arriving)
-                    }
-                });
-                let budget = if mobile_pacing && let Some(time) = auto {
-                    crate::game::upload_pace::UploadPace::mobile_bytes(time)
-                } else {
-                    budget
-                };
+                let auto = (!budgeted).then(|| self.upload_pace.budget(pending.len(), arriving));
                 let started = Instant::now();
                 let upload_span = horizon_client::spans::guard("upload_queue");
                 while !pending.is_empty() {
