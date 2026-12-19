@@ -1267,6 +1267,7 @@ impl Occlusion {
     }
     /// Changes whenever `contains` may answer differently: a search landed, a
     /// partial update reached more sections, or the graph went.
+    #[cfg(any(test, debug_assertions))]
     pub fn generation(&self) -> u64 {
         self.generation
     }
