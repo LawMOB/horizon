@@ -2240,20 +2240,12 @@ impl Game<'_> {
         // Entity.shouldRenderAtSqrDistance: 64 times the bounding box's mean
         // edge, scaled by the view scale.
         let range = (WIDTH + HEIGHT + WIDTH) / 3.0 * 64.0 * self.view_scale();
-        let improvements = self.minecart_improvements();
         for c in &self.carts {
-            let ridden = self.riding == Some(c.id);
-            if !ridden {
-                let distance = glam::DVec3::new(c.position.x, c.position.y, c.position.z) - camera;
-                if distance.length_squared() >= range * range {
-                    continue;
-                }
-            }
             let Some(model) = self.cart_models.models.get(&c.kind) else {
                 continue;
             };
             let lerp = self.remote_minecart_lerp(c.id, a);
-            let new_render = improvements || lerp.is_some();
+            let new_render = self.minecart_improvements() || lerp.is_some();
             let (x, y, z) = if let Some((p, _, _)) = lerp {
                 (p[0], p[1], p[2])
             } else {
@@ -2264,17 +2256,23 @@ impl Game<'_> {
                 )
             };
             // LevelExtractor.isEntityVisible: the cart the player rides always draws.
-            let shown = self.display_state(c);
+            let mut shown = None;
             let mut sight = super::entity_culling::Sight {
                 camera: true,
                 rays: false,
             };
-            if !ridden {
+            if self.riding != Some(c.id) {
+                let d = glam::DVec3::new(c.position.x, c.position.y, c.position.z) - camera;
+                if d.length_squared() >= range * range {
+                    continue;
+                }
+                // Looked up once, past the distance cut: the cull and the draw both use it.
+                shown = Some(self.display_state(c));
                 // EntityRenderer.shouldRender: the interpolated box grown by 0.5;
                 // AbstractMinecartRenderer.getBoundingBoxForCulling stretches it
                 // up by the display block's offset.
                 let top = HEIGHT
-                    + if shown.is_none() {
+                    + if shown.flatten().is_none() {
                         0.0
                     } else {
                         display_offset(c) * 0.75 / 16.0
@@ -2308,7 +2306,8 @@ impl Game<'_> {
                 }
             }
             let render_position = Vec3::new(x + offset.x, y + offset.y, z + offset.z);
-            let has_display = shown.is_some();
+            let has_display = shown.as_ref().is_some_and(Option::is_some)
+                || (shown.is_none() && self.display_state(c).is_some());
             let culling = self.sighted_decision(sight, || {
                 self.entity_cull_decision_in_bounds(
                     c,
@@ -2354,7 +2353,7 @@ impl Game<'_> {
                 c.position.z.floor() as i32,
             );
             let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
-            if let Some(state) = shown {
+            if let Some(state) = shown.unwrap_or_else(|| self.display_state(c)) {
                 let display = base
                     * glam::Mat4::from_scale(glam::Vec3::splat(0.75))
                     * glam::Mat4::from_translation(glam::Vec3::new(
