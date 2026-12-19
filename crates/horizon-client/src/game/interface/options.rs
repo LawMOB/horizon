@@ -712,19 +712,6 @@ impl Game<'_> {
             self.update_remote_skins();
         }
     }
-    pub(super) fn resize_window_surface(&mut self, size: winit::dpi::PhysicalSize<u32>) {
-        self.pad.touch_layout = None;
-        if let Some(renderer) = &mut self.renderer {
-            #[cfg(target_os = "ios")]
-            if !renderer.suspended
-                && (size.width, size.height) == (renderer.config.width, renderer.config.height)
-            {
-                return;
-            }
-            renderer.resize(size.width, size.height);
-        }
-    }
-
     pub(super) fn resize_state_of(&self, size: winit::dpi::PhysicalSize<u32>) -> ResizeState {
         let viewport = self
             .renderer
@@ -853,35 +840,28 @@ impl Game<'_> {
     /// `Minecraft.runTick`'s frame limiter: `FramerateLimiter.limitDisplayFPS`
     /// below 260 frames per second, sleeping then spin-waiting until the
     /// frame's slot ends (not in scripted frame-count runs).
-    pub(super) fn limit_frame(&mut self, settled: bool) {
-        #[cfg(not(target_os = "ios"))]
-        let _ = settled;
+    pub(super) fn limit_frame(&mut self) {
         let _span = horizon_client::spans::guard("frame_limit");
         if self.options.frames.is_some() || self.options.paced_by_split {
             return;
         }
         let limit = self.framerate_limit();
         #[cfg(target_os = "ios")]
-        if let Some(renderer) = self.renderer.as_mut()
-            && let Some(acquired) = renderer.acquired_at.take()
+        if self
+            .renderer
+            .as_mut()
+            .and_then(|renderer| renderer.acquired_at.take())
+            .is_some()
         {
             // Only successful FIFO surface acquisitions set acquired_at. In particular,
             // offscreen, refused and frame-generated frames keep the ordinary limiter.
             // A 120 FPS preference on a 60 Hz iPhone follows 60 Hz without another timer.
-            let refresh_millihertz = self
+            let refresh = self
                 .window
                 .as_deref()
                 .and_then(horizon_client::window::monitor)
-                .and_then(|monitor| monitor.refresh_rate_millihertz());
-            let refresh = refresh_millihertz.map_or(60.0, |rate| f64::from(rate) / 1000.0);
-            let playing = self.focused
-                && self.title.is_none()
-                && self.player.is_some()
-                && self.screen == Screen::Playing
-                && !self.ime_allowed
-                && limit >= 60
-                && (settled || renderer.config.desired_maximum_frame_latency == 1);
-            renderer.observe_ios_fifo(acquired, self.settings.max_fps, refresh_millihertz, playing);
+                .and_then(|monitor| monitor.refresh_rate_millihertz())
+                .map_or(60.0, |rate| f64::from(rate) / 1000.0);
             if self
                 .limiter
                 .follow_display(limit, refresh, &mut self.frame_clock)
