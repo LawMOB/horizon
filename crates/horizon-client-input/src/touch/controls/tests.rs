@@ -290,6 +290,26 @@ fn dragging_the_view_turns_it_by_the_distance_dragged() {
 }
 
 #[test]
+fn late_camera_input_is_consumed_once_without_advancing_other_fingers() {
+    let layout = layout();
+    let mut controls = TouchControls::default();
+    let now = Instant::now();
+    controls.touch(&layout, 1, Started, (400.0, 100.0), now);
+    controls.touch(&layout, 2, Started, (380.0, 100.0), now);
+    assert_eq!(controls.frame(&layout, now).look, (0.0, 0.0));
+    controls.touch(&layout, 1, Moved, (420.0, 97.0), now);
+    controls.touch(&layout, 2, Ended, (380.0, 100.0), after(now, 10));
+    assert_eq!(controls.take_look(), (20.0, -3.0));
+    assert_eq!(controls.take_look(), (0.0, 0.0));
+    let next = controls.frame(&layout, after(now, 20));
+    assert_eq!(next.held, [TouchButton::Use]);
+    assert_eq!(next.look, (0.0, 0.0));
+    controls.touch(&layout, 1, Moved, (430.0, 96.0), after(now, 21));
+    controls.release_all();
+    assert_eq!(controls.take_look(), (0.0, 0.0));
+}
+
+#[test]
 fn a_quick_tap_on_the_view_uses_and_holding_still_attacks() {
     let l = layout();
     let now = Instant::now();
