@@ -3,10 +3,10 @@
 //!
 //! The setting is the lowest scale the player accepts; where the GPU has room for more, the
 //! scale rises toward 100% a step at a time, and falls back toward the floor where frames take
-//! longer than the target allows. A verdict is the median GPU time of a window of frames, which
-//! a few slow frames (a chunk load) don't move, and a step up is taken only when the frame would
-//! still fit if its cost grew with the pixels: most of a frame doesn't, so it errs toward
-//! staying.
+//! longer than the target allows. A verdict uses the median GPU time (the 80th percentile on
+//! mobile at 60 FPS) to ignore isolated stalls. On mobile repeated late frames also
+//! hold back increases and corroborate bursts of GPU overruns. A step up requires
+//! enough headroom for the entire cost to grow with the pixel count.
 //!
 //! Each change has a price: new render targets, and history that starts over (TAA, and a
 //! shader pack's own: its denoised light, reflections and accumulation). So a shader pack gets
@@ -24,6 +24,8 @@ pub enum Pace {
     Gentle,
     /// Horizon's own renderer.
     Quick,
+    /// Built-in renderer on a 60 FPS mobile target, with delayed GPU timestamps.
+    Mobile,
 }
 
 impl Pace {
@@ -31,7 +33,7 @@ impl Pace {
     fn window_ms(self) -> f64 {
         match self {
             Pace::Gentle => 3_000.0,
-            Pace::Quick => 500.0,
+            Pace::Quick | Pace::Mobile => 500.0,
         }
     }
     /// Milliseconds of frames after a change before the next verdict counts, while the new
@@ -39,14 +41,14 @@ impl Pace {
     fn settle_ms(self) -> f64 {
         match self {
             Pace::Gentle => 8_000.0,
-            Pace::Quick => 1_000.0,
+            Pace::Quick | Pace::Mobile => 1_000.0,
         }
     }
     /// Percentage points per change.
     fn step(self) -> u32 {
         match self {
             Pace::Gentle => 10,
-            Pace::Quick => 5,
+            Pace::Quick | Pace::Mobile => 5,
         }
     }
 }
@@ -63,6 +65,8 @@ const MIN_TIMED: usize = 8;
 pub struct DynamicResolution {
     gpu: Vec<f32>,
     window_ms: f64,
+    late_frames: usize,
+    over_budget: usize,
     since_change_ms: f64,
     /// The scale in use, in percent; `None` until the first change (the floor).
     scale: Option<u32>,
@@ -95,33 +99,92 @@ impl DynamicResolution {
         target_fps: u32,
         pace: Pace,
     ) -> Option<u32> {
+        self.observe_batch(gpu_ms.as_slice(), frame_ms, floor, target_fps, pace)
+    }
+
+    fn clear_window(&mut self) {
+        self.gpu.clear();
+        self.window_ms = 0.0;
+        self.late_frames = 0;
+        self.over_budget = 0;
+    }
+
+    /// Keep the current scale through menus and loading. The previous scene's
+    /// partial window must not trigger a resize immediately on return.
+    pub fn interrupt(&mut self) {
+        self.clear_window();
+        self.since_change_ms = 0.0;
+    }
+
+    /// All timestamps that arrived together count, but the display interval
+    /// counts only once. A late GPU sample need not belong to this CPU frame.
+    pub fn observe_batch(
+        &mut self,
+        samples: &[f32],
+        frame_ms: f32,
+        floor: u32,
+        target_fps: u32,
+        pace: Pace,
+    ) -> Option<u32> {
+        let mobile = pace == Pace::Mobile;
+        if mobile && (!frame_ms.is_finite() || frame_ms <= 0.0 || frame_ms > 250.0) {
+            self.interrupt();
+            return None;
+        }
+        let target = 1000.0 / target_fps.max(1) as f32;
         self.window_ms += f64::from(frame_ms);
         self.since_change_ms += f64::from(frame_ms);
-        if let Some(gpu) = gpu_ms {
-            self.gpu.push(gpu);
+        if mobile {
+            // Hold increases during partial recovery too (for example, 46 FPS
+            // on a 60 FPS target), even when an interval is shorter than 25 ms.
+            self.late_frames += usize::from(frame_ms >= 1.25 * target);
+            for &gpu in samples {
+                if gpu.is_finite() && gpu > 0.0 {
+                    self.gpu.push(gpu);
+                    self.over_budget += usize::from(gpu > target);
+                }
+            }
+            // Do not join a few stale readings across a long gap in timestamp delivery.
+            if self.window_ms >= 1_000.0 && self.gpu.len() < MIN_TIMED {
+                self.clear_window();
+                return None;
+            }
+        } else if let Some(&last) = samples.last() {
+            self.gpu.push(last);
         }
-        // A window lasts its time and holds enough timed frames: a slow scene (or timestamps that
-        // arrive with gaps) keeps gathering past the time rather than starting over with too few,
-        // which would never judge the scenes that most need a lower scale. A GPU that can't be
-        // timed gathers nothing and so leaves the scale alone.
-        if self.window_ms < pace.window_ms() || self.gpu.len() < MIN_TIMED {
-            return None;
-        }
-        self.window_ms = 0.0;
-        let timed = std::mem::take(&mut self.gpu);
-        // At or above 100% there is nothing to vary; a change still settling isn't judged yet.
-        if floor >= 100 || self.since_change_ms < pace.settle_ms() {
-            return None;
-        }
-        let gpu = median(timed);
-        let target = 1000.0 / target_fps.max(1) as f32;
         let now = self.scale(floor);
-        let next = if gpu > target * DOWN_ABOVE && now > floor {
+        let missed = mobile && self.late_frames >= 2;
+        // A bad FIFO interval on its own says nothing about pixel cost. Require
+        // repeated GPU overruns too, with a faster response only to severe load.
+        let burst = missed && self.over_budget >= 2 && self.over_budget * 10 >= self.gpu.len();
+        let urgent = burst
+            && self.over_budget * 2 >= self.gpu.len()
+            && self.window_ms >= 250.0
+            && self.since_change_ms >= 500.0
+            && now > floor;
+        // Allow slow scenes extra time to gather eight readings. With no GPU
+        // timestamps there is never a verdict.
+        if (!urgent && self.window_ms < pace.window_ms()) || self.gpu.len() < MIN_TIMED {
+            return None;
+        }
+        // At or above 100% there is nothing to vary; a change still settling isn't judged yet.
+        if floor >= 100 || (!urgent && self.since_change_ms < pace.settle_ms()) {
+            self.clear_window();
+            return None;
+        }
+        let (rank, down_above, up_below) = if mobile {
+            ((self.gpu.len() * 4).div_ceil(5) - 1, 0.92, 0.80)
+        } else {
+            (self.gpu.len() / 2, DOWN_ABOVE, UP_BELOW)
+        };
+        let gpu = *self.gpu.select_nth_unstable_by(rank, f32::total_cmp).1;
+        self.clear_window();
+        let next = if (gpu > target * down_above || burst) && now > floor {
             now.saturating_sub(pace.step()).max(floor)
-        } else if now < 100 {
+        } else if now < 100 && !missed && (!mobile || self.since_change_ms >= 2_000.0) {
             let up = (now + pace.step()).min(100);
             let grown = (up as f32 / now as f32).powi(2);
-            if gpu * grown < target * UP_BELOW {
+            if gpu * grown < target * up_below {
                 up
             } else {
                 now
@@ -136,11 +199,6 @@ impl DynamicResolution {
         self.since_change_ms = 0.0;
         Some(next)
     }
-}
-
-fn median(mut values: Vec<f32>) -> f32 {
-    values.sort_by(f32::total_cmp);
-    values[values.len() / 2]
 }
 
 #[cfg(test)]
@@ -205,6 +263,88 @@ mod tests {
         // 15 ms: under the target, but a step up (75 -> 80%) would make it 17 ms.
         assert_eq!(run(&mut d, 60_000.0, 15.0, 16.0, 75, Pace::Quick), None);
         assert_eq!(d.scale(75), 75);
+    }
+
+    #[test]
+    fn mobile_leaves_headroom_for_repeated_peaks_and_ignores_isolated_stalls() {
+        let mut dynamic = DynamicResolution::new();
+        let mut sample = |delayed_every: usize, regular, delayed| {
+            let mut answer = None;
+            for frame in 1usize..=25 {
+                let gpu = if frame.is_multiple_of(delayed_every) {
+                    delayed
+                } else {
+                    regular
+                };
+                answer = dynamic.observe(Some(gpu), 20.0, 70, 60, Pace::Mobile);
+            }
+            answer
+        };
+        for _ in 0..3 {
+            assert_eq!(sample(25, 8.0, 45.0), None);
+        }
+        assert_eq!(sample(25, 8.0, 45.0), Some(75));
+        assert_eq!(sample(25, 14.0, 45.0), None);
+        assert_eq!(sample(25, 14.0, 45.0), None);
+        assert_eq!(sample(4, 14.0, 16.0), Some(70));
+        assert_eq!(sample(4, 14.0, 16.0), None);
+        assert_eq!(sample(4, 14.0, 16.0), None);
+    }
+
+    #[test]
+    fn mobile_fifo_delays_alone_hold_the_current_scale() {
+        let mut d = DynamicResolution::new();
+        assert_eq!(run(&mut d, 2_000.0, 8.0, 20.0, 70, Pace::Mobile), Some(75));
+        assert_eq!(run(&mut d, 4_000.0, 8.0, 22.0, 70, Pace::Mobile), None);
+        assert_eq!(run(&mut d, 4_000.0, 8.0, 32.0, 70, Pace::Mobile), None);
+        assert_eq!(d.scale(70), 75);
+    }
+
+    #[test]
+    fn mobile_missed_refreshes_confirm_short_gpu_bursts_below_p80() {
+        // Two out of twenty over budget. Each arrives alongside a newer, fast sample.
+        for (interval, expected) in [(20.0, None), (25.0, Some(70))] {
+            let mut d = DynamicResolution::new();
+            run(&mut d, 3_000.0, 8.0, 20.0, 70, Pace::Mobile);
+            let mut answer = None;
+            for i in 0..(500.0 / interval) as usize {
+                let batch: &[f32] = match i {
+                    0 | 5 => &[19.0, 12.0],
+                    1 | 6 | 20.. => &[],
+                    _ => &[12.0],
+                };
+                answer = d.observe_batch(batch, interval, 70, 60, Pace::Mobile);
+            }
+            assert_eq!(answer, expected);
+        }
+    }
+
+    #[test]
+    fn mobile_severe_overload_can_act_after_a_quarter_second() {
+        let mut d = DynamicResolution::new();
+        run(&mut d, 2_500.0, 8.0, 20.0, 72, Pace::Mobile);
+        assert_eq!(run(&mut d, 225.0, 19.0, 25.0, 72, Pace::Mobile), None);
+        assert_eq!(d.observe(Some(19.0), 25.0, 72, 60, Pace::Mobile), Some(72));
+        assert_eq!(run(&mut d, 1_000.0, 19.0, 25.0, 72, Pace::Mobile), None);
+    }
+
+    #[test]
+    fn mobile_stale_missing_and_invalid_samples_cannot_trigger_a_resize() {
+        let mut d = DynamicResolution::new();
+        run(&mut d, 3_000.0, 8.0, 20.0, 70, Pace::Mobile);
+        for _ in 0..7 {
+            d.observe(Some(21.0), 30.0, 70, 60, Pace::Mobile);
+        }
+        for _ in 0..30 {
+            assert_eq!(
+                d.observe_batch(&[f32::NAN, 0.0], 30.0, 70, 60, Pace::Mobile),
+                None
+            );
+        }
+        assert_eq!(d.observe(Some(20.0), 30.0, 70, 60, Pace::Mobile), None);
+        d.interrupt();
+        assert_eq!(run(&mut d, 250.0, 19.0, 25.0, 70, Pace::Mobile), None);
+        assert_eq!(d.scale(70), 75);
     }
 
     #[test]
