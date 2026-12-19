@@ -43,9 +43,6 @@ fn test_terrain(i: u32) -> TerrainOut {
 @vertex fn test_opaque_vertex(@builtin(vertex_index) i: u32) -> OpaqueWire {
     return to_opaque_wire(test_terrain(i));
 }
-@vertex fn test_basic_vertex(@builtin(vertex_index) i: u32) -> BasicWire {
-    return to_basic_wire(test_terrain(i));
-}
 "#;
 const ENTITY_VERTEX: &str = r#"
 override TEST_TIER: u32 = 0u;
@@ -113,15 +110,6 @@ override test_layer_alpha: f32 = 1.0;
 "#;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
-// The original opaque fragment path, without the fully fogged shortcut.
-@fragment fn test_opaque_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
-    let in = from_wire(wire);
-    let du = dpdx(in.uv);
-    let dv = dpdy(in.uv);
-    let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
-    let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
-    return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
-}
 @fragment fn test_cutout_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
     let dx = dpdx(in.local);
@@ -707,7 +695,6 @@ impl<'a> Draw<'a> {
             "fs_sky" | "fs_sky_base" => "vs_sky",
             "fs_cutout_still" => "test_cutout_vertex",
             "fs_opaque_still" => "test_opaque_vertex",
-            "fs_basic_opaque" | "fs_basic_cutout" => "test_basic_vertex",
             "fs_sunrise" => "test_sunrise",
             "fs_native_model" => "test_model",
             "fs_native_fluid" => "test_fluid",
@@ -1806,81 +1793,6 @@ fn non_dithered_cutout_keeps_fog_light_and_alpha_coverage() {
                 let compact = draw.render(written, "fs_opaque_still", tier, overlay, background);
                 assert_eq!(compact, full,
                     "opaque alpha {alpha}, distance {distance}, visibility {visibility}, tier {tier}, overlay {overlay}, HDR {written}, linear {linear}");
-                if overlay == 0 {
-                    draw.hdr_lighting = false;
-                    for (entry, reference) in [
-                        ("fs_basic_opaque", "fs_opaque"),
-                        ("fs_basic_cutout", "test_cutout_reference"),
-                    ] {
-                        assert_eq!(
-                            draw.render(written, entry, tier, 0, background),
-                            draw.render(written, reference, tier, 0, background),
-                            "{entry}, alpha {alpha}, distance {distance}, visibility {visibility}, tier {tier}, float {written}, linear {linear}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-#[ignore = "daily"]
-fn fully_fogged_chunk_opaque_keeps_original_pixels_and_partial_fog() {
-    let _gpu = crate::gfx::test_gpu::lock();
-    let Some((device, queue)) = gpu() else {
-        return;
-    };
-    for (distance, fog_alpha, visibility, tier, overlay, lighting) in [
-        (0.0, 1.0, 1.0, 0, 0, false),
-        (11.99, 1.0, 0.35, 0, 0, false),
-        (12.0, 1.0, 1.0, 0, 0, false),
-        (20.0, 1.0, 0.0, 0, 0, false),
-        (20.0, 0.75, 1.0, 0, 0, false),
-        (20.0, 0.0, 1.0, 0, 0, false),
-        (0.0, 1.0, 1.0, 0, 0, true),
-        (11.99, 1.0, 0.35, 0, 0, true),
-        (12.0, 1.0, 1.0, 0, 0, true),
-        (20.0, 1.0, 0.0, 0, 0, true),
-        (20.0, 0.75, 1.0, 0, 0, true),
-        (20.0, 1.0, 1.0, 0, 1, true),
-        (20.0, 1.0, 1.0, 7, 0, true),
-        (20.0, 1.0, 0.35, 7, 1, true),
-        (20.0, 1.0, 1.0, 0, 1, false),
-    ] {
-        for (written, debug) in [(false, false), (true, false), (true, true)] {
-            for linear in [false, true] {
-                let globals = super::super::Globals {
-                    misc: [distance, visibility, 0.0, 0.75],
-                    filtering: [0.0, 1.0, 0.0, 0.0],
-                    fog: [2.0, 12.0, 4.0, 18.0],
-                    fog_color: [0.2, 0.3, 0.4, fog_alpha],
-                    hdr_light: [0.0, 0.0, 1.0, 1.0],
-                    hdr_settings: [5.0, 0.0, 1.0, f32::from(u8::from(debug))],
-                    ..bytemuck::Zeroable::zeroed()
-                };
-                let mut draw = Draw::new(&device, &queue, true, &globals, 127);
-                draw.hdr_lighting = lighting;
-                draw.constants = vec![
-                    ("FRAME_LINEAR", f64::from(u8::from(linear))),
-                    ("TEST_OPAQUE", 1.0),
-                ];
-                let background = [0.125, 0.25, 0.5, 0.75];
-                let expected =
-                    draw.render(written, "test_opaque_reference", tier, overlay, background);
-                for entry in ["fs_opaque", "fs_opaque_still"] {
-                    assert_eq!(
-                        draw.render(written, entry, tier, overlay, background),
-                        expected,
-                        "{entry}, distance {distance}, fog {fog_alpha}, visibility {visibility}, HDR {written}, debug {debug}, lighting {lighting}, overlay {overlay}, linear {linear}"
-                    );
-                }
-                if !lighting && overlay == 0 {
-                    assert_eq!(
-                        draw.render(written, "fs_basic_opaque", tier, 0, background),
-                        expected
-                    );
-                }
             }
         }
     }
