@@ -378,7 +378,13 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
     var level = 0.0;
     for (var i = 0u; i < count; i++) {
         let l = globals.dynamic_lights[i];
-        level = max(level, l.w - distance(pos, l.xyz));
+        let reach = l.w - level;
+        if reach > 0.0 {
+            let delta = abs(pos - l.xyz);
+            if all(delta <= vec3(reach)) {
+                level = max(level, l.w - length(delta));
+            }
+        }
     }
     return level * 16.0;
 }
@@ -387,7 +393,14 @@ fn native_colored_light(pos: vec3<f32>) -> vec3<f32> {
     for (var i = 0u; i < min(globals.colored_count.x, 16u); i++) {
         let at = globals.colored_lights[i * 2u];
         let color = globals.colored_lights[i * 2u + 1u];
-        rgb += color.rgb * max(0.0, 1.0 - distance(pos, at.xyz) / at.w) * color.a;
+        if at.w > 0.0 {
+            let delta = abs(pos - at.xyz);
+            if all(delta <= vec3(at.w)) {
+                rgb += color.rgb * max(0.0, 1.0 - length(delta) / at.w) * color.a;
+            }
+        } else {
+            rgb += color.rgb * max(0.0, 1.0 - distance(pos, at.xyz) / at.w) * color.a;
+        }
     }
     return min(rgb, vec3(1.0));
 }
