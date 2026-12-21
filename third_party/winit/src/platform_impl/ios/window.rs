@@ -130,10 +130,12 @@ impl Inner {
         if self.boot_console.borrow().is_none() {
             let mtm = MainThreadMarker::new().unwrap();
             let frame = self.view.bounds();
-            let overlay = UIView::initWithFrame(UIView::alloc(mtm), frame);
+            let overlay: Retained<UIView> =
+                unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
             overlay.setBackgroundColor(Some(&UIColor::blackColor()));
             overlay.setUserInteractionEnabled(false);
-            let label = UILabel::initWithFrame(UILabel::alloc(mtm), frame);
+            let label: Retained<UILabel> =
+                unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
             label.setNumberOfLines(0);
             label.setTextColor(Some(&UIColor::whiteColor()));
             overlay.addSubview(&label);
