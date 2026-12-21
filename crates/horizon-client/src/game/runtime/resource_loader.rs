@@ -284,6 +284,8 @@ pub(super) fn run_loading(
         renderer: None,
         boot: horizon_client::hud::HudAtlas::boot(),
         gui: None,
+        #[cfg(target_os = "ios")]
+        boot_renderer: None,
         settings,
         fullscreen: horizon_client::window::FullscreenState::new(false),
         video_modes: Default::default(),
