@@ -1,5 +1,6 @@
 #![allow(clippy::unnecessary_cast)]
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 use objc2::rc::Retained;
@@ -7,8 +8,8 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_foundation::{CGFloat, CGPoint, CGRect, CGSize, MainThreadBound, MainThreadMarker};
 use objc2_ui_kit::{
-    UIApplication, UICoordinateSpace, UIResponder, UIScreen, UIScreenOverscanCompensation,
-    UIViewController, UIWindow,
+    UIApplication, UICoordinateSpace, UIColor, UILabel, UIResponder, UIScreen,
+    UIScreenOverscanCompensation, UIView, UIViewController, UIWindow,
 };
 use tracing::{debug, warn};
 
@@ -112,9 +113,46 @@ pub struct Inner {
     window: Retained<WinitUIWindow>,
     view_controller: Retained<WinitViewController>,
     view: Retained<WinitView>,
+    boot_console: RefCell<Option<(Retained<UIView>, Retained<UILabel>)>>,
+    boot_console_text: RefCell<Option<String>>,
 }
 
 impl Inner {
+    pub fn set_boot_console(&self, text: Option<&str>) {
+        let Some(text) = text else {
+            if let Some((view, _)) = self.boot_console.borrow_mut().take() {
+                view.removeFromSuperview();
+            }
+            *self.boot_console_text.borrow_mut() = None;
+            return;
+        };
+        let unchanged = self.boot_console_text.borrow().as_deref() == Some(text);
+        if self.boot_console.borrow().is_none() {
+            let mtm = MainThreadMarker::new().unwrap();
+            let frame = self.view.bounds();
+            let overlay = UIView::initWithFrame(UIView::alloc(mtm), frame);
+            overlay.setBackgroundColor(Some(&UIColor::blackColor()));
+            overlay.setUserInteractionEnabled(false);
+            let label = UILabel::initWithFrame(UILabel::alloc(mtm), frame);
+            label.setNumberOfLines(0);
+            label.setTextColor(Some(&UIColor::whiteColor()));
+            overlay.addSubview(&label);
+            self.view.addSubview(&overlay);
+            *self.boot_console.borrow_mut() = Some((overlay, label));
+        }
+        if let Some((overlay, label)) = self.boot_console.borrow().as_ref() {
+            let frame = self.view.bounds();
+            overlay.setFrame(frame);
+            label.setFrame(frame);
+            if !unchanged {
+                label.setText(Some(&objc2_foundation::NSString::from_str(text)));
+            }
+        }
+        if !unchanged {
+            *self.boot_console_text.borrow_mut() = Some(text.to_owned());
+        }
+    }
+
     pub fn set_title(&self, _title: &str) {
         debug!("`Window::set_title` is ignored on iOS")
     }
@@ -601,6 +639,8 @@ impl Window {
             window,
             view_controller,
             view,
+            boot_console: RefCell::new(None),
+            boot_console_text: RefCell::new(None),
         };
         Ok(Window {
             inner: MainThreadBound::new(inner, mtm),
