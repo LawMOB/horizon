@@ -150,25 +150,9 @@ impl Loading {
             if !offscreen {
                 self.update_boot_console();
             }
-            let boot_step = startup::step("renderer.boot");
-            match loading_renderer(
-                window.clone(),
-                offscreen,
-                Some(&self.boot),
-                None,
-                None,
-                self.settings.horizon.effective_api(),
-                shader_packs::picked_pack_shape(&self.settings).ray_tracing,
-                self.settings.horizon.ray_tracing,
-            ) {
-                Ok(renderer) => self.renderer = Some(renderer),
-                Err(error) => {
-                    self.error = Some(error);
-                    event_loop.exit();
-                    return;
-                }
-            }
-            drop(boot_step);
+            // Keep the window responsive while resources load. Building a boot renderer here
+            // duplicates the title renderer built when the UI bundle arrives, and its pipelines
+            // are discarded before the title can be shown.
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -342,6 +326,10 @@ impl Loading {
             // No world is open yet: nothing to save.
             event_loop.exit();
             return;
+        }
+        #[cfg(target_os = "ios")]
+        if self.renderer.is_none() {
+            self.update_boot_console();
         }
         if let Err(error) = self.poll_menu_resources() {
             self.error = Some(error);
