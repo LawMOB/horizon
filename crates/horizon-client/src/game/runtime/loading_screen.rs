@@ -61,7 +61,9 @@ pub(super) struct Loading {
     pub(super) boot: horizon_client::hud::HudAtlas,
     pub(super) gui: Option<UiResources>,
     #[cfg(target_os = "ios")]
-    pub(super) boot_renderer: Option<std::sync::mpsc::Receiver<Result<Renderer>>>,
+    pub(super) boot_renderer: Option<
+        std::sync::mpsc::Receiver<std::result::Result<Renderer, String>>,
+    >,
     pub(super) settings: Settings,
     pub(super) fullscreen: horizon_client::window::FullscreenState,
     pub(super) video_modes: horizon_client::window::VideoModeList,
@@ -152,7 +154,8 @@ impl Loading {
             if !offscreen {
                 self.update_boot_console();
             }
-            let (sender, receiver) = std::sync::mpsc::channel::<Result<Renderer>>();
+            let (sender, receiver) =
+                std::sync::mpsc::channel::<std::result::Result<Renderer, String>>();
             self.boot_renderer = Some(receiver);
             let api = self.settings.horizon.effective_api();
             let rays = shader_packs::picked_pack_shape(&self.settings).ray_tracing;
@@ -168,69 +171,73 @@ impl Loading {
                     api,
                     rays,
                     ray_tracing,
-                );
+                )
+                .map_err(|error| error.to_string());
                 drop(boot_step);
                 let _ = sender.send(result);
             });
             return;
         }
-        // The renderer takes seconds to build and winit's window sits white
-        // until the first frame presents, so paint the boot screen on it and
-        // keep repainting it as the console's lines arrive; the wgpu frames
-        // redraw the same design when they start. GDI is unsafe:
-        // horizon-threads holds it (this crate forbids unsafe code).
-        #[cfg(target_os = "windows")]
-        // In the fonts given to `menu_style`; with none, the window stays as it is.
-        let boot_paint_stop = hwnd(&window)
-            .zip(horizon_client::menu_style::get().fonts)
-            .map(|(hwnd, fonts)| {
-                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let repaint_stop = stop.clone();
-                std::thread::spawn(move || {
-                    while !repaint_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        horizon_threads::boot_paint::paint(
-                            hwnd,
-                            fonts.semibold,
-                            fonts.mono,
-                            &horizon_client::logging::recent_lines(),
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(300));
-                    }
+        #[cfg(not(target_os = "ios"))]
+        {
+            // The renderer takes seconds to build and winit's window sits white
+            // until the first frame presents, so paint the boot screen on it and
+            // keep repainting it as the console's lines arrive; the wgpu frames
+            // redraw the same design when they start. GDI is unsafe:
+            // horizon-threads holds it (this crate forbids unsafe code).
+            #[cfg(target_os = "windows")]
+            // In the fonts given to `menu_style`; with none, the window stays as it is.
+            let boot_paint_stop = hwnd(&window)
+                .zip(horizon_client::menu_style::get().fonts)
+                .map(|(hwnd, fonts)| {
+                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let repaint_stop = stop.clone();
+                    std::thread::spawn(move || {
+                        while !repaint_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            horizon_threads::boot_paint::paint(
+                                hwnd,
+                                fonts.semibold,
+                                fonts.mono,
+                                &horizon_client::logging::recent_lines(),
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                        }
+                    });
+                    stop
                 });
-                stop
-            });
-        let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
-        let boot_step = startup::step("renderer.boot");
-        match loading_renderer(
-            window.clone(),
-            offscreen,
-            Some(&self.boot),
-            None,
-            None,
-            self.settings.horizon.effective_api(),
-            shader_packs::picked_pack_shape(&self.settings).ray_tracing,
-            self.settings.horizon.ray_tracing,
-        ) {
-            Ok(r) => self.renderer = Some(r),
-            Err(e) => {
-                #[cfg(target_os = "windows")]
-                if let Some(stop) = &boot_paint_stop {
-                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+            let boot_step = startup::step("renderer.boot");
+            match loading_renderer(
+                window.clone(),
+                offscreen,
+                Some(&self.boot),
+                None,
+                None,
+                self.settings.horizon.effective_api(),
+                shader_packs::picked_pack_shape(&self.settings).ray_tracing,
+                self.settings.horizon.ray_tracing,
+            ) {
+                Ok(r) => self.renderer = Some(r),
+                Err(e) => {
+                    #[cfg(target_os = "windows")]
+                    if let Some(stop) = &boot_paint_stop {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.error = Some(e);
+                    event_loop.exit();
+                    return;
                 }
-                self.error = Some(e);
-                event_loop.exit();
-                return;
             }
-        }
-        drop(boot_step);
-        // The wgpu frames take the window over: stop the boot paint thread
-        // before the first one presents.
-        #[cfg(target_os = "windows")]
-        if let Some(stop) = &boot_paint_stop {
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+            drop(boot_step);
+            // The wgpu frames take the window over: stop the boot paint thread
+            // before the first one presents.
+            #[cfg(target_os = "windows")]
+            if let Some(stop) = &boot_paint_stop {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
 
-        self.window = Some(window);
+            self.window = Some(window);
+        }
     }
     #[cfg(target_os = "ios")]
     fn update_boot_console(&self) {
@@ -259,7 +266,7 @@ impl Loading {
             Some(Ok(Err(error))) => {
                 self.boot_renderer = None;
                 log::error!("Horizon: iOS boot renderer failed: {error}");
-                self.error = Some(error);
+                self.error = Some(std::io::Error::other(error).into());
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 self.boot_renderer = None;
