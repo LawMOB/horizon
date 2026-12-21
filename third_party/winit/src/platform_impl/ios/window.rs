@@ -119,27 +119,30 @@ pub struct Inner {
 
 impl Inner {
     pub fn set_boot_console(&self, text: Option<&str>) {
+        let mtm = MainThreadMarker::new().unwrap();
         let Some(text) = text else {
             if let Some((view, _)) = self.boot_console.borrow_mut().take() {
-                view.removeFromSuperview();
+                unsafe { view.removeFromSuperview() };
             }
             *self.boot_console_text.borrow_mut() = None;
             return;
         };
         let unchanged = self.boot_console_text.borrow().as_deref() == Some(text);
         if self.boot_console.borrow().is_none() {
-            let mtm = MainThreadMarker::new().unwrap();
             let frame = self.view.bounds();
-            let overlay: Retained<UIView> =
-                unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
-            overlay.setBackgroundColor(Some(&UIColor::blackColor()));
-            overlay.setUserInteractionEnabled(false);
-            let label: Retained<UILabel> =
-                unsafe { msg_send_id![mtm.alloc(), initWithFrame: frame] };
-            label.setNumberOfLines(0);
-            label.setTextColor(Some(&UIColor::whiteColor()));
-            overlay.addSubview(&label);
-            self.view.addSubview(&overlay);
+            let (overlay, label) = unsafe {
+                let overlay: Retained<UIView> =
+                    msg_send_id![mtm.alloc(), initWithFrame: frame];
+                overlay.setBackgroundColor(Some(&UIColor::blackColor()));
+                overlay.setUserInteractionEnabled(false);
+                let label: Retained<UILabel> =
+                    msg_send_id![mtm.alloc(), initWithFrame: frame];
+                label.setNumberOfLines(0);
+                label.setTextColor(Some(&UIColor::whiteColor()));
+                overlay.addSubview(&label);
+                self.view.addSubview(&overlay);
+                (overlay, label)
+            };
             *self.boot_console.borrow_mut() = Some((overlay, label));
         }
         if let Some((overlay, label)) = self.boot_console.borrow().as_ref() {
@@ -147,7 +150,7 @@ impl Inner {
             overlay.setFrame(frame);
             label.setFrame(frame);
             if !unchanged {
-                label.setText(Some(&objc2_foundation::NSString::from_str(text)));
+                unsafe { label.setText(Some(&objc2_foundation::NSString::from_str(text))) };
             }
         }
         if !unchanged {
