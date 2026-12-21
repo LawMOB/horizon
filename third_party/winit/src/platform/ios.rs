@@ -97,6 +97,10 @@ impl<T: 'static> EventLoopExtIOS for EventLoop<T> {
 
 /// Additional methods on [`Window`] that are specific to iOS.
 pub trait WindowExtIOS {
+    /// Displays a noninteractive live boot console above the render view.
+    /// Passing `None` removes the console.
+    fn set_boot_console(&self, text: Option<&str>);
+
     /// Sets the [`contentScaleFactor`] of the underlying [`UIWindow`] to `scale_factor`.
     ///
     /// The default value is device dependent, and it's recommended GLES or Metal applications set
@@ -199,6 +203,13 @@ pub trait WindowExtIOS {
 }
 
 impl WindowExtIOS for Window {
+    #[inline]
+    fn set_boot_console(&self, text: Option<&str>) {
+        let text = text.map(str::to_owned);
+        self.window
+            .maybe_queue_on_main(move |window| window.set_boot_console(text.as_deref()));
+    }
+
     #[inline]
     fn safe_area_insets(&self) -> [f64; 4] {
         self.window.maybe_wait_on_main(|window| window.safe_area_insets())
