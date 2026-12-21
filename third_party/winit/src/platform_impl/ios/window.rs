@@ -8,7 +8,7 @@ use objc2::runtime::{AnyObject, NSObject};
 use objc2::{declare_class, msg_send, msg_send_id, mutability, ClassType, DeclaredClass};
 use objc2_foundation::{CGFloat, CGPoint, CGRect, CGSize, MainThreadBound, MainThreadMarker};
 use objc2_ui_kit::{
-    UIApplication, UICoordinateSpace, UIColor, UILabel, UIResponder, UIScreen,
+    UIApplication, UICoordinateSpace, UIColor, UIFont, UILabel, UIResponder, UIScreen,
     UIScreenOverscanCompensation, UIView, UIViewController, UIWindow,
 };
 use tracing::{debug, warn};
@@ -138,6 +138,7 @@ impl Inner {
                 let label: Retained<UILabel> =
                     msg_send_id![mtm.alloc(), initWithFrame: frame];
                 label.setNumberOfLines(0);
+                label.setFont(Some(&UIFont::systemFontOfSize(11.0)));
                 label.setTextColor(Some(&UIColor::whiteColor()));
                 overlay.addSubview(&label);
                 self.view.addSubview(&overlay);
