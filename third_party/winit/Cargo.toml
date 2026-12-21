@@ -423,6 +423,7 @@ features = [
     "UITouch",
     "UITraitCollection",
     "UIColor",
+    "UIFont",
     "UIView",
     "UIViewController",
     "UIWindow",
