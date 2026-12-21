@@ -2,6 +2,8 @@
 //! takes over (`App`), and the checks a start makes first: missing or damaged prepared files,
 //! an unclean last exit, a fullscreen the window system could not show.
 use super::*;
+#[cfg(target_os = "ios")]
+use winit::platform::ios::WindowExtIOS;
 #[path = "loading_screen/app_hook.rs"]
 pub(in crate::game) mod app_hook;
 use app_hook::GameApp;
@@ -58,6 +60,8 @@ pub(super) struct Loading {
     /// The boot screen's atlas, until the pack's GUI atlas replaces it.
     pub(super) boot: horizon_client::hud::HudAtlas,
     pub(super) gui: Option<UiResources>,
+    #[cfg(target_os = "ios")]
+    pub(super) boot_renderer: Option<std::sync::mpsc::Receiver<Result<Renderer>>>,
     pub(super) settings: Settings,
     pub(super) fullscreen: horizon_client::window::FullscreenState,
     pub(super) video_modes: horizon_client::window::VideoModeList,
@@ -141,6 +145,35 @@ impl Loading {
             horizon_threads::system_menu::suppress(hwnd);
         }
         drop(window_step);
+        #[cfg(target_os = "ios")]
+        {
+            let offscreen = self.options.as_ref().is_some_and(|o| o.offscreen);
+            self.window = Some(window.clone());
+            if !offscreen {
+                self.update_boot_console();
+            }
+            let (sender, receiver) = std::sync::mpsc::channel::<Result<Renderer>>();
+            self.boot_renderer = Some(receiver);
+            let api = self.settings.horizon.effective_api();
+            let rays = shader_packs::picked_pack_shape(&self.settings).ray_tracing;
+            let ray_tracing = self.settings.horizon.ray_tracing;
+            std::thread::spawn(move || {
+                let boot_step = startup::step("renderer.boot");
+                let result = loading_renderer(
+                    window,
+                    offscreen,
+                    None,
+                    None,
+                    None,
+                    api,
+                    rays,
+                    ray_tracing,
+                );
+                drop(boot_step);
+                let _ = sender.send(result);
+            });
+            return;
+        }
         // The renderer takes seconds to build and winit's window sits white
         // until the first frame presents, so paint the boot screen on it and
         // keep repainting it as the console's lines arrive; the wgpu frames
@@ -198,6 +231,46 @@ impl Loading {
         }
 
         self.window = Some(window);
+    }
+    #[cfg(target_os = "ios")]
+    fn update_boot_console(&self) {
+        if self.options.as_ref().is_some_and(|options| options.offscreen) {
+            return;
+        }
+        let Some(window) = self.window.as_deref() else {
+            return;
+        };
+        let logs = horizon_client::logging::recent_lines();
+        let first = logs.len().saturating_sub(10);
+        let text = format!("Horizon Rust\n\n{}", logs[first..].join("\n"));
+        window.set_boot_console(Some(&text));
+    }
+    #[cfg(target_os = "ios")]
+    fn poll_boot_renderer(&mut self) {
+        let result = self
+            .boot_renderer
+            .as_ref()
+            .map(|receiver| receiver.try_recv());
+        match result {
+            Some(Ok(Ok(renderer))) => {
+                self.boot_renderer = None;
+                self.renderer = Some(renderer);
+            }
+            Some(Ok(Err(error))) => {
+                self.boot_renderer = None;
+                log::error!("Horizon: iOS boot renderer failed: {error}");
+                self.error = Some(error);
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.boot_renderer = None;
+                let error = std::io::Error::other(
+                    "iOS boot renderer stopped before returning a result",
+                );
+                log::error!("Horizon: {error}");
+                self.error = Some(error.into());
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+        }
     }
     pub(super) fn window_event(
         &mut self,
@@ -298,6 +371,21 @@ impl Loading {
             event_loop.exit();
             return;
         }
+        #[cfg(target_os = "ios")]
+        {
+            self.poll_boot_renderer();
+            if self.error.is_some() {
+                event_loop.exit();
+                return;
+            }
+            if self.renderer.is_none() {
+                self.update_boot_console();
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(16),
+                ));
+                return;
+            }
+        }
         if let Err(error) = self.poll_menu_resources() {
             self.error = Some(error);
             event_loop.exit();
@@ -354,8 +442,14 @@ impl Loading {
         );
         if let Some(renderer) = &mut self.renderer {
             match renderer.render(&frame) {
-                Ok(true) if !console && self.gui.is_some() && self.menu.pending.is_none() => {
-                    self.title_drawn = true;
+                Ok(true) => {
+                    #[cfg(target_os = "ios")]
+                    if let Some(window) = self.window.as_deref() {
+                        window.set_boot_console(None);
+                    }
+                    if !console && self.gui.is_some() && self.menu.pending.is_none() {
+                        self.title_drawn = true;
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => log::warn!("Horizon: loading screen frame failed: {e}"),
