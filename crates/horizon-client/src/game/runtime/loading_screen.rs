@@ -60,10 +60,6 @@ pub(super) struct Loading {
     /// The boot screen's atlas, until the pack's GUI atlas replaces it.
     pub(super) boot: horizon_client::hud::HudAtlas,
     pub(super) gui: Option<UiResources>,
-    #[cfg(target_os = "ios")]
-    pub(super) boot_renderer: Option<
-        std::sync::mpsc::Receiver<std::result::Result<Renderer, String>>,
-    >,
     pub(super) settings: Settings,
     pub(super) fullscreen: horizon_client::window::FullscreenState,
     pub(super) video_modes: horizon_client::window::VideoModeList,
@@ -154,29 +150,25 @@ impl Loading {
             if !offscreen {
                 self.update_boot_console();
             }
-            let (sender, receiver) =
-                std::sync::mpsc::channel::<std::result::Result<Renderer, String>>();
-            self.boot_renderer = Some(receiver);
-            let api = self.settings.horizon.effective_api();
-            let rays = shader_packs::picked_pack_shape(&self.settings).ray_tracing;
-            let ray_tracing = self.settings.horizon.ray_tracing;
-            std::thread::spawn(move || {
-                let boot_step = startup::step("renderer.boot");
-                let result = loading_renderer(
-                    window,
-                    offscreen,
-                    None,
-                    None,
-                    None,
-                    api,
-                    rays,
-                    ray_tracing,
-                )
-                .map_err(|error| error.to_string());
-                drop(boot_step);
-                let _ = sender.send(result);
-            });
-            return;
+            let boot_step = startup::step("renderer.boot");
+            match loading_renderer(
+                window.clone(),
+                offscreen,
+                Some(&self.boot),
+                None,
+                None,
+                self.settings.horizon.effective_api(),
+                shader_packs::picked_pack_shape(&self.settings).ray_tracing,
+                self.settings.horizon.ray_tracing,
+            ) {
+                Ok(renderer) => self.renderer = Some(renderer),
+                Err(error) => {
+                    self.error = Some(error);
+                    event_loop.exit();
+                    return;
+                }
+            }
+            drop(boot_step);
         }
         #[cfg(not(target_os = "ios"))]
         {
@@ -251,33 +243,6 @@ impl Loading {
         let first = logs.len().saturating_sub(10);
         let text = format!("Horizon Rust\n\n{}", logs[first..].join("\n"));
         window.set_boot_console(Some(&text));
-    }
-    #[cfg(target_os = "ios")]
-    fn poll_boot_renderer(&mut self) {
-        let result = self
-            .boot_renderer
-            .as_ref()
-            .map(|receiver| receiver.try_recv());
-        match result {
-            Some(Ok(Ok(renderer))) => {
-                self.boot_renderer = None;
-                self.renderer = Some(renderer);
-            }
-            Some(Ok(Err(error))) => {
-                self.boot_renderer = None;
-                log::error!("Horizon: iOS boot renderer failed: {error}");
-                self.error = Some(std::io::Error::other(error).into());
-            }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.boot_renderer = None;
-                let error = std::io::Error::other(
-                    "iOS boot renderer stopped before returning a result",
-                );
-                log::error!("Horizon: {error}");
-                self.error = Some(error.into());
-            }
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
-        }
     }
     pub(super) fn window_event(
         &mut self,
@@ -377,21 +342,6 @@ impl Loading {
             // No world is open yet: nothing to save.
             event_loop.exit();
             return;
-        }
-        #[cfg(target_os = "ios")]
-        {
-            self.poll_boot_renderer();
-            if self.error.is_some() {
-                event_loop.exit();
-                return;
-            }
-            if self.renderer.is_none() {
-                self.update_boot_console();
-                event_loop.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(16),
-                ));
-                return;
-            }
         }
         if let Err(error) = self.poll_menu_resources() {
             self.error = Some(error);
