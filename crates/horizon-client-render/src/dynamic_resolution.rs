@@ -67,6 +67,7 @@ pub struct DynamicResolution {
     window_ms: f64,
     late_frames: usize,
     over_budget: usize,
+    over_budget_batches: usize,
     since_change_ms: f64,
     /// The scale in use, in percent; `None` until the first change (the floor).
     scale: Option<u32>,
@@ -107,6 +108,7 @@ impl DynamicResolution {
         self.window_ms = 0.0;
         self.late_frames = 0;
         self.over_budget = 0;
+        self.over_budget_batches = 0;
     }
 
     /// Keep the current scale through menus and loading. The previous scene's
@@ -134,16 +136,19 @@ impl DynamicResolution {
         let target = 1000.0 / target_fps.max(1) as f32;
         self.window_ms += f64::from(frame_ms);
         self.since_change_ms += f64::from(frame_ms);
+        let previous_samples = self.gpu.len();
         if mobile {
             // Hold increases during partial recovery too (for example, 46 FPS
             // on a 60 FPS target), even when an interval is shorter than 25 ms.
             self.late_frames += usize::from(frame_ms >= 1.25 * target);
+            let previous_overruns = self.over_budget;
             for &gpu in samples {
                 if gpu.is_finite() && gpu > 0.0 {
                     self.gpu.push(gpu);
                     self.over_budget += usize::from(gpu > target);
                 }
             }
+            self.over_budget_batches += usize::from(self.over_budget > previous_overruns);
             // Do not join a few stale readings across a long gap in timestamp delivery.
             if self.window_ms >= 1_000.0 && self.gpu.len() < MIN_TIMED {
                 self.clear_window();
@@ -157,14 +162,23 @@ impl DynamicResolution {
         // A bad FIFO interval on its own says nothing about pixel cost. Require
         // repeated GPU overruns too, with a faster response only to severe load.
         let burst = missed && self.over_budget >= 2 && self.over_budget * 10 >= self.gpu.len();
+        // iOS normally times every other frame. At 40 FPS eight readings can
+        // take 400 ms or longer. A short window may only lower the scale, and
+        // only on fresh data: one delayed batch or FIFO waits alone never suffice.
+        let confirmed = self.late_frames >= 3
+            && self.over_budget_batches >= 2
+            && self.gpu.len() >= 4
+            && self.gpu.len() > previous_samples
+            && self.over_budget * 5 >= self.gpu.len() * 2
+            && self.window_ms <= 500.0;
+        let severe = self.gpu.len() >= MIN_TIMED && self.over_budget * 2 >= self.gpu.len();
         let urgent = burst
-            && self.over_budget * 2 >= self.gpu.len()
+            && (severe || confirmed)
             && self.window_ms >= 250.0
             && self.since_change_ms >= 500.0
             && now > floor;
-        // Allow slow scenes extra time to gather eight readings. With no GPU
-        // timestamps there is never a verdict.
-        if (!urgent && self.window_ms < pace.window_ms()) || self.gpu.len() < MIN_TIMED {
+        // Standard verdicts, including every increase, still need eight readings.
+        if !urgent && (self.window_ms < pace.window_ms() || self.gpu.len() < MIN_TIMED) {
             return None;
         }
         // At or above 100% there is nothing to vary; a change still settling isn't judged yet.
@@ -326,6 +340,29 @@ mod tests {
         assert_eq!(run(&mut d, 225.0, 19.0, 25.0, 72, Pace::Mobile), None);
         assert_eq!(d.observe(Some(19.0), 25.0, 72, 60, Pace::Mobile), Some(72));
         assert_eq!(run(&mut d, 1_000.0, 19.0, 25.0, 72, Pace::Mobile), None);
+    }
+
+    #[test]
+    fn mobile_sparse_timestamps_respond_to_repeated_missed_refreshes() {
+        // Ten frames in 250 ms, every other one timed. Two of five GPU
+        // readings miss 60 Hz, in distinct batches or in one delayed readback.
+        for separate in [false, true] {
+            let mut d = DynamicResolution::new();
+            run(&mut d, 2_500.0, 8.0, 20.0, 87, Pace::Mobile);
+            assert_eq!(d.scale(87), 92);
+            for i in 0..10 {
+                let samples: &[f32] = match i {
+                    1 if separate => &[18.0],
+                    3 | 5 | 7 => &[14.0],
+                    9 if separate => &[17.5],
+                    9 => &[18.0, 17.5],
+                    _ => &[],
+                };
+                let interval = if i % 2 == 0 { 17.0 } else { 33.0 };
+                let next = d.observe_batch(samples, interval, 87, 60, Pace::Mobile);
+                assert_eq!(next, (separate && i == 9).then_some(87));
+            }
+        }
     }
 
     #[test]
