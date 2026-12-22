@@ -5731,6 +5731,9 @@ impl Renderer {
     /// After a frame given up whose uploads never reached the GPU (#13624): what frames upload
     /// only when it changes is uploaded again.
     fn upload_again(&mut self) {
+        if let Some(flat) = &mut self.flat {
+            flat.forget_indices();
+        }
         self.lightmap_uploaded = false;
         self.lightmap_key = None;
         self.lightmap_from_cpu = false;
@@ -11848,6 +11851,15 @@ impl Renderer {
                 .own_timing
                 .as_mut()
                 .is_some_and(pack_timing::PassTiming::sample_world_stages);
+        // Rotate one overlay group per detailed split sample: at most two extra
+        // boundaries, with all depth needed by a later segment stored until then.
+        let overlay_detail = if profile_world {
+            self.own_timing
+                .as_ref()
+                .and_then(pack_timing::PassTiming::world_overlay_sample)
+        } else {
+            None
+        };
         let final_depth = keep_depth || material.is_some() || msaa_on;
         let keep_depth = final_depth || profile_world;
         let terrain_phase_two = if profile_world {
@@ -13341,7 +13353,11 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
             }
             if profile_world {
-                world_segment!("World overlays", final_depth);
+                if overlay_detail == Some(0) {
+                    world_segment!("World overlay text and cracks");
+                } else {
+                    world_segment!("World overlays", final_depth || overlay_detail.is_some());
+                }
             }
             // Native world text is an ordinary depth-tested overlay, after
             // particles (also after the OIT composite) and before the hand.
@@ -13401,6 +13417,11 @@ impl Renderer {
                     0..1,
                 );
             }
+            if overlay_detail == Some(0) {
+                world_segment!("World overlays remainder", final_depth);
+            } else if overlay_detail == Some(1) {
+                world_segment!("World overlay clouds and weather");
+            }
             if cloud_quads > 0 && !pack_draws_clouds && !oit_on {
                 pass.stage(self.own_timing.as_mut(), "clouds");
                 pass.set_pipeline(&self.cloud_pipeline);
@@ -13429,6 +13450,11 @@ impl Renderer {
                 pass.set_bind_group(0, &self.group, &[]);
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+            }
+            if overlay_detail == Some(1) {
+                world_segment!("World overlays remainder", final_depth);
+            } else if overlay_detail == Some(2) {
+                world_segment!("World overlay border labels and primitives");
             }
             // LevelRenderer: the world border after translucent terrain and weather.
             if let Some(b) = frame.border.as_ref().filter(|_| !frame.title && !oit_on) {
@@ -13466,6 +13492,11 @@ impl Renderer {
                     &mut primitive_stage,
                     world_primitives::STAGES - 1,
                 );
+            }
+            if overlay_detail == Some(2) {
+                world_segment!("World overlays remainder", final_depth);
+            } else if overlay_detail == Some(3) && hand_in_world {
+                world_segment!("World overlay hand", final_depth);
             }
             if hand_in_world {
                 pass.stage(self.own_timing.as_mut(), "hand");
