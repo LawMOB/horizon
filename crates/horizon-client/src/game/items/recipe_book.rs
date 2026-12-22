@@ -76,6 +76,38 @@ struct View {
     /// Visible tabs.
     tabs: Vec<Tab>,
     buttons: Vec<Button>,
+    /// The visible page only. A new view drops its old stacks along with the
+    /// old search/filter results, inventory counts and server recipe revision.
+    shown_page: Option<usize>,
+    shown_buttons: Vec<ButtonView>,
+}
+
+impl View {
+    fn prepare_page(&mut self, book: &Book, page: usize, animations: &[(usize, f32)]) {
+        let first = page * 20;
+        if self.shown_page != Some(page) {
+            self.shown_buttons.clear();
+            for b in self.buttons.iter().skip(first).take(20) {
+                self.shown_buttons.push(ButtonView {
+                    has_craftable: b.craftable(),
+                    entries: b
+                        .entries
+                        .iter()
+                        .map(|e| vec![book.entries[e.0].result.clone()])
+                        .collect(),
+                    anim: 0.0,
+                });
+            }
+            self.shown_page = Some(page);
+        }
+        // The squeeze time changes every frame, independent of the stacks.
+        for (i, button) in self.shown_buttons.iter_mut().enumerate() {
+            button.anim = animations
+                .iter()
+                .find(|e| e.0 == first + i)
+                .map_or(0.0, |e| e.1);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -534,11 +566,16 @@ impl Game<'_> {
     }
     fn ensure_book(&mut self) {
         if self.recipe_ui.book.is_none() {
+            let _build = horizon_client::spans::guard("inventory_book_catalog");
             let mut book = Book::build(self.recipes(), self.items());
             book.set_display_ids(self.display_index());
             // A server numbers and describes its recipes itself.
             self.server_entries_over(&mut book, self.recipe_ui.server_entries.values());
             self.recipe_ui.book = Some(book);
+            // Resource reloads can change results without changing any slot.
+            self.recipe_ui.view = View::default();
+            // The alternatives pop-up also indexes the previous catalog.
+            self.recipe_ui.overlay = None;
         }
         self.ensure_recipe_search();
     }
@@ -560,31 +597,32 @@ impl Game<'_> {
         for s in self.inventory.iter().flatten() {
             (&s.item, s.count, s.damage).hash(&mut h);
         }
+        let crafting = self.active_book() == Some(BookType::Crafting);
         for slot in [
             100usize, 101, 102, 103, 104, 105, 106, 107, 108, 300, 301, 302,
         ] {
-            let stack =
-                if slot < 109 && self.active_book() == Some(BookType::Crafting) || slot >= 300 {
-                    self.slot_mut(slot).clone()
-                } else {
-                    None
-                };
-            stack.map(|s| (s.item, s.count)).hash(&mut h);
+            let stack = if crafting || slot >= 300 {
+                self.slot_mut(slot).as_ref()
+            } else {
+                None
+            };
+            stack.map(|s| (&s.item, s.count)).hash(&mut h);
         }
         self.craft_size.hash(&mut h);
         self.recipe_ui.client_version.hash(&mut h);
         self.book_filtering(book_type).hash(&mut h);
-        self.recipe_ui.tab.map(|t| format!("{t:?}")).hash(&mut h);
+        self.recipe_ui.tab.hash(&mut h);
         self.recipe_ui
             .search
             .as_ref()
-            .map(|s| s.value.clone())
+            .map(|s| &s.value)
             .hash(&mut h);
         book_type.index().hash(&mut h);
         let key = h.finish();
         if key == self.recipe_ui.view_key && !self.recipe_ui.view.tabs.is_empty() {
             return;
         }
+        let _build = horizon_client::spans::guard("inventory_book_rebuild");
         let ui = std::mem::take(&mut self.recipe_ui);
         let view = self.build_view(&ui, book_type);
         self.recipe_ui = ui;
@@ -727,7 +765,11 @@ impl Game<'_> {
             };
             buttons.push(Button { entries });
         }
-        View { tabs, buttons }
+        View {
+            tabs,
+            buttons,
+            ..View::default()
+        }
     }
 
     // ---- geometry ----
@@ -818,7 +860,6 @@ impl Game<'_> {
         let Some(batch) = self.batch_for_size() else {
             return false;
         };
-        self.ensure_book();
         let cursor = self.cursor;
         let (ox, _) = self.inventory_origin(&batch);
         // Clicking a crafting slot drops the ghost recipe (`slotClicked`).
@@ -831,6 +872,9 @@ impl Game<'_> {
         let (bx, by) = self.book_button_pos(book_type, ox, &batch);
         if inside(cursor, bx, by, 20.0, 18.0) {
             let open = !self.book_open(book_type);
+            if open {
+                self.ensure_book();
+            }
             self.level.recipe_book.open[book_type.index()] = open;
             // The open book moves the menu beside it: the build follows now,
             // so this click's hit tests use the new place.
@@ -1900,7 +1944,9 @@ impl Game<'_> {
             return self.draw_mod_book(batch);
         }
         let book_type = self.active_book()?;
-        self.ensure_book();
+        // The toggle and ghost slots don't read the catalog. Opening the
+        // panel, recipe toasts and other consumers still ensure it on demand.
+        self.ensure_recipe_search();
         if !self.shift_down_or_ctrl() {
             self.recipe_ui.time += self.frame_ticks;
         }
@@ -1940,18 +1986,11 @@ impl Game<'_> {
         }
         let in_book = |n: Narratable, i: usize| n.key(key_of(&(group, i))).in_group(group);
         let ui = &self.recipe_ui;
-        let first = ui.page * 20;
-        let shown = ui.view.buttons.iter().skip(first).take(20);
-        if let Some(book) = ui.book.as_ref() {
-            for (n, b) in shown.enumerate() {
+        if ui.view.shown_page == Some(ui.page) {
+            for (n, b) in ui.view.shown_buttons.iter().enumerate() {
                 widgets::narratable(|| {
                     // RecipeButton: the result it shows now.
-                    let results: Vec<Vec<ItemStack>> = b
-                        .entries
-                        .iter()
-                        .map(|e| vec![book.entries[e.0].result.clone()])
-                        .collect();
-                    let stack = screen::display_stack(&results, self.swap_index());
+                    let stack = screen::display_stack(&b.entries, self.swap_index());
                     let item = horizon_client::stations::hover_name(&self.pack.names, &stack);
                     let (x, y) = Self::button_pos(xo, yo, n);
                     in_book(
@@ -2086,6 +2125,10 @@ impl Game<'_> {
             }
             None => Search::default(),
         };
+        let ui = &mut self.recipe_ui;
+        if let Some(book) = ui.book.as_ref() {
+            ui.view.prepare_page(book, ui.page, &ui.button_anim);
+        }
         let ui = &self.recipe_ui;
         let current = ui
             .tab
@@ -2109,46 +2152,22 @@ impl Game<'_> {
             })
             .collect();
         let pages = ui.view.buttons.len().div_ceil(20);
-        let first = ui.page * 20;
-        let (buttons, overlay) = match ui.book.as_ref() {
-            Some(book) => {
-                let buttons: Vec<ButtonView> = ui
-                    .view
-                    .buttons
+        let overlay = ui
+            .overlay
+            .as_ref()
+            .zip(ui.book.as_ref())
+            .map(|(o, book)| OverlayView {
+                x: o.x as i32,
+                y: o.y as i32,
+                recipes: o
+                    .entries
                     .iter()
-                    .enumerate()
-                    .skip(first)
-                    .take(20)
-                    .map(|(n, b)| ButtonView {
-                        has_craftable: b.craftable(),
-                        entries: b
-                            .entries
-                            .iter()
-                            .map(|e| vec![book.entries[e.0].result.clone()])
-                            .collect(),
-                        anim: ui
-                            .button_anim
-                            .iter()
-                            .find(|e| e.0 == n)
-                            .map_or(0.0, |e| e.1),
+                    .map(|&(i, craftable)| OverlayRecipe {
+                        craftable,
+                        cells: screen::overlay_cells(book, &book.entries[i]),
                     })
-                    .collect();
-                let overlay = ui.overlay.as_ref().map(|o| OverlayView {
-                    x: o.x as i32,
-                    y: o.y as i32,
-                    recipes: o
-                        .entries
-                        .iter()
-                        .map(|&(i, craftable)| OverlayRecipe {
-                            craftable,
-                            cells: screen::overlay_cells(book, &book.entries[i]),
-                        })
-                        .collect(),
-                });
-                (buttons, overlay)
-            }
-            None => (Vec::new(), None),
-        };
+                    .collect(),
+            });
         let translate = |key: &str| self.translate_with_fallback(key, key);
         let text_width = |s: &str| HudBatch::text_width(atlas, s) as i32;
         let layout = Layout {
@@ -2159,7 +2178,7 @@ impl Game<'_> {
             filtering: self.book_filtering(book_type),
             search: &search,
             tabs: &tabs,
-            buttons: &buttons,
+            buttons: &ui.view.shown_buttons,
             page: ui.page,
             pages,
             overlay: overlay.as_ref(),
@@ -2371,6 +2390,55 @@ mod request_generation_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visible_recipe_results_follow_page_and_animation() {
+        use super::*;
+        use horizon_client::recipe_book::{Category, Display};
+
+        let mut book = Book::default();
+        for item in ["minecraft:brick", "minecraft:paper"] {
+            book.entries.push(Entry {
+                id: item.to_owned(),
+                display_id: -1,
+                category: Category::CraftingMisc,
+                group: None,
+                display: Display::Shapeless(Vec::new()),
+                result: ItemStack::new(item, 1),
+                variants: Vec::new(),
+                stacks: Vec::new(),
+            });
+        }
+        let mut view = View::default();
+        view.buttons.resize(
+            20,
+            Button {
+                entries: vec![(0, false)],
+            },
+        );
+        view.buttons.push(Button {
+            entries: vec![(1, true), (0, false)],
+        });
+        view.prepare_page(&book, 0, &[]);
+        assert_eq!(view.shown_buttons.len(), 20);
+        assert!(!view.shown_buttons[0].has_craftable);
+        view.prepare_page(&book, 1, &[(20, 15.0)]);
+        assert_eq!(view.shown_buttons.len(), 1);
+        let button = &view.shown_buttons[0];
+        assert!(button.has_craftable);
+        assert_eq!(button.anim, 15.0);
+        assert_eq!(
+            screen::display_stack(&button.entries, 0),
+            ItemStack::new("minecraft:paper", 1)
+        );
+        view.prepare_page(&book, 1, &[]);
+        let button = &view.shown_buttons[0];
+        assert_eq!(button.anim, 0.0);
+        assert_eq!(
+            screen::display_stack(&button.entries, 1),
+            ItemStack::new("minecraft:brick", 1)
+        );
+    }
+
     #[test]
     fn recipe_book_toggle_uses_the_widget_bounds_and_the_selected_sprite() {
         use super::*;
