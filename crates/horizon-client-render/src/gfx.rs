@@ -1602,6 +1602,13 @@ impl LightmapKey {
     }
 }
 
+fn mark_sprite_layers(active: &mut [u64], layers: &[u16]) {
+    for &layer in layers {
+        let layer = layer as usize;
+        active[layer / u64::BITS as usize] |= 1_u64 << (layer % u64::BITS as usize);
+    }
+}
+
 /// Tracks which animated sprite layers have already been processed on the
 /// current game tick so repeated renders of the same tick skip redundant
 /// animation walks and dispatches while still updating newly visible sprites
@@ -8996,6 +9003,8 @@ impl Renderer {
         }
         // Use part of the FIFO wait budget for CPU work before taking a Metal
         // drawable. No GPU commands, timestamp slots or uploads are consumed here.
+        let mut early_origins = false;
+        let mut early_layers = false;
         let early_walk = (cfg!(target_os = "ios")
             && self.surface.is_some()
             && self.config.present_mode == wgpu::PresentMode::Fifo
@@ -9014,6 +9023,30 @@ impl Renderer {
                 planes: frustum(projection),
             };
             self.walk_primary(frame, Frusta(view, None), false);
+            // Prepare CPU scratch only. Don't advance the animation tick or sample a
+            // fade at this point: nextDrawable may block for more than one refresh.
+            let now = Instant::now();
+            early_origins = !self.sections_fading_in(self.chunk_fade_millis(frame.chunk_fade), now)
+                && !self.sections_fading_over_lods(now);
+            if early_origins {
+                self.origins.clear();
+                self.origins.extend(
+                    self.visible
+                        .iter()
+                        .map(|v| section_instance(v.origin, 0, 1.0)),
+                );
+            }
+            early_layers = self.animated_textures
+                && (self.animations.has_modes() || !self.animated_tick.all_done_for(frame.ticks));
+            if early_layers {
+                self.active_animated_layers.fill(0);
+                for v in &self.visible {
+                    mark_sprite_layers(
+                        &mut self.active_animated_layers,
+                        &self.sections.get(v.slot).animated_layers,
+                    );
+                }
+            }
             (views, projection, view, self.occlusion.generation())
         });
         // Waits for the submit thread since the last frame's present (this frame's uploads).
@@ -9671,6 +9704,8 @@ impl Renderer {
         if early_walk.is_none_or(|(_, _, _, generation)| {
             gpu_frame || mirror.is_some() || (culling && self.occlusion.generation() != generation)
         }) {
+            early_origins = false;
+            early_layers = false;
             self.walk_primary(frame, Frusta(view, mirror), gpu_frame);
         }
         let mut visible = std::mem::take(&mut self.visible);
@@ -9780,28 +9815,21 @@ impl Renderer {
             // view mid-tick still animates immediately instead of staying stale.
             if has_modes || !self.animated_tick.all_done_for(frame.ticks) {
                 if cull_inactive {
-                    self.active_animated_layers.fill(0);
+                    let active = &mut self.active_animated_layers;
+                    let primary = if early_layers {
+                        &[][..]
+                    } else {
+                        active.fill(0);
+                        visible.as_slice()
+                    };
                     let lists = self.world_views.sections.sections();
-                    for v in visible.iter().chain(&shadow_visible).chain(lists) {
-                        let s = self.sections.get(v.slot);
-                        for &layer in &*s.animated_layers {
-                            let layer = layer as usize;
-                            self.active_animated_layers[layer / u64::BITS as usize] |=
-                                1_u64 << (layer % u64::BITS as usize);
-                        }
+                    for v in primary.iter().chain(&shadow_visible).chain(lists) {
+                        mark_sprite_layers(active, &self.sections.get(v.slot).animated_layers);
                     }
                     for v in &visible_lods {
                         if let Some(tile) = self.lods.get(&v.key) {
-                            for &layer in &*tile.drawn().animated_layers {
-                                let layer = layer as usize;
-                                self.active_animated_layers[layer / u64::BITS as usize] |=
-                                    1_u64 << (layer % u64::BITS as usize);
-                            }
-                            for &layer in &*tile.mesh.animated_layers {
-                                let layer = layer as usize;
-                                self.active_animated_layers[layer / u64::BITS as usize] |=
-                                    1_u64 << (layer % u64::BITS as usize);
-                            }
+                            mark_sprite_layers(active, &tile.drawn().animated_layers);
+                            mark_sprite_layers(active, &tile.mesh.animated_layers);
                         }
                     }
                     // Visibility is collected before terrain draw commands are recorded,
@@ -9847,7 +9875,6 @@ impl Renderer {
             self.instance_capacity = capacity;
             self.instances = buffer;
         }
-        self.origins.clear();
         let (sections, retiring) = (&self.sections, &self.lod_retiring);
         laps.lap("r_cameras");
         // `LevelRenderer.extractSectionDrawGroups`: each section's `getVisibility`. Once
@@ -9868,14 +9895,18 @@ impl Renderer {
             }
             section_visibility(uploaded.get(&key), fade_ms, now)
         };
+        if !early_origins || shaders_pack || fading_in || fading_over_lods {
+            self.origins.clear();
+            self.origins.extend(visible.iter().map(|v| {
+                let code = fade_code(sections.get(v.slot), &v.key);
+                section_instance(v.origin, code, visibility(v.key))
+            }));
+        }
+        debug_assert_eq!(self.origins.len(), visible.len());
         self.origins.extend(
-            visible
+            visible_lods
                 .iter()
-                .map(|v| {
-                    let code = fade_code(sections.get(v.slot), &v.key);
-                    section_instance(v.origin, code, visibility(v.key))
-                })
-                .chain(visible_lods.iter().map(|v| lod::instance(v.origin, v.fade)))
+                .map(|v| lod::instance(v.origin, v.fade))
                 .chain(
                     shadow_visible
                         .iter()
@@ -11256,6 +11287,7 @@ impl Renderer {
                 let sections = &self.sections;
                 let lods = &self.lods;
                 let (sorted, lists) = (&self.sorted_indices, &self.world_views.sections);
+                let primary_origins = &self.origins[..visible.len()];
                 let phase2 = self.cull.as_ref().filter(|_| culling).map(|c| &c.phase2);
                 crate::spans::time("flatten", || {
                     flat.prepare(
@@ -11281,18 +11313,20 @@ impl Renderer {
                         },
                         phase2,
                         self.translucent_arena.is_some(),
+                        // Reuse the primary instances in draw order. Shadows keep
+                        // their own fade handling and may overwrite a shared id.
                         visible
                             .iter()
-                            .chain(&shadow_visible)
-                            .chain(lists.sections())
-                            .filter_map(|v| {
+                            .zip(primary_origins)
+                            .filter_map(|(v, &origin)| Some((sections.get(v.slot).flat_id?, origin)))
+                            .chain(shadow_visible.iter().chain(lists.sections()).filter_map(|v| {
                                 let section = sections.get(v.slot);
                                 let code = fade_code(section, &v.key);
                                 Some((
                                     section.flat_id?,
                                     section_instance(v.origin, code, visibility(v.key)),
                                 ))
-                            })
+                            }))
                             .chain(visible_lods.iter().filter_map(|v| {
                                 let id = lods[&v.key].drawn().flat_id?;
                                 Some((id, lod::instance(v.origin, v.fade)))
