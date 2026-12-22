@@ -5675,7 +5675,9 @@ impl Game<'_> {
                     Screen::Inventory => {
                         let from = batch.vertices.len();
                         self.draw_inventory(batch);
-                        self.draw_pad_menu_guide(batch, from);
+                        horizon_client::spans::time("inventory_pad_guide", || {
+                            self.draw_pad_menu_guide(batch, from);
+                        });
                     }
                     Screen::Creative => {
                         let from = batch.vertices.len();
