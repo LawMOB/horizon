@@ -1274,6 +1274,8 @@ struct Game<'a> {
     frames: u64,
     /// The glint clock and options, read once per frame (game/interface/item_draw.rs).
     glint_frame: horizon_client::item_render::GlintFrame,
+    #[cfg(target_os = "ios")]
+    inventory_icons: inventory_slots::prewarm::Icons,
     /// Mod block entities' kept geometry (game/modding/native_block_entity_draw.rs).
     kept_block_entities: std::cell::RefCell<native_block_entity_draw::KeptGeometry>,
     /// Mod screens' living scenes, per mod and clock id (game/modding/native_scene_live.rs).
@@ -11240,6 +11242,10 @@ impl Game<'_> {
                         r.gpu_times.clear();
                     }
                     if !exporting {
+                        #[cfg(target_os = "ios")]
+                        if settled {
+                            self.warm_inventory_icons();
+                        }
                         self.limit_frame(settled);
                     }
                     let paused = self.pauses_game();
@@ -11662,6 +11668,8 @@ impl<'a> Game<'a> {
             input_source: play_input::input_source(role),
             frames: 0,
             glint_frame: Default::default(),
+            #[cfg(target_os = "ios")]
+            inventory_icons: Default::default(),
             kept_block_entities: Default::default(),
             live_scenes: Default::default(),
             text_patches: Default::default(),
