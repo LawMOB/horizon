@@ -137,6 +137,10 @@ impl Weather {
         uploads.buffer(encoder, &self.vertices, 0, bytemuck::cast_slice(vertices));
         uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&time));
     }
+    /// A failed buffer resize can leave a nonempty frame with no uploaded streaks.
+    pub(super) fn has_draws(&self) -> bool {
+        self.count >= 4
+    }
     /// The classic pipeline, for its layouts.
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
         &self.pipeline
