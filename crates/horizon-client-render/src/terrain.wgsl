@@ -129,26 +129,25 @@ fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv
     }
     return sprite_grad(at, layer, du, dv);
 }
-// sampleRGSS: four rotated-grid samples of the two nearest mip levels, faded in as the texels
-// shrink below two screen pixels, over sample_nearest.
+// One nearest path for ordinary filtering, near RGSS and the transition band. Inlining
+// sample_nearest at all three sites duplicates the sprite-array switches in Metal.
 fn sample_rgss(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: vec2<f32>,
                sq: vec2<f32>, tiled: bool) -> vec4<f32> {
     let max_sq = max(sq.x, sq.y);
     let min_pixel = pixel.x;
     let min_sq = min_pixel * min_pixel;
-    // Only the side of the mix that has weight is sampled: near texels (blend 0) take
-    // sample_nearest's one tap alone, far ones (blend 1) the rotated grid alone, skipping
-    // both `sqrt(sq)` ops and `smoothstep` outside the narrow (min_pixel, 2*min_pixel) band.
-    if max_sq <= min_sq {
-        return sample_nearest(uv, layer, pixel, du, dv, sqrt(sq), tiled);
-    }
-    let rgss = rotated_grid(uv, layer, pixel, du, dv);
-    if max_sq >= 4.0 * min_sq {
-        return rgss;
+    let nearest_only = u32(globals.filtering.x) != 1u || max_sq <= min_sq;
+    var rgss: vec4<f32>;
+    if !nearest_only {
+        rgss = rotated_grid(uv, layer, pixel, du, dv);
+        // At full weight skip both the square roots and the nearest texture fetch.
+        if max_sq >= 4.0 * min_sq { return rgss; }
     }
     let texel_screen = sqrt(sq);
+    let nearest = sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled);
+    if nearest_only { return nearest; }
     let blend = smoothstep(min_pixel, min_pixel * 2.0, max(texel_screen.x, texel_screen.y));
-    return mix(sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled), rgss, blend);
+    return mix(nearest, rgss, blend);
 }
 // All four taps read one sprite. Choose its array once, not at each offset.
 fn grid_taps(atlas: texture_2d_array<f32>, uv: vec2<f32>, l: i32, exact: f32,
@@ -214,10 +213,7 @@ fn sprite_at(tiled: vec2<f32>, layer: u32, du: vec2<f32>, dv: vec2<f32>) -> vec4
     }
     let pixel = vec2(1.0 / globals.filtering.y);
     let sq = du * du + dv * dv;
-    if u32(globals.filtering.x) == 1u {
-        return sample_rgss(uv, layer, pixel, du, dv, sq, tiled_face);
-    }
-    return sample_nearest(uv, layer, pixel, du, dv, sqrt(sq), tiled_face);
+    return sample_rgss(uv, layer, pixel, du, dv, sq, tiled_face);
 }
 
 // The terrain stages' values, as the code reads them. What crosses from the vertex stage to the
@@ -473,7 +469,8 @@ fn fade_code(w: f32) -> u32 {
 // still leaves out the other's: decided before any of the vertex's work, outside the
 // clip volume, it makes no pixel.
 fn opaque_quad(layer: u32, w: f32) -> bool {
-    return (layer & 0x8000u) != 0u && fade_code(w) == 0u;
+    // A dither code starts at -1. Comparing w directly avoids a floor and conversion per corner.
+    return (layer & 0x8000u) != 0u && w > -1.0;
 }
 fn left_out() -> TerrainOut {
     var out: TerrainOut;
@@ -863,7 +860,12 @@ fn basic_corner(vertex: u32, opaque: bool) -> BasicWire {
     return basic_corner(vertex, false);
 }
 fn basic_finish(wire: BasicWire, texel: vec4<f32>, fogged: f32) -> vec4<f32> {
-    let rgb = mix(globals.fog_color.rgb, texel.rgb * wire.tint_visibility.rgb, wire.tint_visibility.w);
+    // The usual fully visible section needs neither the chunk fade nor the distance fog mix.
+    let lit = texel.rgb * wire.tint_visibility.rgb;
+    if !HDR_WRITE_LIGHT && wire.tint_visibility.w == 1.0 && fogged == 0.0 {
+        return vec4(lit, 1.0);
+    }
+    let rgb = mix(globals.fog_color.rgb, lit, wire.tint_visibility.w);
     return solid_light(mix_fog(vec4(rgb, 1.0), fogged));
 }
 @fragment fn fs_basic_opaque(wire: BasicWire) -> @location(0) vec4<f32> {
