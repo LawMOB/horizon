@@ -716,8 +716,19 @@ impl Game<'_> {
         }
         self.stop_joined_server();
         self.profile.link = ServerLink::Off;
-        self.profile.gpu = GpuSwitch::Off;
+        self.finish_profile_gpu();
         Ok(())
+    }
+
+    // Close the last partial diagnostic window here, even if shutdown or a new
+    // capture follows immediately and there is no intervening redraw.
+    fn finish_profile_gpu(&mut self) {
+        if self.profile.gpu != GpuSwitch::Off {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_keep_timed_frames(false);
+            }
+            self.profile.gpu = GpuSwitch::Off;
+        }
     }
 
     /// The pass timings the running capture asked for, as the renderer shows them now.
@@ -1081,7 +1092,7 @@ impl Game<'_> {
             }
             self.profile.memory_due = None;
             self.profile.memory_pending = None;
-            self.profile.gpu = GpuSwitch::Off;
+            self.finish_profile_gpu();
         }
         if matches!(self.profile.link, ServerLink::Pending) {
             self.join_server_capture();
