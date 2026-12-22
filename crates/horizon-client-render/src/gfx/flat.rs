@@ -94,6 +94,31 @@ pub struct Call {
     pub count: u32,
 }
 
+/// Quad indices at their exact output positions. Other index sources are regenerated.
+#[derive(Default)]
+struct SolidIndexCache {
+    ranges: Vec<Range>,
+}
+
+impl SolidIndexCache {
+    fn reuse(&mut self, ranges: &[Range]) -> bool {
+        if ranges.is_empty() {
+            self.forget();
+            return false;
+        }
+        if self.ranges == ranges {
+            return true;
+        }
+        self.ranges.clear();
+        self.ranges.extend_from_slice(ranges);
+        false
+    }
+
+    fn forget(&mut self) {
+        self.ranges.clear();
+    }
+}
+
 struct CachedGroup<const N: usize> {
     key: BindingKey<wgpu::Buffer, N>,
     group: wgpu::BindGroup,
@@ -155,6 +180,7 @@ pub struct Flat {
     /// Segments of `range_data` by index source: (source, first range,
     /// ranges).
     segments: Vec<(Source, u64, u64)>,
+    solid_indices: SolidIndexCache,
     empty: wgpu::Buffer,
     /// This frame's draw calls: solid ones (phase 1's, then phase 2's when
     /// culling), then translucent ones.
@@ -678,6 +704,7 @@ impl Flat {
             range_capacity: 1,
             range_data: Vec::new(),
             segments: Vec::new(),
+            solid_indices: SolidIndexCache::default(),
             empty: buffer(device, "No sorted indices", 16, storage_usage),
             calls: Vec::new(),
             phase1_calls: 0,
@@ -737,6 +764,7 @@ impl Flat {
         start: u64,
         vertices: u64,
     ) {
+        self.forget_indices();
         let blocks = if page >= TRANSLUCENT_KEYS {
             self.translucent_blocks_per_page
         } else {
@@ -782,9 +810,11 @@ impl Flat {
         self.translucent_blocks_per_page = vertices.div_ceil(GRAIN);
     }
     pub fn remove(&mut self, id: u32) {
+        self.forget_indices();
         self.free_ids.push(id);
     }
     pub fn clear(&mut self) {
+        self.forget_indices();
         self.pages.clear();
         self.groups.clear();
         self.phase2_group = None;
@@ -796,6 +826,7 @@ impl Flat {
     /// them again.
     pub fn take_tables(&mut self, from: &mut Self) {
         self.clear();
+        from.forget_indices();
         self.pages = std::mem::take(&mut from.pages);
         for table in self.pages.iter_mut().flatten() {
             (table.group, table.arena) = (None, None);
@@ -854,8 +885,13 @@ impl Flat {
         }
         true
     }
+    /// The encoder containing the remembered update was discarded, or its buffer changed.
+    pub(super) fn forget_indices(&mut self) {
+        self.solid_indices.forget();
+    }
     /// Lets go of the frame's flat bindings and calls: it draws section by section.
     fn unbind(&mut self) {
+        self.forget_indices();
         self.phase2_group = None;
         self.groups.clear();
         self.calls.clear();
@@ -988,6 +1024,7 @@ impl Flat {
             (self.range_capacity, self.ranges) = (capacity, buffer);
         }
         if let Some((capacity, buffer)) = new_indices {
+            self.forget_indices();
             (self.index_capacity, self.indices) = (capacity, buffer);
         }
         if let Some((capacity, buffer)) = new_calls {
@@ -1067,9 +1104,20 @@ impl Flat {
         } else {
             self.phase2_group = None;
         }
+        // Quads depend only on count, base vertex and destination, all present in Range.
+        // Sorted and Seen write disjoint output positions in the same plan and always run.
+        let quads = self
+            .segments
+            .iter()
+            .find(|(source, ..)| *source == Source::Quads)
+            .map_or(&[][..], |&(_, first, count)| {
+                &self.range_data[first as usize..(first + count) as usize]
+            });
+        let reuse_solid = self.solid_indices.reuse(quads);
         let mut groups = 0;
         for &(source, first, count) in &self.segments {
             let sorted = match source {
+                Source::Quads if reuse_solid => continue,
                 Source::Quads => None,
                 Source::Seen => continue,
                 Source::Sorted(page) => Some(sorted_page(page)),
@@ -1119,6 +1167,9 @@ impl Flat {
             groups += 1;
         }
         self.groups.truncate(groups);
+        if self.groups.is_empty() {
+            return true;
+        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Flatten section draws"),
             timestamp_writes: timing.and_then(|t| t.compute_writes("Flatten")),
@@ -1348,6 +1399,38 @@ impl Flat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solid_indices_reuse_only_identical_outputs_and_forget_lost_frames() {
+        let mut cache = SolidIndexCache::default();
+        let ranges = [[12, QUADS, 64, 0], [6, QUADS, 128, 24]];
+        assert!(!cache.reuse(&ranges));
+        assert!(cache.reuse(&ranges));
+        // Counts, source bases and destinations all affect the generated indices.
+        for (range, field, value) in [
+            (0, 0, 18),
+            (0, 2, 68),
+            (0, 3, 6),
+            (1, 0, 12),
+            (1, 2, 132),
+            (1, 3, 30),
+        ] {
+            let mut changed = ranges;
+            changed[range][field] = value;
+            assert!(!cache.reuse(&changed));
+            assert!(cache.reuse(&changed));
+            assert!(!cache.reuse(&ranges));
+        }
+        // A frame with only other sources can overwrite the remembered output positions.
+        assert!(!cache.reuse(&[]));
+        assert!(!cache.reuse(&ranges));
+        assert!(cache.reuse(&ranges));
+        // Abandoned uploads and replaced destination buffers cannot establish cached contents.
+        cache.forget();
+        assert!(!cache.reuse(&ranges));
+        assert!(!cache.reuse(&[ranges[1], ranges[0]]));
+        assert!(!cache.reuse(&ranges[..1]));
+    }
 
     #[test]
     fn adreno_draws_flat_under_dx12_only() {
