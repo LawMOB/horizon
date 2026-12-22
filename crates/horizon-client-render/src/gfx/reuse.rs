@@ -25,6 +25,8 @@ struct Measurements {
     misses: u64,
     create_time: Duration,
     request_time: Duration,
+    // Variants (HDR, MSAA) of the same render pipeline share a label.
+    pipeline_misses: HashMap<String, (u64, Duration)>,
 }
 
 struct KeptState<T> {
@@ -57,6 +59,16 @@ impl<T: Clone> Kept<T> {
     /// The object kept under `key`, else `make`'s, kept. The lock is not
     /// held while `make` compiles. `started` includes descriptor formatting.
     fn get(&self, key: String, generation: u32, started: Instant, make: impl FnOnce() -> T) -> T {
+        self.get_named(key, generation, started, None, make)
+    }
+    fn get_named(
+        &self,
+        key: String,
+        generation: u32,
+        started: Instant,
+        label: Option<&str>,
+        make: impl FnOnce() -> T,
+    ) -> T {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((object, used)) = state.objects.get_mut(&key) {
             *used = generation;
@@ -77,6 +89,11 @@ impl<T: Clone> Kept<T> {
             measurements.misses += 1;
             measurements.create_time += create_time;
             measurements.request_time += started.elapsed();
+            if let Some(label) = label {
+                let (count, elapsed) = measurements.pipeline_misses.entry(label.into()).or_default();
+                *count += 1;
+                *elapsed += create_time;
+            }
         }
         object
     }
@@ -141,6 +158,14 @@ impl Reuse {
                 measurements.create_time.as_secs_f64() * 1000.0,
                 measurements.request_time.as_secs_f64() * 1000.0,
             );
+            let mut costly: Vec<_> = measurements.pipeline_misses.into_iter().collect();
+            costly.sort_unstable_by_key(|(_, (_, time))| std::cmp::Reverse(*time));
+            for (label, (misses, time)) in costly.into_iter().take(5) {
+                log::info!(
+                    "Horizon renderer: pipeline_cost generation={generation} label={label:?} misses={misses} create_wall_ms={:.3}",
+                    time.as_secs_f64() * 1000.0,
+                );
+            }
         }
     }
     /// How many objects are kept.
@@ -211,9 +236,13 @@ impl On<'_> {
     ) -> wgpu::RenderPipeline {
         let started = Instant::now();
         let key = format!("{descriptor:?}");
-        self.reuse.render.get(key, self.generation, started, || {
-            self.device.create_render_pipeline(descriptor)
-        })
+        self.reuse.render.get_named(
+            key,
+            self.generation,
+            started,
+            descriptor.label,
+            || self.device.create_render_pipeline(descriptor),
+        )
     }
 }
 
