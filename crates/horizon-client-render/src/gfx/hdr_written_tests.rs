@@ -113,6 +113,15 @@ override test_layer_alpha: f32 = 1.0;
 "#;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
+// Frozen opaque fragment before the fully fogged shortcut.
+@fragment fn test_opaque_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
+    let in = from_wire(wire);
+    let du = dpdx(in.uv);
+    let dv = dpdy(in.uv);
+    let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
+    let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
+    return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
+}
 @fragment fn test_cutout_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
     let dx = dpdx(in.local);
@@ -1810,6 +1819,71 @@ fn non_dithered_cutout_keeps_fog_light_and_alpha_coverage() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Fully fogged opaque surfaces retain colour and coverage. Partial fog, cutouts,
+/// HDR lighting and emissive overlays retain their original sampling paths.
+#[test]
+fn fully_fogged_opaque_matches_original_and_preserves_cutouts() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    // alpha, distance, fog alpha, HDR lighting, float writer, linear frame, tier, overlay
+    for (alpha, distance, fog_alpha, lighting, written, linear, tier, overlay) in [
+        (255, 0.0, 1.0, false, false, false, 0, 0),
+        (255, 7.0, 1.0, false, false, false, 0, 0),
+        (255, 11.999, 1.0, false, false, false, 0, 0),
+        (255, 12.0, 1.0, false, false, false, 0, 0),
+        (255, 20.0, 1.0, false, false, false, 0, 0),
+        (127, 20.0, 1.0, false, false, false, 0, 0),
+        (0, 20.0, 1.0, false, false, false, 0, 0),
+        (255, 20.0, 0.75, false, false, false, 0, 0),
+        (255, 20.0, 1.0, true, false, false, 3, 0),
+        (255, 20.0, 1.0, false, true, false, 3, 0),
+        (255, 20.0, 1.0, true, true, false, 3, 0),
+        (255, 20.0, 1.0, true, true, true, 3, 0),
+        (255, 20.0, 1.0, false, false, false, 0, 1),
+        (255, 20.0, 1.0, false, false, true, 0, 0),
+        (255, 20.0, 1.0, false, true, true, 0, 0),
+    ] {
+        let globals = super::super::Globals {
+            misc: [distance, 0.35, 0.0, 0.75],
+            filtering: [0.0, 1.0, 0.0, 0.0],
+            fog: [2.0, 12.0, 4.0, 18.0],
+            fog_color: [0.2, 0.3, 0.4, fog_alpha],
+            hdr_light: [0.0, 0.0, 1.0, 1.0],
+            hdr_settings: [5.0, 0.0, 1.0, 0.0],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let mut draw = Draw::new(&device, &queue, true, &globals, alpha);
+        draw.hdr_lighting = lighting;
+        draw.constants = vec![("FRAME_LINEAR", f64::from(u8::from(linear)))];
+        let background = [0.125, 0.25, 0.5, 0.75];
+        let expected = draw.render(written, "test_opaque_reference", tier, overlay, background);
+        for entry in ["fs_opaque", "fs_opaque_still"] {
+            assert_eq!(
+                draw.render(written, entry, tier, overlay, background),
+                expected,
+                "{entry}, alpha {alpha}, distance {distance}, fog alpha {fog_alpha}, lighting {lighting}, float {written}, linear {linear}, tier {tier}, overlay {overlay}"
+            );
+        }
+        if !lighting && overlay == 0 {
+            assert_eq!(
+                draw.render(written, "fs_basic_opaque", tier, 0, background),
+                expected,
+                "basic opaque, distance {distance}, alpha {alpha}, fog alpha {fog_alpha}"
+            );
+            let cutout = draw.render(written, "test_cutout_reference", tier, 0, background);
+            for entry in ["fs_basic_cutout", "fs_cutout_still"] {
+                assert_eq!(
+                    draw.render(written, entry, tier, 0, background),
+                    cutout,
+                    "{entry}, distance {distance}, alpha {alpha}, fog alpha {fog_alpha}"
+                );
             }
         }
     }
