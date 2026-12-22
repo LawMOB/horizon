@@ -352,18 +352,24 @@ impl Game<'_> {
     }
     /// What a slot shows: the crafting result slots are computed.
     pub(super) fn slot_view(&self, i: usize) -> Option<ItemStack> {
+        self.slot_contents(i).into_owned()
+    }
+    /// Painting can borrow the live stack, even when it carries a large component tree.
+    /// Only computed outputs need an owned value for the duration of the draw.
+    fn slot_contents(&self, i: usize) -> std::borrow::Cow<'_, Option<ItemStack>> {
+        use std::borrow::Cow::{Borrowed, Owned};
         match i {
-            200 => self.craft_result(),
+            200 => Owned(self.craft_result()),
             309 if matches!(self.container_kind(), Some(BlockEntity::Crafter(_))) => {
-                self.crafter_result()
+                Owned(self.crafter_result())
             }
-            i if i >= mount_menu::SADDLE => self.mount_slot(i).clone(),
-            i if i >= stations::INPUT => self.station_slot(i).clone(),
-            500..=503 => self.armor[i - 500].clone(),
-            504 => self.offhand.clone(),
-            i if i >= 300 => self.container_slot(i - 300).clone(),
-            100..=108 => self.craft_grid[i - 100].clone(),
-            _ => self.inventory[i].clone(),
+            i if i >= mount_menu::SADDLE => Borrowed(self.mount_slot(i)),
+            i if i >= stations::INPUT => Borrowed(self.station_slot(i)),
+            500..=503 => Borrowed(&self.armor[i - 500]),
+            504 => Borrowed(&self.offhand),
+            i if i >= 300 => Borrowed(self.container_slot(i - 300)),
+            100..=108 => Borrowed(&self.craft_grid[i - 100]),
+            _ => Borrowed(&self.inventory[i]),
         }
     }
     pub(super) fn craft_result(&self) -> Option<ItemStack> {
@@ -391,13 +397,12 @@ impl Game<'_> {
     }
     pub(super) fn craft_recipe(&self) -> Option<(String, ItemStack)> {
         let n = self.craft_size;
-        let grid: Vec<Option<ItemStack>> = (0..n * n).map(|i| self.craft_grid[i].clone()).collect();
         let scale = |id: i32| self.maps.data.get(&id).map(|m| m.scale);
         self.recipes()
             .find_for(
                 &self.loop_context,
                 horizon_client::crafting::Crafter::player(self.menu_env().player),
-                &grid,
+                &self.craft_grid[..n * n],
                 n,
                 &scale,
             )
@@ -405,32 +410,45 @@ impl Game<'_> {
     }
     pub(super) fn draw_inventory_slots(&mut self, batch: &mut HudBatch, ox: f32, oy: f32) {
         let drag = self.drag_view();
-        for i in self.slots() {
-            let (sx, sy) = self.slot_position(i);
+        let layout = self.built_container(batch).filter(|layout| {
+            layout.origin == (ox, oy)
+                && layout.tabs.is_some() == (self.screen == Screen::Creative)
+                && layout.slots.len() == self.slot_count()
+        });
+        let mut draw = |i: usize, x: f32, y: f32| {
             if i == 504 && self.offhand.is_none() {
-                batch.sprite(
-                    &self.gui.atlas,
-                    "gui/sprites/container/slot/shield",
-                    ox + sx,
-                    oy + sy,
-                );
+                batch.sprite(&self.gui.atlas, "gui/sprites/container/slot/shield", x, y);
             }
             if (500..504).contains(&i) && self.armor[i - 500].is_none() {
-                let icon = ["helmet", "chestplate", "leggings", "boots"][i - 500];
-                batch.sprite(
-                    &self.gui.atlas,
-                    &format!("gui/sprites/container/slot/{icon}"),
-                    ox + sx,
-                    oy + sy,
-                );
+                let icon = [
+                    "gui/sprites/container/slot/helmet",
+                    "gui/sprites/container/slot/chestplate",
+                    "gui/sprites/container/slot/leggings",
+                    "gui/sprites/container/slot/boots",
+                ][i - 500];
+                batch.sprite(&self.gui.atlas, icon, x, y);
             }
-            let stack = self.slot_view(i);
-            self.draw_slot_item(batch, drag.as_ref(), i, &stack, ox + sx, oy + sy);
+            let stack = self.slot_contents(i);
+            self.draw_slot_item(batch, drag.as_ref(), i, &stack, x, y);
+        };
+        if let Some(layout) = layout {
+            // The build already tracks layout revisions, scale and container kind.
+            // Strip the one-pixel hit margin to recover the absolute item origin.
+            for &(slot, [x, y, _, _]) in &layout.slots {
+                draw(slot, x + 1.0, y + 1.0);
+            }
+        } else {
+            for i in self.slots() {
+                let (sx, sy) = self.slot_position(i);
+                draw(i, ox + sx, oy + sy);
+            }
         }
     }
     pub(super) fn draw_inventory(&mut self, batch: &mut HudBatch) {
+        let mut stages = horizon_client::spans::laps();
         screen_info::begin_container("container");
         if self.draw_station(batch) {
+            stages.lap("inventory_station");
             return;
         }
         let (ox, oy) = self.inventory_origin(batch);
@@ -603,22 +621,29 @@ impl Game<'_> {
                 }
             }
         }
+        stages.lap("inventory_layout");
         if self.container.is_none() && self.craft_size != 3 && !self.mount_active() {
             self.draw_inventory_player(batch, ox, oy);
+            stages.lap("inventory_preview");
         }
         self.draw_hovered_slot_highlight(batch, false, ox, oy);
         self.draw_inventory_slots(batch, ox, oy);
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
         self.draw_sort_buttons(batch, ox, oy);
+        stages.lap("inventory_slots");
         let book_tip = self.draw_recipe_book(batch);
+        stages.lap("inventory_book");
         let effect_tip = if self.container.is_none() && self.craft_size == 2 && !self.mount_active()
         {
             self.draw_inventory_effects(batch, (ox, oy), 176)
         } else {
             None
         };
+        stages.lap("inventory_effects");
         let browser_tip = self.draw_mod_browser(batch);
+        stages.lap("inventory_browser");
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+        stages.lap("inventory_foreground");
         if let Some(lines) = book_tip {
             self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
         }
@@ -631,6 +656,7 @@ impl Game<'_> {
         if let Some(tooltip) = browser_tip {
             self.draw_mod_browser_tooltip(batch, tooltip);
         }
+        stages.lap("inventory_tooltip");
     }
 }
 
