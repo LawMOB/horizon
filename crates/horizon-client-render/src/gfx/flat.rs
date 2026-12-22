@@ -116,6 +116,7 @@ const INDEX_INVALIDATIONS: usize = IndexInvalidation::Discarded as usize + 1;
 #[derive(Default)]
 struct SolidIndexCache {
     ranges: Vec<Range>,
+    previous: Vec<Range>,
     invalidated: IndexInvalidation,
 }
 
@@ -128,13 +129,40 @@ impl SolidIndexCache {
         if self.ranges == ranges {
             return true;
         }
+        std::mem::swap(&mut self.previous, &mut self.ranges);
         self.ranges.clear();
         self.ranges.extend_from_slice(ranges);
         false
     }
 
+    /// Keep the full plan in the cache, but dispatch only changed ranges at the
+    /// front of the same aligned segment. A group can disappear or split, so
+    /// match by destination, not ordinal. Other sources' writes occupy gaps in
+    /// these sorted, disjoint ranges; they cannot invalidate a matching range.
+    fn compact(&mut self, quads: &mut [Range]) -> usize {
+        if self.reuse(quads) {
+            return 0;
+        }
+        if self.previous.is_empty() {
+            return quads.len();
+        }
+        let mut old = self.previous.as_slice();
+        let mut dirty = 0;
+        for &range in &self.ranges {
+            while old.first().is_some_and(|prior| prior[3] < range[3]) {
+                old = &old[1..];
+            }
+            if old.first() != Some(&range) {
+                quads[dirty] = range;
+                dirty += 1;
+            }
+        }
+        dirty
+    }
+
     fn forget(&mut self, reason: IndexInvalidation) {
         self.ranges.clear();
+        self.previous.clear();
         self.invalidated = reason;
     }
 }
@@ -145,6 +173,8 @@ struct FlatIndexCounts {
     plans: u64,
     hits: u64,
     misses: u64,
+    partial_hits: u64,
+    partial_reused_indices: u64,
     no_quads: u64,
     quads_ranges: u64,
     reused_indices: u64,
@@ -185,7 +215,7 @@ impl FlatIndexDiagnostics {
 
     fn plan(
         &mut self,
-        reuse: bool,
+        quads: &[Range],
         reason: IndexInvalidation,
         ranges: &[Range],
         segments: &[(Source, u64, u64)],
@@ -200,10 +230,18 @@ impl FlatIndexDiagnostics {
             match source {
                 Source::Quads => {
                     has_quads = true;
-                    self.counts.quads_ranges += count;
-                    if reuse {
+                    let planned = quads.len() as u64;
+                    self.counts.quads_ranges += planned;
+                    if count < planned {
+                        let total: u64 = quads.iter().map(|r| u64::from(r[0])).sum();
+                        self.counts.reused_indices += total - indices;
+                        if count != 0 {
+                            self.counts.partial_hits += 1;
+                            self.counts.partial_reused_indices += total - indices;
+                        }
+                    }
+                    if count == 0 {
                         self.counts.hits += 1;
-                        self.counts.reused_indices += indices;
                     } else {
                         self.counts.misses += 1;
                         self.counts.regenerated_indices += indices;
@@ -238,7 +276,7 @@ impl FlatIndexDiagnostics {
              miss_reason_cold={} miss_reason_ranges_changed={} miss_reason_no_quads={} \
              miss_reason_upload={} miss_reason_remove={} miss_reason_clear={} \
              miss_reason_table_transfer={} miss_reason_fallback={} miss_reason_index_buffer={} \
-             miss_reason_discarded={}",
+             miss_reason_discarded={} partial_hits={} partial_reused_indices={}",
             reason,
             now.duration_since(since).as_secs_f64(),
             c.prepares,
@@ -263,6 +301,8 @@ impl FlatIndexDiagnostics {
             m[IndexInvalidation::Fallback as usize],
             m[IndexInvalidation::IndexBufferReplaced as usize],
             m[IndexInvalidation::Discarded as usize],
+            c.partial_hits,
+            c.partial_reused_indices,
         );
     }
 }
@@ -1199,12 +1239,39 @@ impl Flat {
         if let Some((capacity, buffer)) = new_calls {
             (self.phase2_call_capacity, self.phase2_calls) = (capacity, buffer);
         }
-        uploads.buffer(
-            encoder,
-            &self.ranges,
-            0,
-            bytemuck::cast_slice(&self.range_data),
-        );
+        // Only the index buffer holds the reusable output. Update the cache after
+        // possible growth, and before uploading the compacted metadata.
+        let miss_reason = if self.solid_indices.ranges.is_empty() {
+            self.solid_indices.invalidated
+        } else {
+            IndexInvalidation::RangesChanged
+        };
+        let cache_span = capture_indices.then(|| crate::spans::guard("flat_quads_cache"));
+        if let Some((_, first, count)) = self.segments.iter_mut().find(|s| s.0 == Source::Quads) {
+            let quads = &mut self.range_data[*first as usize..(*first + *count) as usize];
+            *count = self.solid_indices.compact(quads) as u64;
+        } else {
+            self.solid_indices.forget(IndexInvalidation::NoQuads);
+        }
+        drop(cache_span);
+        if capture_indices {
+            self.index_diagnostics.plan(
+                &self.solid_indices.ranges,
+                miss_reason,
+                &self.range_data,
+                &self.segments,
+            );
+        }
+        // On a full hit the leading Quads metadata need not be staged either.
+        // Keep every other segment at its original aligned binding offset.
+        if let Some(&(_, first, _)) = self.segments.iter().find(|s| s.2 != 0) {
+            uploads.buffer(
+                encoder,
+                &self.ranges,
+                first * 16,
+                bytemuck::cast_slice(&self.range_data[first as usize..]),
+            );
+        }
         // Phase 2's calls start empty, each at the start of its room.
         self.phase2_call_data.clear();
         let page_instances = self.page_instances;
@@ -1273,35 +1340,10 @@ impl Flat {
         } else {
             self.phase2_group = None;
         }
-        // Quads depend only on count, base vertex and destination, all present in Range.
-        // Sorted and Seen write disjoint output positions in the same plan and always run.
-        let quads = self
-            .segments
-            .iter()
-            .find(|(source, ..)| *source == Source::Quads)
-            .map_or(&[][..], |&(_, first, count)| {
-                &self.range_data[first as usize..(first + count) as usize]
-            });
-        let miss_reason = if self.solid_indices.ranges.is_empty() {
-            self.solid_indices.invalidated
-        } else {
-            IndexInvalidation::RangesChanged
-        };
-        let cache_span = capture_indices.then(|| crate::spans::guard("flat_quads_cache"));
-        let reuse_solid = self.solid_indices.reuse(quads);
-        drop(cache_span);
-        if capture_indices {
-            self.index_diagnostics.plan(
-                reuse_solid,
-                miss_reason,
-                &self.range_data,
-                &self.segments,
-            );
-        }
         let mut groups = 0;
         for &(source, first, count) in &self.segments {
             let sorted = match source {
-                Source::Quads if reuse_solid => continue,
+                Source::Quads if count == 0 => continue,
                 Source::Quads => None,
                 Source::Seen => continue,
                 Source::Sorted(page) => Some(sorted_page(page)),
@@ -1614,6 +1656,58 @@ mod tests {
         assert!(!cache.reuse(&ranges));
         assert!(!cache.reuse(&[ranges[1], ranges[0]]));
         assert!(!cache.reuse(&ranges[..1]));
+    }
+
+    #[test]
+    fn partial_quad_updates_preserve_matches_across_splits_and_source_changes() {
+        let mut cache = SolidIndexCache::default();
+        let a = [6, QUADS, 64, 0];
+        let b = [12, QUADS, 128, 6];
+        let c = [18, QUADS, 192, 18];
+        let d = [6, QUADS, 256, 36];
+        assert_eq!(cache.compact(&mut [a, b, c, d]), 4);
+
+        // Splitting b shifts c's ordinal but not its output. The last draw
+        // changes its base. Only the three changed draws need workgroups.
+        let split = [[6, QUADS, 128, 6], [6, QUADS, 160, 12]];
+        let changed = [6, QUADS, 320, 36];
+        let next = [a, split[0], split[1], c, changed];
+        let mut work = next;
+        let dirty = cache.compact(&mut work);
+        assert_eq!(&work[..dirty], &[split[0], split[1], changed]);
+
+        let mut stats = FlatIndexDiagnostics::default();
+        stats.plan(
+            &cache.ranges,
+            IndexInvalidation::RangesChanged,
+            &work,
+            &[(Source::Quads, 0, dirty as u64)],
+        );
+        let totals = &stats.counts;
+        assert_eq!((totals.misses, totals.partial_hits), (1, 1));
+        assert_eq!(totals.quads_ranges, 5);
+        assert_eq!(totals.regenerated_indices, 18);
+        assert_eq!(totals.reused_indices, 24);
+        assert_eq!(totals.partial_reused_indices, 24);
+        work = next;
+        assert_eq!(cache.compact(&mut work), 0);
+
+        // Another source takes 6..18 for a frame. Its contents cannot be
+        // reused when Quads return, even though the other ranges still match.
+        assert_eq!(cache.compact(&mut [a, c, changed]), 0);
+        work = next;
+        let dirty = cache.compact(&mut work);
+        assert_eq!(&work[..dirty], &split);
+        for reason in [
+            IndexInvalidation::Uploaded,
+            IndexInvalidation::Discarded,
+            IndexInvalidation::IndexBufferReplaced,
+        ] {
+            cache.forget(reason);
+            work = next;
+            assert_eq!(cache.compact(&mut work), next.len());
+            assert_eq!(work, next);
+        }
     }
 
     #[test]
