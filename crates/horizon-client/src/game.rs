@@ -5612,72 +5612,92 @@ impl Game<'_> {
         } else {
             self.screen
         };
-        let drawn = !dialog && self.draw_screen_with_pre_hook(batch);
-        match screen {
-            _ if !drawn => {}
-            Screen::Paused if self.pause_menu => self.draw_pause_menu(batch),
-            // PauseScreen(false): only its title, at the top.
-            Screen::Paused => {
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-                let title = self.translate_with_fallback("menu.paused", "Game Paused");
-                horizon_client::widgets::begin_screen(|| {
-                    horizon_client::widgets::ScreenInfo::new("paused", title.clone())
+        {
+            let _screen_detail = horizon_client::spans::guard("hud_screen_detail");
+            let drawn = !dialog
+                && horizon_client::spans::time("hud_screen_pre_hook", || {
+                    self.draw_screen_with_pre_hook(batch)
                 });
-                let tw = HudBatch::text_width(&self.gui.atlas, &title);
-                batch.text_with_scratch(
-                    &self.gui.atlas,
-                    &title,
-                    ((batch.width / 2.0).floor() - (tw / 2.0).floor()).floor(),
-                    10.0,
-                    u32::MAX,
-                    true,
-                    &mut glyph_scratch,
-                );
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+            {
+                let _body = horizon_client::spans::guard("hud_screen_body");
+                // Screen ids are static and identify the body in a slow-span path.
+                let _screen = horizon_client::spans::guard(if drawn {
+                    screen.id()
+                } else {
+                    "suppressed"
+                });
+                match screen {
+                    _ if !drawn => {}
+                    Screen::Paused if self.pause_menu => self.draw_pause_menu(batch),
+                    // PauseScreen(false): only its title, at the top.
+                    Screen::Paused => {
+                        self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
+                        let title = self.translate_with_fallback("menu.paused", "Game Paused");
+                        horizon_client::widgets::begin_screen(|| {
+                            horizon_client::widgets::ScreenInfo::new("paused", title.clone())
+                        });
+                        let tw = HudBatch::text_width(&self.gui.atlas, &title);
+                        batch.text_with_scratch(
+                            &self.gui.atlas,
+                            &title,
+                            ((batch.width / 2.0).floor() - (tw / 2.0).floor()).floor(),
+                            10.0,
+                            u32::MAX,
+                            true,
+                            &mut glyph_scratch,
+                        );
+                        self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+                    }
+                    Screen::GameModeSwitcher => self.draw_gamemode_switcher(batch),
+                    Screen::EmoteWheel => self.draw_emote_wheel(batch),
+                    Screen::Dead => self.draw_death_screen(batch),
+                    Screen::Stats => self.draw_stats(batch),
+                    Screen::Advancements => self.draw_advancements(batch),
+                    Screen::Mod => {
+                        self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
+                        self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+                    }
+                    Screen::WorldOptions => self.draw_world_options(batch),
+                    Screen::Friends => self.draw_friends_screen(batch),
+                    Screen::Social => self.draw_social_screen(batch),
+                    Screen::ServerLinks => self.draw_server_links(batch),
+                    Screen::ConfirmLink => self.draw_confirm_link(batch),
+                    Screen::DialogWarning => self.draw_dialog_warning(batch),
+                    Screen::DemoIntro => self.draw_demo_intro(batch),
+                    Screen::CommandBlock => self.draw_command_block(batch),
+                    Screen::BlockEditor => self.draw_block_editor(batch),
+                    Screen::DebugOptions => self.draw_debug_options(batch),
+                    Screen::HudEditor => self.draw_hud_editor(batch),
+                    Screen::Studio => {
+                        self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
+                        self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+                    }
+                    Screen::Inventory => {
+                        let from = batch.vertices.len();
+                        self.draw_inventory(batch);
+                        self.draw_pad_menu_guide(batch, from);
+                    }
+                    Screen::Creative => {
+                        let from = batch.vertices.len();
+                        self.draw_creative(batch);
+                        self.draw_pad_menu_guide(batch, from);
+                    }
+                    Screen::Chat => self.draw_chat_screen(batch),
+                    Screen::Playing | Screen::Options | Screen::Win => {}
+                }
             }
-            Screen::GameModeSwitcher => self.draw_gamemode_switcher(batch),
-            Screen::EmoteWheel => self.draw_emote_wheel(batch),
-            Screen::Dead => self.draw_death_screen(batch),
-            Screen::Stats => self.draw_stats(batch),
-            Screen::Advancements => self.draw_advancements(batch),
-            Screen::Mod => {
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+            {
+                let _scratch = horizon_client::spans::guard("hud_screen_scratch");
+                glyph_scratch.clear();
+                self.hud_glyph_scratch = glyph_scratch;
             }
-            Screen::WorldOptions => self.draw_world_options(batch),
-            Screen::Friends => self.draw_friends_screen(batch),
-            Screen::Social => self.draw_social_screen(batch),
-            Screen::ServerLinks => self.draw_server_links(batch),
-            Screen::ConfirmLink => self.draw_confirm_link(batch),
-            Screen::DialogWarning => self.draw_dialog_warning(batch),
-            Screen::DemoIntro => self.draw_demo_intro(batch),
-            Screen::CommandBlock => self.draw_command_block(batch),
-            Screen::BlockEditor => self.draw_block_editor(batch),
-            Screen::DebugOptions => self.draw_debug_options(batch),
-            Screen::HudEditor => self.draw_hud_editor(batch),
-            Screen::Studio => {
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
-                self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+            // An ordinary screen's Post follows its tooltips. Gameplay editors
+            // own a separate boundary below, at the point they actually draw.
+            if !dialog {
+                horizon_client::spans::time("hud_screen_post_hook", || {
+                    self.draw_screen_with_post_hook(batch);
+                });
             }
-            Screen::Inventory => {
-                let from = batch.vertices.len();
-                self.draw_inventory(batch);
-                self.draw_pad_menu_guide(batch, from);
-            }
-            Screen::Creative => {
-                let from = batch.vertices.len();
-                self.draw_creative(batch);
-                self.draw_pad_menu_guide(batch, from);
-            }
-            Screen::Chat => self.draw_chat_screen(batch),
-            Screen::Playing | Screen::Options | Screen::Win => {}
-        }
-        glyph_scratch.clear();
-        self.hud_glyph_scratch = glyph_scratch;
-        // An ordinary screen's Post follows its tooltips. Gameplay editors
-        // own a separate boundary below, at the point they actually draw.
-        if !dialog {
-            self.draw_screen_with_post_hook(batch);
         }
         layers.lap("hud_screen");
         self.draw_saving_indicator(batch);
