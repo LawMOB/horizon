@@ -90,6 +90,7 @@ fn more_sprite_arrays(terrain: &str) -> String {
     for (call, args) in [
         ("textureSampleGrad", "sprite_sampler, uv, l, dx, dy"),
         ("textureSampleLevel", "sprite_sampler, uv, l, lod"),
+        ("grid_taps", "uv, l, exact, d0, d1"),
     ] {
         let default = format!("default: {{ return {call}(sprites_7, {args}); }}");
         let cases: String = (SPRITE_ARRAYS - 1..MORE_SPRITE_ARRAYS - 1)
@@ -188,7 +189,7 @@ struct EntityPipelineOptions<'a> {
     bias: wgpu::DepthBiasState,
     blend: wgpu::BlendState,
     clouds: bool,
-    /// `vs_entity` for the entity vertex layout. Clouds still enter at `vs_cloud`.
+    /// Vertex entry point for the entity vertex layout.
     vertex: &'a str,
     fragment: &'a str,
     write_mask: wgpu::ColorWrites,
@@ -222,7 +223,7 @@ fn entity_pipeline_factory<'a>(
             layout: Some(if clouds { cloud_layout } else { entity_layout }),
             vertex: wgpu::VertexState {
                 module: entity_shader,
-                entry_point: Some(if clouds { "vs_cloud" } else { vertex }),
+                entry_point: Some(vertex),
                 compilation_options: Default::default(),
                 buffers: entity_vertex,
             },
@@ -3302,6 +3303,8 @@ impl Renderer {
                 ..pair(fragment, 1)
             }
         };
+        // Sky and line shaders read no sprites. Keep their descriptors identical
+        // across the title and world atlases, including the frame-format overrides.
         let pipeline = |label: &str,
                         vertex: &str,
                         fragment: &str,
@@ -3311,7 +3314,8 @@ impl Renderer {
                         depth_write: bool,
                         depth_test: bool,
                         blend: Option<wgpu::BlendState>| {
-            pipeline_in(
+            pipeline_with(
+                &[],
                 &layout,
                 label,
                 vertex,
@@ -3322,78 +3326,20 @@ impl Renderer {
                 depth_write,
                 depth_test,
                 blend,
+                None,
+                1,
             )
         };
         let tri = wgpu::PrimitiveTopology::TriangleList;
-        let solid = solid_in(
+        // Mirrored views flip winding; their translucent pass always uses wide vertices.
+        let translucent_flipped = pipeline_in(
             &layout,
-            "Terrain solid",
-            "vs_terrain",
-            "fs_solid",
-            &terrain_buffers,
-            wgpu::Face::Back,
-        );
-        // `solid` in two passes (terrain.wgsl's `opaque_quad`, `mesher::Part`), for the
-        // world pass without a shader pack: no cutout first, through a shader that never
-        // discards, then the rest.
-        let solid_opaque = solid_in(
-            &layout,
-            "Terrain solid opaque",
-            "vs_terrain_opaque",
-            "fs_opaque_still",
-            &terrain_buffers,
-            wgpu::Face::Back,
-        );
-        let solid_cutout = solid_in(
-            &layout,
-            "Terrain solid cutout",
-            "vs_terrain_cutout",
-            "fs_solid",
-            &terrain_buffers,
-            wgpu::Face::Back,
-        );
-        let solid_cutout_still = solid_in(
-            &layout,
-            "Terrain cutout without dither",
-            "vs_terrain_cutout_still",
-            "fs_cutout_still",
-            &terrain_buffers,
-            wgpu::Face::Back,
-        );
-        // The water mirror's camera sees the world from the other side of the plane, and a
-        // mirrored world view's picture is flipped (`world_views::Flipped`): each turns the
-        // winding round, so their terrain culls the front.
-        let front = |label, fragment, blend| {
-            pipeline(
-                label,
-                "vs_terrain",
-                fragment,
-                &terrain_buffers,
-                tri,
-                Some(wgpu::Face::Front),
-                true,
-                true,
-                blend,
-            )
-        };
-        let solid_mirror = front("Terrain solid (mirrored)", "fs_solid_mirror", None);
-        let flipped = solid_in(
-            &layout,
-            "Terrain solid (flipped)",
-            "vs_terrain",
-            "fs_solid",
-            &terrain_buffers,
-            wgpu::Face::Front,
-        );
-        let alpha = Some(alpha_blend);
-        let translucent_flipped = front("Terrain translucent (flipped)", "fs_translucent", alpha);
-        let translucent = pipeline(
-            "Terrain translucent",
+            "Terrain translucent (flipped)",
             "vs_terrain",
             "fs_translucent",
             &terrain_buffers,
             tri,
-            Some(wgpu::Face::Back),
+            Some(wgpu::Face::Front),
             true,
             true,
             Some(alpha_blend),
@@ -3428,8 +3374,7 @@ impl Renderer {
                                fragment: &str,
                                buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
                                blend: Option<wgpu::BlendState>| {
-            let mut constants = sprite_constants.to_vec();
-            constants.extend(linear_blend::frame_constants(frame_format, linear_light));
+            let constants = linear_blend::frame_constants(frame_format, linear_light);
             kept.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
@@ -3547,10 +3492,7 @@ impl Renderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_depth_reset"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &sprite_constants,
-                    ..Default::default()
-                },
+                compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: frame_format,
                     blend: None,
@@ -3622,7 +3564,7 @@ impl Renderer {
         // overlays' format where that isn't the frame's.
         let crosshair = |coverage| {
             pipeline_with(
-                &sprite_constants,
+                &[],
                 &layout,
                 "3d crosshair",
                 "vs_debug_line",
@@ -4015,7 +3957,7 @@ impl Renderer {
             label: Some("Horizon entities"),
             source: wgpu::ShaderSource::Wgsl(entity_shader().into()),
         });
-        let static_entity_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let static_entity_shader = kept.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Horizon static block entities"),
             source: wgpu::ShaderSource::Wgsl(static_entity_shader().into()),
         });
@@ -4024,7 +3966,7 @@ impl Renderer {
             entries: &entity_binding_entries(),
         });
         let static_entity_bindings =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            kept.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Static block-entity transform"),
                 entries: &[entry(
                     0,
@@ -4036,8 +3978,9 @@ impl Renderer {
                     },
                 )],
             });
-        let weather = weather::Weather::new(
+        let weather = weather::Weather::with_reuse(
             &device,
+            &kept,
             (frame_format, linear_light),
             &entity_bindings,
             &entity_shader,
@@ -4182,7 +4125,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&entity_bindings)],
             ..Default::default()
         });
-        let static_entity_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let static_entity_layout = kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Static block-entity layout"),
             bind_group_layouts: &[Some(&entity_bindings), Some(&static_entity_bindings)],
             ..Default::default()
@@ -4260,8 +4203,16 @@ impl Renderer {
                 bias,
                 blend,
                 clouds,
-                vertex: "vs_entity",
-                fragment: "fs_entity",
+                vertex: if clouds {
+                    "vs_cloud_classic"
+                } else {
+                    "vs_entity"
+                },
+                fragment: if clouds {
+                    "fs_cloud_classic"
+                } else {
+                    "fs_entity"
+                },
                 write_mask: wgpu::ColorWrites::ALL,
             })
         };
@@ -4441,7 +4392,7 @@ impl Renderer {
             })
         });
         let static_entity_pipeline =
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            kept.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("Static block entities"),
                 layout: Some(&static_entity_layout),
                 vertex: wgpu::VertexState {
@@ -4938,63 +4889,64 @@ impl Renderer {
         // With flat draws' page groups the per-section solid draws read their vertices from
         // the page too (`Flat::page_group`), in either layout of the solid quads
         // (`mesher::packed`): only the origins stay a vertex buffer, at slot 1.
-        let (solid, solid_opaque, solid_cutout, solid_cutout_still, solid_mirror, flipped) =
-            match &flat {
-            Some(f) => {
-                let pulled_layout = kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("Horizon terrain layout (pulled)"),
-                    bind_group_layouts: &[Some(&bindings), Some(&f.draw_layout)],
-                    ..Default::default()
-                });
-                let origins = [None, terrain_buffers[1].clone()];
-                let solid = |label: &str, vertex: &str, fragment: &str, cull| {
-                    solid_in(&pulled_layout, label, vertex, fragment, &origins, cull)
-                };
-                let (back, front) = (wgpu::Face::Back, wgpu::Face::Front);
-                (
-                    solid("Terrain solid", "vs_section", "fs_solid", back),
-                    solid(
-                        "Terrain solid opaque",
-                        "vs_section_opaque",
-                        "fs_opaque_still",
-                        back,
-                    ),
-                    solid(
-                        "Terrain solid cutout",
-                        "vs_section_cutout",
-                        "fs_solid",
-                        back,
-                    ),
-                    solid(
-                        "Terrain cutout without dither",
-                        "vs_section_cutout_still",
-                        "fs_cutout_still",
-                        back,
-                    ),
-                    pipeline_in(
-                        &pulled_layout,
-                        "Terrain solid (mirrored)",
-                        "vs_section",
-                        "fs_solid_mirror",
-                        &origins,
-                        tri,
-                        Some(front),
-                        true,
-                        true,
-                        None,
-                    ),
-                    solid("Terrain solid (flipped)", "vs_section", "fs_solid", front),
-                )
-            }
+        // Pick the layout before compiling. Building the wide versions first only
+        // to replace them here also compiled their HDR and MSAA variants.
+        let pulled_layout = flat.as_ref().map(|f| {
+            kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Horizon terrain layout (pulled)"),
+                bind_group_layouts: &[Some(&bindings), Some(&f.draw_layout)],
+                ..Default::default()
+            })
+        });
+        let origins = [None, terrain_buffers[1].clone()];
+        let (section_layout, section_buffers, [base, opaque, cutout, still]) = match &pulled_layout {
+            Some(pulled) => (
+                pulled,
+                &origins,
+                [
+                    "vs_section",
+                    "vs_section_opaque",
+                    "vs_section_cutout",
+                    "vs_section_cutout_still",
+                ],
+            ),
             None => (
-                solid,
-                solid_opaque,
-                solid_cutout,
-                solid_cutout_still,
-                solid_mirror,
-                flipped,
+                &layout,
+                &terrain_buffers,
+                [
+                    "vs_terrain",
+                    "vs_terrain_opaque",
+                    "vs_terrain_cutout",
+                    "vs_terrain_cutout_still",
+                ],
             ),
         };
+        let section = |label: &str, vertex: &str, fragment: &str, cull| {
+            solid_in(section_layout, label, vertex, fragment, section_buffers, cull)
+        };
+        let (back, front) = (wgpu::Face::Back, wgpu::Face::Front);
+        let solid = section("Terrain solid", base, "fs_solid", back);
+        let solid_opaque = section("Terrain solid opaque", opaque, "fs_opaque_still", back);
+        let solid_cutout = section("Terrain solid cutout", cutout, "fs_solid", back);
+        let solid_cutout_still = section(
+            "Terrain cutout without dither",
+            still,
+            "fs_cutout_still",
+            back,
+        );
+        let solid_mirror = pipeline_in(
+            section_layout,
+            "Terrain solid (mirrored)",
+            base,
+            "fs_solid_mirror",
+            section_buffers,
+            tri,
+            Some(front),
+            true,
+            true,
+            None,
+        );
+        let flipped = section("Terrain solid (flipped)", base, "fs_solid", front);
         // The solid quads in the compact layout where every pass reads it; the first world
         // frames settle it for the picked pack (`follow_packed_layout`).
         let packed_quads = flat.is_some() && !pack_starts_wide && packed_wanted();
@@ -5030,27 +4982,31 @@ impl Renderer {
             .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
             && indirect_execution;
         let multi_draw_limit = native_multi_draw_limit(&adapter, multi_draw);
-        let translucent = match &flat {
-            Some(f) if translucent_pulled(&adapter.get_info(), multi_draw, true) => {
-                let layout = kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("Horizon terrain layout (pulled)"),
-                    bind_group_layouts: &[Some(&bindings), Some(&f.draw_layout)],
-                    ..Default::default()
-                });
-                pipeline_in(
-                    &layout,
-                    "Terrain translucent (pulled)",
-                    "vs_section",
-                    "fs_translucent",
-                    &[None, terrain_buffers[1].clone()],
-                    tri,
-                    Some(wgpu::Face::Back),
-                    true,
-                    true,
-                    Some(alpha_blend),
-                )
-            }
-            _ => translucent,
+        let translucent = match &pulled_layout {
+            Some(pulled) if translucent_pulled(&adapter.get_info(), multi_draw, true) => pipeline_in(
+                pulled,
+                "Terrain translucent (pulled)",
+                "vs_section",
+                "fs_translucent",
+                &origins,
+                tri,
+                Some(back),
+                true,
+                true,
+                Some(alpha_blend),
+            ),
+            _ => pipeline_in(
+                &layout,
+                "Terrain translucent",
+                "vs_terrain",
+                "fs_translucent",
+                &terrain_buffers,
+                tri,
+                Some(back),
+                true,
+                true,
+                Some(alpha_blend),
+            ),
         };
         let batchable = translucent_batchable(&adapter.get_info(), multi_draw);
         crate::graphics::offer_translucent_batching(batchable);
@@ -5144,6 +5100,8 @@ impl Renderer {
             overlay_format,
         );
         let panorama = panorama::Panorama::new(&device, frame_format, panorama_faces);
+        // Ask for the clipped entity pipeline before pruning the previous generation.
+        let views = world_views::Kept::new(flipped, translucent_flipped, entity_pipeline_with);
         drop(pipelines_step);
         reuse.finish(generation);
         if previous.is_some() {
@@ -5173,7 +5131,6 @@ impl Renderer {
             world_primitives::DEFAULT_CAPACITY,
             world_primitives::DEFAULT_CAPACITY,
         );
-        let views = world_views::Kept::new(flipped, translucent_flipped, entity_pipeline_with);
         bound.kept = true;
         Ok(Self {
             msaa,
@@ -16112,7 +16069,7 @@ mod tests {
             .filter(|(_, v)| v.name.as_deref().is_some_and(|n| n.starts_with("sprites")))
             .count();
         assert_eq!(arrays, MORE_SPRITE_ARRAYS as usize);
-        for call in ["textureSampleGrad", "textureSampleLevel"] {
+        for call in ["textureSampleGrad", "textureSampleLevel", "grid_taps"] {
             assert!(source.contains(&format!("case 7u: {{ return {call}(sprites_7,")));
             assert!(source.contains(&format!("default: {{ return {call}(sprites_15,")));
         }
