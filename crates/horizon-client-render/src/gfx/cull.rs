@@ -83,24 +83,42 @@ pub(super) fn gate(section_share: f32, index_share: f32, stamp: u32) -> (bool, b
     (!probe || stamp.is_multiple_of(PROBE), probe)
 }
 
+type TiledView = (glam::DVec3, f32, f32);
+
 #[derive(Default)]
 pub(super) struct TiledGate {
     active: bool,
     weak: u8,
-    cooldown: u8,
-    view: Option<(glam::DVec3, f32, f32)>,
+    skipped: u8,
+    retry_after: u8,
+    probe_view: Option<TiledView>,
+    view: Option<TiledView>,
     max_age: u32,
 }
 
 impl TiledGate {
+    const IDLE: u8 = 32;
+    const RETRY: u8 = 8;
+
+    fn moved(from: TiledView, to: TiledView, distance: f64, degrees: f32) -> bool {
+        let (position, old_yaw, old_pitch) = from;
+        let (camera, yaw, pitch) = to;
+        let turn = (yaw - old_yaw + 180.0).rem_euclid(360.0) - 180.0;
+        camera.distance_squared(position) >= distance * distance
+            || turn.abs().max((pitch - old_pitch).abs()) >= degrees
+    }
+
     pub(super) fn update_view(&mut self, camera: glam::DVec3, yaw: f32, pitch: f32) {
-        let last = self.view.replace((camera, yaw, pitch));
-        let moving = last.is_some_and(|(position, old_yaw, old_pitch)| {
-            let turn = (yaw - old_yaw + 180.0).rem_euclid(360.0) - 180.0;
-            camera.distance_squared(position) >= 0.25
-                || turn.abs().max((pitch - old_pitch).abs()) >= 4.0
-        });
+        let view = (camera, yaw, pitch);
+        let last = self.view.replace(view);
+        let moving = last.is_some_and(|old| Self::moved(old, view, 0.5, 4.0));
         self.max_age = if moving { READBACKS as u32 } else { RETEST * 2 };
+    }
+
+    fn pause(&mut self, frames: u8) {
+        self.skipped = 0;
+        self.retry_after = frames;
+        self.probe_view = self.view;
     }
 
     fn observe(&mut self, probe: bool, sections: f32, hidden: f32, redrawn: f32) {
@@ -113,7 +131,7 @@ impl TiledGate {
                 self.weak += 1;
                 if self.weak >= 3 || costly {
                     self.active = false;
-                    self.cooldown = if costly { 8 } else { 32 };
+                    self.pause(if costly { Self::RETRY } else { Self::IDLE });
                 }
             } else {
                 self.weak = 0;
@@ -123,12 +141,21 @@ impl TiledGate {
 
     fn next_frame(&mut self) -> (bool, bool) {
         if self.active {
-            (true, false)
-        } else if self.cooldown == 0 {
-            self.cooldown = 32;
+            return (true, false);
+        }
+        // A weak result from an open view need not apply after entering cover.
+        // Compare to the last probe/exit, so gradual pans count too. Even when
+        // moving continuously leave time for readback between full probes.
+        let changed = self.skipped >= Self::RETRY
+            && self
+                .probe_view
+                .zip(self.view)
+                .is_some_and(|(old, view)| Self::moved(old, view, 4.0, 16.0));
+        if self.skipped >= self.retry_after || changed {
+            self.pause(Self::IDLE);
             (true, true)
         } else {
-            self.cooldown -= 1;
+            self.skipped += 1;
             (false, false)
         }
     }
@@ -1735,6 +1762,45 @@ mod tests {
         assert_eq!(adaptive.next_frame(), (true, true));
         adaptive.observe(true, 0.6, 0.12, 0.0);
         assert_eq!(adaptive.next_frame(), (false, false));
+    }
+
+    #[test]
+    fn tiled_reprobes_a_changed_view_without_probing_every_frame() {
+        let mut gate = TiledGate::default();
+        gate.update_view(glam::DVec3::ZERO, 170.0, 0.0);
+        assert_eq!(gate.next_frame(), (true, true));
+        gate.observe(true, 0.2, 0.05, 0.0);
+        // Small per-frame turns across the wrap add up to a new view.
+        for yaw in [172.0, 174.0, 176.0, 178.0, -180.0, -178.0, -176.0, -174.0] {
+            gate.update_view(glam::DVec3::ZERO, yaw, 0.0);
+            assert_eq!(gate.next_frame(), (false, false));
+        }
+        gate.update_view(glam::DVec3::ZERO, -172.0, 0.0);
+        assert_eq!(gate.next_frame(), (true, true));
+        gate.observe(true, 0.4, 0.3, 0.0);
+        assert_eq!(gate.next_frame(), (true, false));
+        for _ in 0..3 {
+            gate.observe(false, 0.3, 0.04, 0.0);
+        }
+        // Moving into cover can also expedite a probe after weak savings.
+        gate.update_view(glam::DVec3::X * 5.0, -172.0, 0.0);
+        for _ in 0..8 {
+            assert_eq!(gate.next_frame(), (false, false));
+        }
+        assert_eq!(gate.next_frame(), (true, true));
+    }
+
+    #[test]
+    fn tiled_keeps_the_long_cooldown_for_small_movements() {
+        let mut gate = TiledGate::default();
+        gate.update_view(glam::DVec3::ZERO, 179.0, 0.0);
+        assert_eq!(gate.next_frame(), (true, true));
+        gate.observe(true, 0.2, 0.03, 0.0);
+        gate.update_view(glam::DVec3::X, -179.0, 1.0);
+        for _ in 0..32 {
+            assert_eq!(gate.next_frame(), (false, false));
+        }
+        assert_eq!(gate.next_frame(), (true, true));
     }
 
     fn translate_compute_entry(
