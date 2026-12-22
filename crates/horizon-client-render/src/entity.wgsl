@@ -69,7 +69,6 @@ struct Out {
     @location(8) back_color: vec4<f32>,
     // entity.vsh's lightMapColor, multiplied in after the overlay.
     @location(9) light_color: vec4<f32>,
-    @location(10) @interpolate(flat) weather_rect: vec4<f32>,
     // The `GLINT_TEXTURING` sample for overlay 7 (item foil), or the model UV
     // `ARMOR_ENTITY_GLINT_TEXTURING` scrolls for overlay 36 (armour), or the
     // dissolve mask's atlas UV for overlay 38.
@@ -111,13 +110,7 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
     var level = 0.0;
     for (var i = 0u; i < count; i++) {
         let l = globals.dynamic_lights[i];
-        let reach = l.w - level;
-        if reach > 0.0 {
-            let delta = abs(pos - l.xyz);
-            if all(delta <= vec3(reach)) {
-                level = max(level, l.w - length(delta));
-            }
-        }
+        level = max(level, l.w - distance(pos, l.xyz));
     }
     return level * 16.0;
 }
@@ -126,14 +119,7 @@ fn native_colored_light(pos: vec3<f32>) -> vec3<f32> {
     for (var i = 0u; i < min(globals.colored_count.x, 16u); i++) {
         let at = globals.colored_lights[i * 2u];
         let color = globals.colored_lights[i * 2u + 1u];
-        if at.w > 0.0 {
-            let delta = abs(pos - at.xyz);
-            if all(delta <= vec3(at.w)) {
-                rgb += color.rgb * max(0.0, 1.0 - length(delta) / at.w) * color.a;
-            }
-        } else {
-            rgb += color.rgb * max(0.0, 1.0 - distance(pos, at.xyz) / at.w) * color.a;
-        }
+        rgb += color.rgb * max(0.0, 1.0 - distance(pos, at.xyz) / at.w) * color.a;
     }
     return min(rgb, vec3(1.0));
 }
@@ -267,6 +253,27 @@ struct CloudInfo {
 @vertex fn vs_cloud(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) overlay: u32, @location(3) color: vec4<f32>, @location(4) light: vec4<u32>, @location(5) normal: vec4<f32>) -> Out {
     return entity_vertex(position + cloud.offset.xyz, uv, overlay, cloud.colors[light.x], light, normal);
+}
+// clouds::push_quad uses one UV and one shade per face. Sample the single-level
+// atlas at the vertex, retaining the texel even for a non-white input.
+struct ClassicCloudOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) distance_to_eye: f32,
+}
+@vertex fn vs_cloud_classic(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
+    @location(4) light: vec4<u32>) -> ClassicCloudOut {
+    let pos = position + cloud.offset.xyz;
+    let color = textureSampleLevel(atlas, atlas_sampler, uv, 0.0) * cloud.colors[light.x];
+    return ClassicCloudOut(globals.view_proj * vec4(pos, 1.0), color, length(pos));
+}
+@fragment fn fs_cloud_classic(in: ClassicCloudOut) -> @location(0) vec4<f32> {
+    let alpha = in.color.a * (1.0 - linear_fog(in.distance_to_eye, 0.0, globals.fog_ends.y));
+    // Overlay 4 has no alpha cutout and its emission tier is zero.
+    if HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 {
+        return vec4(hdr_written(in.color.rgb, 1.0, globals.hdr_settings), alpha);
+    }
+    return frame_stored(vec4(in.color.rgb, alpha));
 }
 // rendertype_end_portal.fsh: the layer colours.
 // Switch instead of a dynamically indexed constant array: older OpenGL drivers
@@ -691,33 +698,49 @@ fn weather_phase(animation: vec4<f32>, bases: vec4<u32>, snow: u32, time: vec4<f
 }
 // Atlas sampler is nearest with no mipmaps. Clamp the integer texel inside
 // the sprite even when a fractional coordinate rounds up at its far edge.
-fn weather_texel(uv: vec2<f32>, rect: vec4<f32>, dimensions: vec2<u32>) -> vec2<i32> {
+fn weather_pixel_rect(rect: vec4<f32>, dimensions: vec2<u32>) -> vec4<i32> {
     let size = vec2<f32>(dimensions);
     let origin = vec2<i32>(round(rect.xy * size));
     let extent = max(vec2<i32>(round(rect.zw * size)), vec2(1));
+    return vec4(origin, extent);
+}
+fn weather_pixel(uv: vec2<f32>, rect: vec4<i32>) -> vec2<i32> {
+    let extent = rect.zw;
     let local = min(vec2<i32>(floor(fract(uv) * vec2<f32>(extent))), extent - vec2(1));
-    return origin + local;
+    return rect.xy + local;
+}
+// Native pack entry points and the UV parity probe still supply a normalized rect.
+fn weather_texel(uv: vec2<f32>, rect: vec4<f32>, dimensions: vec2<u32>) -> vec2<i32> {
+    return weather_pixel(uv, weather_pixel_rect(rect, dimensions));
 }
 // WEATHER_MATH_END
 
 struct WeatherTime { values: vec4<f32> }
 @group(1) @binding(1) var<uniform> weather_time: WeatherTime;
+struct WeatherOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) fog_distance: vec2<f32>,
+    @location(3) light_color: vec4<f32>,
+    @location(4) @interpolate(flat) pixel_rect: vec4<i32>,
+}
 @vertex fn vs_weather(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>,
     @location(2) rect: vec4<f32>, @location(3) animation: vec4<f32>,
     @location(4) bases: vec4<u32>, @location(5) color: vec4<f32>,
-    @location(6) light: vec4<u32>, @location(7) snow: u32) -> Out {
+    @location(6) light: vec4<u32>, @location(7) snow: u32) -> WeatherOut {
     let phase = weather_phase(animation, bases, snow, weather_time.values);
-    var out = entity_vertex(position, uv + phase, 0u, color, light, vec4(0.0));
-    out.weather_rect = rect;
-    return out;
+    let v = entity_vertex(position, uv + phase, 0u, color, light, vec4(0.0));
+    return WeatherOut(v.clip, v.uv, v.color, v.fog_distance, v.light_color,
+        weather_pixel_rect(rect, textureDimensions(atlas)));
 }
-@fragment fn fs_weather(in: Out) -> @location(0) vec4<f32> {
+@fragment fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
     return frame_stored(weather_color(in));
 }
-fn weather_color(in: Out) -> vec4<f32> {
+fn weather_color(in: WeatherOut) -> vec4<f32> {
     // Repeat within this sprite, never across the atlas. The atlas uses nearest
     // filtering and no mipmaps, so fractional UVs have no seam derivatives.
-    let texel = weather_texel(in.uv, in.weather_rect, textureDimensions(atlas));
+    let texel = weather_pixel(in.uv, in.pixel_rect);
     var color = textureLoad(atlas, texel, 0) * in.color;
     if color.a < 0.1 { discard; }
     color *= in.light_color;
