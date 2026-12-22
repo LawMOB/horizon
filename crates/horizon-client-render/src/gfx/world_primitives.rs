@@ -375,6 +375,18 @@ impl WorldPrimitives {
         true
     }
 
+    /// Look ahead without advancing the cursor. A skipped stage is drawn together
+    /// with the next one, including runs using a mod's own pipeline.
+    pub(super) fn has_draws_through(&self, next: usize, stage: usize) -> bool {
+        let last = stage.min(STAGES - 1);
+        next <= last
+            && self.group.is_some()
+            && (spans(self.counts, &self.stage_ends, next, last)
+                .iter()
+                .any(|range| !range.is_empty())
+                || self.pipelines.has_draws(next, last))
+    }
+
     /// Draws the stages from `*next` to `stage` that [`Self::prepare`] uploaded into a pass
     /// over the world's colour and depth, and moves `next` past them: a stage the frame did
     /// not reach in this pass draws here, after those before it. Within the stages, the
