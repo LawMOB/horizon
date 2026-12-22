@@ -5,6 +5,188 @@ use super::*;
 #[cfg(test)]
 thread_local! { pub(in crate::game) static SLOT_POSITIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
 
+// Resolve only plain, static GUI items off the render thread. Keep the previous
+// selection to avoid requeueing a model every time its stack moves or changes count.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+struct IconPlan {
+    generation: u64,
+    items: Vec<Arc<str>>,
+    next: usize,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl IconPlan {
+    fn refresh<'a>(
+        &mut self,
+        generation: u64,
+        stacks: impl Iterator<Item = &'a ItemStack> + Clone,
+        is_static: impl Fn(&str) -> bool,
+    ) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.items.clear();
+        } else if self.next < self.items.len() {
+            // Don't restart a batch while more urgent terrain work has priority.
+            return;
+        }
+        self.items
+            .retain(|id| stacks.clone().any(|s| s.item == *id));
+        self.next = self.items.len();
+        for stack in stacks {
+            if !stack.is_empty()
+                && stack.damage == 0
+                && stack.data().is_none()
+                && !self.items.contains(&stack.item)
+                && is_static(&stack.item)
+            {
+                self.items.push(Arc::clone(&stack.item));
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<&str> {
+        let id = self.items.get(self.next)?;
+        self.next += 1;
+        Some(id)
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(super) mod prewarm {
+    use super::{Game, IconPlan};
+    use horizon_assets::item_model::DisplayContext;
+    use horizon_client::item_render::ItemRenderer;
+    use horizon_threads::jobs::{self, Class, Rank, Registration, Source};
+    use std::{
+        sync::{
+            Arc, Mutex, Weak,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    #[derive(Default)]
+    pub(in crate::game) struct Icons {
+        last: Option<Instant>,
+        worker: Option<(Arc<Queue>, Registration)>,
+    }
+
+    #[derive(Default)]
+    struct Queue {
+        ready: AtomicBool,
+        batch: Mutex<(Weak<ItemRenderer>, IconPlan)>,
+    }
+
+    impl Source for Queue {
+        fn next(&self) -> Option<Rank> {
+            self.ready
+                .load(Ordering::Relaxed)
+                .then_some(Rank::new(Class::Far, i64::MAX))
+        }
+
+        fn run(&self, _: usize) -> bool {
+            // Keep just one worker occupied, yielding to the pool between icons.
+            // The render thread only tries this lock and never waits for a bake.
+            let Ok(mut batch) = self.batch.try_lock() else {
+                return false;
+            };
+            self.ready.store(false, Ordering::Relaxed);
+            let (pack, plan) = &mut *batch;
+            let Some(renderer) = pack.upgrade() else {
+                return false;
+            };
+            let Some(id) = plan.take() else {
+                return false;
+            };
+            let _ = renderer.resolve_static(id, DisplayContext::Gui);
+            self.ready
+                .store(plan.next < plan.items.len(), Ordering::Relaxed);
+            true
+        }
+    }
+
+    impl Game<'_> {
+        pub(in crate::game) fn warm_inventory_icons(&mut self) {
+            let icons = &mut self.inventory_icons;
+            if icons
+                .last
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+            {
+                return;
+            }
+            icons.last = Some(Instant::now());
+            let renderer = &self.pack.item_renderer;
+            if renderer.cit.is_some() {
+                return;
+            }
+            // The hotbar already draws every frame. Only consider the 27 hidden
+            // inventory slots, four armour slots and offhand, once per second.
+            let stacks = self
+                .inventory
+                .iter()
+                .skip(9)
+                .take(27)
+                .chain(&self.armor)
+                .chain([&self.offhand])
+                .flatten();
+            if icons.worker.is_none() && stacks.clone().next().is_none() {
+                return;
+            }
+            let (queue, registration) = icons.worker.get_or_insert_with(|| {
+                let queue = Arc::new(Queue::default());
+                let registration = jobs::pool().register(queue.clone());
+                (queue, registration)
+            });
+            let Ok(mut batch) = queue.batch.try_lock() else {
+                return;
+            };
+            let (pack, plan) = &mut *batch;
+            if queue.ready.load(Ordering::Relaxed) && plan.generation == renderer.generation() {
+                return;
+            }
+            plan.refresh(renderer.generation(), stacks, |id| {
+                renderer.is_static_item(id)
+            });
+            // A replacement pack can have no static items even with an old batch pending.
+            let ready = plan.next < plan.items.len();
+            queue.ready.store(ready, Ordering::Relaxed);
+            if ready {
+                *pack = Arc::downgrade(renderer);
+                drop(batch);
+                registration.notify();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn inventory_icons_follow_pack_reload_and_skip_dynamic_or_modified_stacks() {
+    let mut plan = IconPlan::default();
+    let mut worn = ItemStack::new("tool", 1);
+    worn.damage = 1;
+    let mut custom = ItemStack::new("custom", 1);
+    custom.extra = Some(Default::default());
+    let stacks = [
+        ItemStack::new("stone", 2),
+        ItemStack::new("clock", 1),
+        ItemStack::new("stone", 64),
+        ItemStack::new("empty", 0),
+        custom,
+        worn,
+    ];
+    let plain = |id: &str| id != "clock";
+    plan.refresh(1, stacks.iter(), plain);
+    assert_eq!(plan.take(), Some("stone"));
+    assert_eq!(plan.take(), None);
+    plan.refresh(1, stacks.iter().rev(), plain);
+    assert_eq!(plan.take(), None);
+    plan.refresh(2, stacks.iter(), plain);
+    assert_eq!(plan.take(), Some("stone"));
+    assert_eq!(plan.take(), None);
+}
+
 impl Game<'_> {
     pub(super) fn draw_item(&self, batch: &mut HudBatch, stack: &ItemStack, x: f32, y: f32) {
         // `GuiGraphicsExtractor.item`: the resolved item model (tints, foil and
@@ -39,9 +221,17 @@ impl Game<'_> {
             None => (stack.as_ref(), false),
         };
         if let Some(stack) = stack {
+            // Keep per-item timing off normal frames, even with the slow frame ring active.
+            let mut steps = self.profile.perf.capturing().then(spans::laps);
             self.draw_item_model(batch, stack, x, y);
+            if let Some(steps) = &mut steps {
+                steps.lap("inventory_slot_model");
+            }
             let text = capped.then(|| format!("\u{a7}e{}", stack.count));
             self.draw_item_decorations(batch, stack, x, y, text);
+            if let Some(steps) = &mut steps {
+                steps.lap("inventory_slot_decorations");
+            }
         }
     }
     /// `extractCarriedItem`: the carried stack at the cursor, showing what a
@@ -144,6 +334,15 @@ impl Game<'_> {
             bar,
             cooldown: self.cooldowns.percent(&cooldown, partial),
         };
+        // The stock draw list would contain only Push and Pop. The caller still
+        // dispatches the custom decorations and the item bar hook has run above.
+        if decorations.count == 1
+            && decorations.count_text.is_none()
+            && decorations.bar.is_none()
+            && decorations.cooldown <= 0.0
+        {
+            return;
+        }
         let draws = hud_overlays::item_decorations(0, 0, &decorations, &self.gui.atlas.font);
         hud_layout::paint_translated(batch, &self.gui.atlas, &draws, [x, y]);
     }
@@ -409,7 +608,7 @@ impl Game<'_> {
             .map(|(name, result)| (name.to_owned(), result))
     }
     pub(super) fn draw_inventory_slots(&mut self, batch: &mut HudBatch, ox: f32, oy: f32) {
-        let drag = self.drag_view();
+        let drag = spans::time("inventory_slot_drag", || self.drag_view());
         let layout = self.built_container(batch).filter(|layout| {
             layout.origin == (ox, oy)
                 && layout.tabs.is_some() == (self.screen == Screen::Creative)
@@ -428,7 +627,13 @@ impl Game<'_> {
                 ][i - 500];
                 batch.sprite(&self.gui.atlas, icon, x, y);
             }
-            let stack = self.slot_contents(i);
+            let stack = if i == 200
+                || (i == 309 && matches!(self.container_kind(), Some(BlockEntity::Crafter(_))))
+            {
+                spans::time("inventory_slot_result", || self.slot_contents(i))
+            } else {
+                self.slot_contents(i)
+            };
             self.draw_slot_item(batch, drag.as_ref(), i, &stack, x, y);
         };
         if let Some(layout) = layout {
@@ -629,7 +834,7 @@ impl Game<'_> {
         self.draw_hovered_slot_highlight(batch, false, ox, oy);
         self.draw_inventory_slots(batch, ox, oy);
         self.draw_hovered_slot_highlight(batch, true, ox, oy);
-        self.draw_sort_buttons(batch, ox, oy);
+        spans::time("inventory_slot_sort", || self.draw_sort_buttons(batch, ox, oy));
         stages.lap("inventory_slots");
         let book_tip = self.draw_recipe_book(batch);
         stages.lap("inventory_book");
