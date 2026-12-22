@@ -58,21 +58,36 @@ fn animate(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(level, id.xy, job.layer, frame_pixel(job, id.xy, size));
 }
 
-@group(0) @binding(3) var mip4: texture_storage_2d_array<rgba8unorm, write>;
-@group(0) @binding(4) var mip2: texture_storage_2d_array<rgba8unorm, write>;
-@group(0) @binding(5) var mip1: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(3) var next_level: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(4) var next_level_2: texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(5) var next_level_3: texture_storage_2d_array<rgba8unorm, write>;
 
 @compute @workgroup_size(8, 8)
 fn animate_tail(@builtin(global_invocation_id) id: vec3<u32>) {
     let job = jobs[id.z];
     textureStore(level, id.xy, job.layer, frame_pixel(job, id.xy, 8u));
     if id.x < 4u && id.y < 4u {
-        textureStore(mip4, id.xy, job.layer, frame_pixel(job, id.xy, 4u));
+        textureStore(next_level, id.xy, job.layer, frame_pixel(job, id.xy, 4u));
         if id.x < 2u && id.y < 2u {
-            textureStore(mip2, id.xy, job.layer, frame_pixel(job, id.xy, 2u));
+            textureStore(next_level_2, id.xy, job.layer, frame_pixel(job, id.xy, 2u));
             if id.x == 0u && id.y == 0u {
-                textureStore(mip1, id.xy, job.layer, frame_pixel(job, id.xy, 1u));
+                textureStore(next_level_3, id.xy, job.layer, frame_pixel(job, id.xy, 1u));
             }
+        }
+    }
+}
+
+// The levels above the small-mip tail in a 64 px array. The binding layout
+// names adjacent levels here, and 8/4/2/1 in animate_tail. Each store uses
+// the same source-chain lookup and integer blend as the per-level kernel.
+@compute @workgroup_size(8, 8)
+fn animate_top(@builtin(global_invocation_id) id: vec3<u32>) {
+    let job = jobs[id.z];
+    textureStore(level, id.xy, job.layer, frame_pixel(job, id.xy, 64u));
+    if id.x < 32u && id.y < 32u {
+        textureStore(next_level, id.xy, job.layer, frame_pixel(job, id.xy, 32u));
+        if id.x < 16u && id.y < 16u {
+            textureStore(next_level_2, id.xy, job.layer, frame_pixel(job, id.xy, 16u));
         }
     }
 }
