@@ -14,49 +14,83 @@
 use std::{
     collections::HashMap,
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
+
+/// CPU-side elapsed time for cache calls in one renderer build. Device calls
+/// outside `On` and any deferred driver/GPU work are not measured here.
+#[derive(Default)]
+struct Measurements {
+    hits: u64,
+    misses: u64,
+    create_time: Duration,
+    request_time: Duration,
+}
+
+struct KeptState<T> {
+    objects: HashMap<String, (T, u32)>,
+    measurements: HashMap<u32, Measurements>,
+}
 
 /// One map of kept objects with the generation each was last asked for in.
 struct Kept<T> {
-    map: Mutex<HashMap<String, (T, u32)>>,
+    state: Mutex<KeptState<T>>,
 }
 impl<T> Default for Kept<T> {
     fn default() -> Self {
         Self {
-            map: Mutex::new(HashMap::new()),
+            state: Mutex::new(KeptState {
+                objects: HashMap::new(),
+                measurements: HashMap::new(),
+            }),
         }
     }
 }
 impl<T: Clone> Kept<T> {
+    fn begin(&self, generation: u32) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .measurements
+            .insert(generation, Measurements::default());
+    }
     /// The object kept under `key`, else `make`'s, kept. The lock is not
-    /// held while `make` compiles.
-    fn get(&self, key: String, generation: u32, make: impl FnOnce() -> T) -> T {
-        if let Some((object, used)) = self
-            .map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&key)
-        {
+    /// held while `make` compiles. `started` includes descriptor formatting.
+    fn get(&self, key: String, generation: u32, started: Instant, make: impl FnOnce() -> T) -> T {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((object, used)) = state.objects.get_mut(&key) {
             *used = generation;
-            return object.clone();
+            let object = object.clone();
+            if let Some(measurements) = state.measurements.get_mut(&generation) {
+                measurements.hits += 1;
+                measurements.request_time += started.elapsed();
+            }
+            return object;
         }
+        drop(state);
+        let create_started = Instant::now();
         let object = make();
-        self.map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, (object.clone(), generation));
+        let create_time = create_started.elapsed();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.objects.insert(key, (object.clone(), generation));
+        if let Some(measurements) = state.measurements.get_mut(&generation) {
+            measurements.misses += 1;
+            measurements.create_time += create_time;
+            measurements.request_time += started.elapsed();
+        }
         object
     }
-    fn keep_only(&self, generation: u32) {
-        self.map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, (_, used)| *used == generation);
+    fn keep_only(&self, generation: u32) -> (Measurements, usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.objects.retain(|_, (_, used)| *used == generation);
+        let measurements = state.measurements.remove(&generation).unwrap_or_default();
+        (measurements, state.objects.len())
     }
     fn len(&self) -> usize {
-        self.map
+        self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .objects
             .len()
     }
 }
@@ -75,17 +109,39 @@ impl Reuse {
     /// A renderer starts building: what it asks for is kept, the rest is let
     /// go by [`Reuse::finish`].
     pub fn begin(&self) -> u32 {
-        self.generation
+        let generation = self
+            .generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .wrapping_add(1)
+            .wrapping_add(1);
+        self.shaders.begin(generation);
+        self.bind_group_layouts.begin(generation);
+        self.pipeline_layouts.begin(generation);
+        self.render.begin(generation);
+        generation
     }
     /// The renderer of `generation` is built: objects only older renderers
     /// used are dropped here (the renderers still alive hold their own).
+    /// Report hits, misses and CPU-side elapsed time per cached object kind.
+    /// Request time includes descriptor formatting, lookups and synchronous creation;
+    /// creation time covers only the synchronous device call on a miss.
     pub fn finish(&self, generation: u32) {
-        self.shaders.keep_only(generation);
-        self.bind_group_layouts.keep_only(generation);
-        self.pipeline_layouts.keep_only(generation);
-        self.render.keep_only(generation);
+        for (kind, (measurements, kept)) in [
+            ("shader_modules", self.shaders.keep_only(generation)),
+            (
+                "bind_group_layouts",
+                self.bind_group_layouts.keep_only(generation),
+            ),
+            ("pipeline_layouts", self.pipeline_layouts.keep_only(generation)),
+            ("render_pipelines", self.render.keep_only(generation)),
+        ] {
+            log::info!(
+                "Horizon renderer: reuse generation={generation} {kind} hits={} misses={} kept={kept} create_wall_ms={:.3} request_wall_ms={:.3} (cached calls only)",
+                measurements.hits,
+                measurements.misses,
+                measurements.create_time.as_secs_f64() * 1000.0,
+                measurements.request_time.as_secs_f64() * 1000.0,
+            );
+        }
     }
     /// How many objects are kept.
     pub fn len(&self) -> usize {
@@ -119,8 +175,9 @@ impl On<'_> {
         &self,
         descriptor: wgpu::ShaderModuleDescriptor<'_>,
     ) -> wgpu::ShaderModule {
+        let started = Instant::now();
         let key = format!("{descriptor:?}");
-        self.reuse.shaders.get(key, self.generation, || {
+        self.reuse.shaders.get(key, self.generation, started, || {
             self.device.create_shader_module(descriptor)
         })
     }
@@ -128,26 +185,33 @@ impl On<'_> {
         &self,
         descriptor: &wgpu::BindGroupLayoutDescriptor<'_>,
     ) -> wgpu::BindGroupLayout {
+        let started = Instant::now();
         let key = format!("{descriptor:?}");
-        self.reuse.bind_group_layouts.get(key, self.generation, || {
-            self.device.create_bind_group_layout(descriptor)
-        })
+        self.reuse
+            .bind_group_layouts
+            .get(key, self.generation, started, || {
+                self.device.create_bind_group_layout(descriptor)
+            })
     }
     pub fn create_pipeline_layout(
         &self,
         descriptor: &wgpu::PipelineLayoutDescriptor<'_>,
     ) -> wgpu::PipelineLayout {
+        let started = Instant::now();
         let key = format!("{descriptor:?}");
-        self.reuse.pipeline_layouts.get(key, self.generation, || {
-            self.device.create_pipeline_layout(descriptor)
-        })
+        self.reuse
+            .pipeline_layouts
+            .get(key, self.generation, started, || {
+                self.device.create_pipeline_layout(descriptor)
+            })
     }
     pub fn create_render_pipeline(
         &self,
         descriptor: &wgpu::RenderPipelineDescriptor<'_>,
     ) -> wgpu::RenderPipeline {
+        let started = Instant::now();
         let key = format!("{descriptor:?}");
-        self.reuse.render.get(key, self.generation, || {
+        self.reuse.render.get(key, self.generation, started, || {
             self.device.create_render_pipeline(descriptor)
         })
     }
@@ -156,6 +220,7 @@ impl On<'_> {
 #[cfg(test)]
 mod tests {
     use super::Kept;
+    use std::time::{Duration, Instant};
 
     /// A key asked for again gets the kept object without making one; what
     /// the latest generation did not ask for is let go when it finishes.
@@ -167,15 +232,36 @@ mod tests {
             made.set(made.get() + 1);
             value
         };
-        assert_eq!(kept.get("a".into(), 1, || make(10)), 10);
-        assert_eq!(kept.get("b".into(), 1, || make(20)), 20);
+        assert_eq!(kept.get("a".into(), 1, Instant::now(), || make(10)), 10);
+        assert_eq!(kept.get("b".into(), 1, Instant::now(), || make(20)), 20);
         kept.keep_only(1);
         assert_eq!(kept.len(), 2);
         // The next build asks for "a" only.
-        assert_eq!(kept.get("a".into(), 2, || make(11)), 10);
+        assert_eq!(kept.get("a".into(), 2, Instant::now(), || make(11)), 10);
         kept.keep_only(2);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept.get("b".into(), 3, || make(21)), 21);
+        assert_eq!(kept.get("b".into(), 3, Instant::now(), || make(21)), 21);
         assert_eq!(made.get(), 3);
+    }
+
+    #[test]
+    fn measurements_cover_only_their_renderer_build() {
+        let kept = Kept::<u32>::default();
+        kept.begin(1);
+        kept.get("a".into(), 1, Instant::now(), || 10);
+        kept.get("a".into(), 1, Instant::now(), || panic!("cache miss"));
+        let (first, retained) = kept.keep_only(1);
+        assert_eq!((first.hits, first.misses, retained), (1, 1, 1));
+        assert!(first.request_time >= first.create_time);
+
+        kept.begin(2);
+        kept.get("a".into(), 2, Instant::now(), || panic!("cache miss"));
+        let (second, retained) = kept.keep_only(2);
+        assert_eq!((second.hits, second.misses, retained), (1, 0, 1));
+        assert_eq!(second.create_time, Duration::ZERO);
+        kept.get("a".into(), 2, Instant::now(), || panic!("cache miss"));
+        let (reported, _) = kept.keep_only(2);
+        assert_eq!((reported.hits, reported.misses), (0, 0));
+        assert_eq!(reported.request_time, Duration::ZERO);
     }
 }
