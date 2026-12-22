@@ -29,13 +29,13 @@
     return oit_accumulate_fragment(shadow_color(in), in.clip);
 }
 // `OIT_WEATHER` (the particle shader).
-@fragment fn fs_oit_weather_bounds(in: Out) -> @location(0) vec4<f32> {
+@fragment fn fs_oit_weather_bounds(in: WeatherOut) -> @location(0) vec4<f32> {
     return oit_bounds_fragment(weather_color(in).a, in.clip);
 }
-@fragment fn fs_oit_weather_transmittance(in: Out) -> OitCoefficients {
+@fragment fn fs_oit_weather_transmittance(in: WeatherOut) -> OitCoefficients {
     return oit_transmittance_fragment(weather_color(in).a, in.clip);
 }
-@fragment fn fs_oit_weather_accumulate(in: Out) -> @location(0) vec4<f32> {
+@fragment fn fs_oit_weather_accumulate(in: WeatherOut) -> @location(0) vec4<f32> {
     return oit_accumulate_fragment(weather_color(in), in.clip);
 }
 // `OIT_ENERGY_SWIRL`: entity.fsh with `OIT_ADDITIVE`, which caps the alpha.
