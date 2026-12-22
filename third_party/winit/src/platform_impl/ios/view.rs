@@ -1,6 +1,7 @@
 #![allow(clippy::unnecessary_cast)]
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
@@ -25,6 +26,9 @@ use crate::platform_impl::platform::DEVICE_ID;
 use crate::platform_impl::KeyEventExtra;
 use crate::window::{WindowAttributes, WindowId as RootWindowId};
 
+// Report UIKit keyboard work that consumes most of a 120 Hz frame budget.
+const SLOW_KEYBOARD_CALL: Duration = Duration::from_millis(8);
+
 #[derive(Clone, Copy, PartialEq)]
 struct ViewLayout {
     size: PhysicalSize<u32>,
@@ -45,6 +49,7 @@ pub struct WinitViewState {
     pan_last_delta: Cell<CGPoint>,
     last_layout: Cell<Option<ViewLayout>>,
     ime_allowed: Cell<bool>,
+    last_slow_ime_log: Cell<Option<Instant>>,
     hidden_input: Retained<UIView>,
     held_keys: RefCell<HashMap<usize, KeyEvent>>,
     mouse: super::hardware_mouse::Mouse,
@@ -343,14 +348,40 @@ declare_class!(
         fn did_move_to_window(&self) {
             self.ivars().last_layout.set(None);
             let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
-            if self.window().is_some() { unsafe { self.becomeFirstResponder(); } }
+            if self.window().is_some() {
+                let started = Instant::now();
+                let became = unsafe { self.becomeFirstResponder() };
+                let elapsed = started.elapsed();
+                log::log!(
+                    if elapsed >= SLOW_KEYBOARD_CALL { log::Level::Warn } else { log::Level::Info },
+                    "iOS keyboard focus allowed={} action=becomeFirstResponder result={} action_ms={:.3}",
+                    self.ivars().ime_allowed.get(),
+                    became,
+                    elapsed.as_secs_f64() * 1000.0,
+                );
+            }
         }
 
         #[method(resignFirstResponder)]
         fn resign_first_responder(&self) -> bool {
+            let started = Instant::now();
             self.release_hardware_keys();
             self.set_mouse_captured(false);
-            unsafe { msg_send![super(self), resignFirstResponder] }
+            let cleanup_elapsed = started.elapsed();
+            let responder_started = Instant::now();
+            let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+            let responder_elapsed = responder_started.elapsed();
+            let elapsed = started.elapsed();
+            log::log!(
+                if elapsed >= SLOW_KEYBOARD_CALL { log::Level::Warn } else { log::Level::Info },
+                "iOS keyboard resign allowed={} result={} cleanup_ms={:.3} responder_ms={:.3} total_ms={:.3}",
+                self.ivars().ime_allowed.get(),
+                resigned,
+                cleanup_elapsed.as_secs_f64() * 1000.0,
+                responder_elapsed.as_secs_f64() * 1000.0,
+                elapsed.as_secs_f64() * 1000.0,
+            );
+            resigned
         }
 
         #[method(pressesBegan:withEvent:)]
@@ -457,6 +488,7 @@ impl WinitView {
             pan_last_delta: Cell::new(CGPoint { x: 0.0, y: 0.0 }),
             last_layout: Cell::new(None),
             ime_allowed: Cell::new(false),
+            last_slow_ime_log: Cell::new(None),
             hidden_input: unsafe { UIView::new(mtm) },
             held_keys: RefCell::new(HashMap::new()),
             mouse: super::hardware_mouse::Mouse::default(),
@@ -715,14 +747,49 @@ impl WinitView {
     }
 
     pub(crate) fn set_ime_allowed(&self, allowed: bool) {
+        let started = Instant::now();
         let changed = self.ivars().ime_allowed.replace(allowed) != allowed;
-        unsafe {
-            let active: bool = msg_send![self, isFirstResponder];
+        let query_started = Instant::now();
+        let active: bool = unsafe { msg_send![self, isFirstResponder] };
+        let query_elapsed = query_started.elapsed();
+        let (action, became, action_elapsed) = unsafe {
             if !active {
-                self.becomeFirstResponder();
+                let action_started = Instant::now();
+                let became = self.becomeFirstResponder();
+                ("becomeFirstResponder", Some(became), action_started.elapsed())
             } else if changed {
+                let action_started = Instant::now();
                 self.reloadInputViews();
+                ("reloadInputViews", None, action_started.elapsed())
+            } else {
+                ("none", None, Duration::ZERO)
             }
+        };
+        let elapsed = started.elapsed();
+        let transition = changed || !active;
+        let slow = elapsed >= SLOW_KEYBOARD_CALL;
+        // An unchanged request stays quiet unless slow, at most once per second.
+        let report_slow_query = !transition
+            && slow
+            && self.ivars().last_slow_ime_log.get().map_or(true, |last| {
+                started.saturating_duration_since(last) >= Duration::from_secs(1)
+            });
+        if report_slow_query {
+            self.ivars().last_slow_ime_log.set(Some(started));
+        }
+        if transition || report_slow_query {
+            log::log!(
+                if slow { log::Level::Warn } else { log::Level::Info },
+                "iOS keyboard transition allowed={} changed={} active={} action={} become_result={:?} query_ms={:.3} action_ms={:.3} total_ms={:.3}",
+                allowed,
+                changed,
+                active,
+                action,
+                became,
+                query_elapsed.as_secs_f64() * 1000.0,
+                action_elapsed.as_secs_f64() * 1000.0,
+                elapsed.as_secs_f64() * 1000.0,
+            );
         }
     }
 
