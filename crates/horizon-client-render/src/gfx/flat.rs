@@ -20,6 +20,7 @@
 use super::SolidPipeline;
 use super::arena::GRAIN;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Monotonic process-wide counter so block table generations never collide across `clear`,
 /// `trim`, or `take_tables`.
@@ -94,16 +95,34 @@ pub struct Call {
     pub count: u32,
 }
 
+/// The last event that discarded the remembered output, or changed ranges at lookup.
+#[derive(Clone, Copy, Default)]
+enum IndexInvalidation {
+    #[default]
+    Cold,
+    RangesChanged,
+    NoQuads,
+    Uploaded,
+    Removed,
+    Cleared,
+    TablesTransferred,
+    Fallback,
+    IndexBufferReplaced,
+    Discarded,
+}
+const INDEX_INVALIDATIONS: usize = IndexInvalidation::Discarded as usize + 1;
+
 /// Quad indices at their exact output positions. Other index sources are regenerated.
 #[derive(Default)]
 struct SolidIndexCache {
     ranges: Vec<Range>,
+    invalidated: IndexInvalidation,
 }
 
 impl SolidIndexCache {
     fn reuse(&mut self, ranges: &[Range]) -> bool {
         if ranges.is_empty() {
-            self.forget();
+            self.forget(IndexInvalidation::NoQuads);
             return false;
         }
         if self.ranges == ranges {
@@ -114,8 +133,146 @@ impl SolidIndexCache {
         false
     }
 
-    fn forget(&mut self) {
+    fn forget(&mut self, reason: IndexInvalidation) {
         self.ranges.clear();
+        self.invalidated = reason;
+    }
+}
+
+#[derive(Default)]
+struct FlatIndexCounts {
+    prepares: u64,
+    plans: u64,
+    hits: u64,
+    misses: u64,
+    no_quads: u64,
+    quads_ranges: u64,
+    reused_indices: u64,
+    regenerated_indices: u64,
+    sorted_ranges: u64,
+    sorted_indices: u64,
+    seen_ranges: u64,
+    seen_index_upper_bound: u64,
+    miss_reasons: [u64; INDEX_INVALIDATIONS],
+}
+
+/// Capture-only CPU planning totals, emitted at most every five seconds to latest.log.
+/// Seen counts are candidates: the GPU's visibility test determines the actual writes.
+#[derive(Default)]
+struct FlatIndexDiagnostics {
+    since: Option<Instant>,
+    counts: FlatIndexCounts,
+}
+
+impl FlatIndexDiagnostics {
+    fn capture(&mut self, on: bool) {
+        if on {
+            let now = Instant::now();
+            if self
+                .since
+                .is_some_and(|since| now.duration_since(since) >= Duration::from_secs(5))
+            {
+                self.flush(now, "periodic");
+                self.since = None;
+            }
+            self.since.get_or_insert(now);
+            self.counts.prepares += 1;
+        } else if self.since.is_some() {
+            self.flush(Instant::now(), "capture_end");
+            self.since = None;
+        }
+    }
+
+    fn plan(
+        &mut self,
+        reuse: bool,
+        reason: IndexInvalidation,
+        ranges: &[Range],
+        segments: &[(Source, u64, u64)],
+    ) {
+        self.counts.plans += 1;
+        let mut has_quads = false;
+        for &(source, first, count) in segments {
+            let indices: u64 = ranges[first as usize..(first + count) as usize]
+                .iter()
+                .map(|range| u64::from(range[0]))
+                .sum();
+            match source {
+                Source::Quads => {
+                    has_quads = true;
+                    self.counts.quads_ranges += count;
+                    if reuse {
+                        self.counts.hits += 1;
+                        self.counts.reused_indices += indices;
+                    } else {
+                        self.counts.misses += 1;
+                        self.counts.regenerated_indices += indices;
+                        self.counts.miss_reasons[reason as usize] += 1;
+                    }
+                }
+                Source::Sorted(_) => {
+                    self.counts.sorted_ranges += count;
+                    self.counts.sorted_indices += indices;
+                }
+                Source::Seen => {
+                    self.counts.seen_ranges += count;
+                    self.counts.seen_index_upper_bound += indices;
+                }
+            }
+        }
+        if !has_quads {
+            self.counts.no_quads += 1;
+        }
+    }
+
+    fn flush(&mut self, now: Instant, reason: &str) {
+        let Some(since) = self.since else {
+            return;
+        };
+        let c = std::mem::take(&mut self.counts);
+        let m = &c.miss_reasons;
+        log::info!(
+            "flat_index_cache reason={} window_s={:.2} prepares={} plans={} hits={} misses={} \
+             no_quads={} quads_ranges={} reused_indices={} regenerated_indices={} \
+             sorted_ranges={} sorted_indices={} seen_candidate_ranges={} seen_index_upper_bound={} \
+             miss_reason_cold={} miss_reason_ranges_changed={} miss_reason_no_quads={} \
+             miss_reason_upload={} miss_reason_remove={} miss_reason_clear={} \
+             miss_reason_table_transfer={} miss_reason_fallback={} miss_reason_index_buffer={} \
+             miss_reason_discarded={}",
+            reason,
+            now.duration_since(since).as_secs_f64(),
+            c.prepares,
+            c.plans,
+            c.hits,
+            c.misses,
+            c.no_quads,
+            c.quads_ranges,
+            c.reused_indices,
+            c.regenerated_indices,
+            c.sorted_ranges,
+            c.sorted_indices,
+            c.seen_ranges,
+            c.seen_index_upper_bound,
+            m[IndexInvalidation::Cold as usize],
+            m[IndexInvalidation::RangesChanged as usize],
+            m[IndexInvalidation::NoQuads as usize],
+            m[IndexInvalidation::Uploaded as usize],
+            m[IndexInvalidation::Removed as usize],
+            m[IndexInvalidation::Cleared as usize],
+            m[IndexInvalidation::TablesTransferred as usize],
+            m[IndexInvalidation::Fallback as usize],
+            m[IndexInvalidation::IndexBufferReplaced as usize],
+            m[IndexInvalidation::Discarded as usize],
+        );
+    }
+}
+
+impl Drop for FlatIndexDiagnostics {
+    fn drop(&mut self) {
+        // A renderer can be replaced while a capture is still running.
+        if self.since.is_some() {
+            self.flush(Instant::now(), "renderer_drop");
+        }
     }
 }
 
@@ -181,6 +338,7 @@ pub struct Flat {
     /// ranges).
     segments: Vec<(Source, u64, u64)>,
     solid_indices: SolidIndexCache,
+    index_diagnostics: FlatIndexDiagnostics,
     empty: wgpu::Buffer,
     /// This frame's draw calls: solid ones (phase 1's, then phase 2's when
     /// culling), then translucent ones.
@@ -705,6 +863,7 @@ impl Flat {
             range_data: Vec::new(),
             segments: Vec::new(),
             solid_indices: SolidIndexCache::default(),
+            index_diagnostics: FlatIndexDiagnostics::default(),
             empty: buffer(device, "No sorted indices", 16, storage_usage),
             calls: Vec::new(),
             phase1_calls: 0,
@@ -764,7 +923,7 @@ impl Flat {
         start: u64,
         vertices: u64,
     ) {
-        self.forget_indices();
+        self.solid_indices.forget(IndexInvalidation::Uploaded);
         let blocks = if page >= TRANSLUCENT_KEYS {
             self.translucent_blocks_per_page
         } else {
@@ -810,11 +969,11 @@ impl Flat {
         self.translucent_blocks_per_page = vertices.div_ceil(GRAIN);
     }
     pub fn remove(&mut self, id: u32) {
-        self.forget_indices();
+        self.solid_indices.forget(IndexInvalidation::Removed);
         self.free_ids.push(id);
     }
     pub fn clear(&mut self) {
-        self.forget_indices();
+        self.solid_indices.forget(IndexInvalidation::Cleared);
         self.pages.clear();
         self.groups.clear();
         self.phase2_group = None;
@@ -826,7 +985,8 @@ impl Flat {
     /// them again.
     pub fn take_tables(&mut self, from: &mut Self) {
         self.clear();
-        from.forget_indices();
+        self.solid_indices.forget(IndexInvalidation::TablesTransferred);
+        from.solid_indices.forget(IndexInvalidation::TablesTransferred);
         self.pages = std::mem::take(&mut from.pages);
         for table in self.pages.iter_mut().flatten() {
             (table.group, table.arena) = (None, None);
@@ -885,13 +1045,17 @@ impl Flat {
         }
         true
     }
+    /// Flushes the capture's index totals even when the final frames skipped flat draws.
+    pub(super) fn finish_index_diagnostics(&mut self) {
+        self.index_diagnostics.capture(false);
+    }
     /// The encoder containing the remembered update was discarded, or its buffer changed.
     pub(super) fn forget_indices(&mut self) {
-        self.solid_indices.forget();
+        self.solid_indices.forget(IndexInvalidation::Discarded);
     }
     /// Lets go of the frame's flat bindings and calls: it draws section by section.
     fn unbind(&mut self) {
-        self.forget_indices();
+        self.solid_indices.forget(IndexInvalidation::Fallback);
         self.phase2_group = None;
         self.groups.clear();
         self.calls.clear();
@@ -932,6 +1096,10 @@ impl Flat {
         sorted_page: impl Fn(u32) -> wgpu::Buffer,
         timing: Option<&mut super::pack_timing::PassTiming>,
     ) -> bool {
+        let capture_indices = timing
+            .as_deref()
+            .is_some_and(super::pack_timing::PassTiming::capture_active);
+        self.index_diagnostics.capture(capture_indices);
         let phase2 = phase2.filter(|_| self.indirect_execution);
         let phase1_draws = if phase2.is_some() {
             phase1_draws
@@ -1024,7 +1192,8 @@ impl Flat {
             (self.range_capacity, self.ranges) = (capacity, buffer);
         }
         if let Some((capacity, buffer)) = new_indices {
-            self.forget_indices();
+            self.solid_indices
+                .forget(IndexInvalidation::IndexBufferReplaced);
             (self.index_capacity, self.indices) = (capacity, buffer);
         }
         if let Some((capacity, buffer)) = new_calls {
@@ -1113,7 +1282,22 @@ impl Flat {
             .map_or(&[][..], |&(_, first, count)| {
                 &self.range_data[first as usize..(first + count) as usize]
             });
+        let miss_reason = if self.solid_indices.ranges.is_empty() {
+            self.solid_indices.invalidated
+        } else {
+            IndexInvalidation::RangesChanged
+        };
+        let cache_span = capture_indices.then(|| crate::spans::guard("flat_quads_cache"));
         let reuse_solid = self.solid_indices.reuse(quads);
+        drop(cache_span);
+        if capture_indices {
+            self.index_diagnostics.plan(
+                reuse_solid,
+                miss_reason,
+                &self.range_data,
+                &self.segments,
+            );
+        }
         let mut groups = 0;
         for &(source, first, count) in &self.segments {
             let sorted = match source {
@@ -1426,7 +1610,7 @@ mod tests {
         assert!(!cache.reuse(&ranges));
         assert!(cache.reuse(&ranges));
         // Abandoned uploads and replaced destination buffers cannot establish cached contents.
-        cache.forget();
+        cache.forget(IndexInvalidation::Discarded);
         assert!(!cache.reuse(&ranges));
         assert!(!cache.reuse(&[ranges[1], ranges[0]]));
         assert!(!cache.reuse(&ranges[..1]));
