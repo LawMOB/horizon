@@ -113,6 +113,11 @@ override test_layer_alpha: f32 = 1.0;
 "#;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
+@fragment fn test_grid(wire: TerrainWire) -> @location(0) vec4<f32> {
+    // Layer 10 is layer zero of array six at a split of two. At this footprint
+    // RGSS has full weight and its first tap alone reaches texel (15, 15).
+    return sprite_at(vec2(15.0, 14.75) / 16.0, 10u, vec2(0.25, 0.0), vec2(0.0, 0.25));
+}
 // Frozen opaque fragment before the fully fogged shortcut.
 @fragment fn test_opaque_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
@@ -120,6 +125,15 @@ const TERRAIN_EXTRA_VERTICES: &str = r#"
     let dv = dpdy(in.uv);
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
+    // Keep the original SDR fog calculation independent of the shared factor.
+    if !HDR_LIGHTING && !HDR_WRITE_LIGHT && in.emissive_layer == 0xffffffffu {
+        if in.spherical <= globals.fog.x && in.cylindrical <= globals.fog.z {
+            return vec4(rgb, 1.0);
+        }
+        let f = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
+            linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
+        return vec4(mix(rgb, globals.fog_color.rgb, f * globals.fog_color.a), 1.0);
+    }
     return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
 }
 @fragment fn test_cutout_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
@@ -527,14 +541,14 @@ impl<'a> Draw<'a> {
             contents: bytemuck::bytes_of(globals),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let texture = |layers, data: &[u8]| {
+        let texture = |size, layers, data: &[u8]| {
             device.create_texture_with_data(
                 queue,
                 &wgpu::TextureDescriptor {
                     label: None,
                     size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
+                        width: size,
+                        height: size,
                         depth_or_array_layers: layers,
                     },
                     mip_level_count: 1,
@@ -548,36 +562,25 @@ impl<'a> Draw<'a> {
                 data,
             )
         };
-        let array = texture(2, &[r, g, b, alpha, 240, 210, 80, 128]);
+        let array = texture(1, 2, &[r, g, b, alpha, 240, 210, 80, 128]);
         let array = array.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let image = texture(1, &[r, g, b, alpha]).create_view(&Default::default());
-        let threshold = texture(1, &[0, 0, 0, 0]).create_view(&Default::default());
+        let image = texture(1, 1, &[r, g, b, alpha]).create_view(&Default::default());
+        let threshold = texture(1, 1, &[0, 0, 0, 0]).create_view(&Default::default());
         let mut levels = [0u8; 16 * 16 * 4];
         levels[16 * 16 * 4 - 4..].copy_from_slice(&[full, full, full, 255]);
-        let lightmap = device
-            .create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: 16,
-                        height: 16,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: F::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &levels,
-            )
-            .create_view(&Default::default());
+        let lightmap = texture(16, 1, &levels);
+        // GL needs at least two layers for a D2Array. The sixth array has a
+        // single bright corner in its first layer for test_grid.
+        let mut pattern = [0u8; 2 * 16 * 16 * 4];
+        pattern[..levels.len()].copy_from_slice(&levels);
+        let corner = texture(16, 2, &pattern).create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let lightmap = lightmap.create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
         let resources: Vec<_> = entries
             .iter()
@@ -589,7 +592,11 @@ impl<'a> Draw<'a> {
                     wgpu::BindingType::Texture {
                         view_dimension: wgpu::TextureViewDimension::D2Array,
                         ..
-                    } => wgpu::BindingResource::TextureView(&array),
+                    } => wgpu::BindingResource::TextureView(if entry.binding == 9 {
+                        &corner
+                    } else {
+                        &array
+                    }),
                     _ => wgpu::BindingResource::TextureView(match entry.binding {
                         12 => &threshold,
                         3 if terrain => &lightmap,
@@ -1824,6 +1831,21 @@ fn non_dithered_cutout_keeps_fog_light_and_alpha_coverage() {
     }
 }
 
+#[test]
+fn rotated_grid_selects_the_sprite_array_and_averages_four_taps() {
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some((device, queue)) = gpu() else {
+        return;
+    };
+    let globals = super::super::Globals {
+        filtering: [1.0, 16.0, 0.0, 4.0],
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let mut draw = Draw::new(&device, &queue, true, &globals, 255);
+    draw.constants = vec![("SPRITE_ARRAYS", 6.0), ("SPRITE_SPLIT", 2.0)];
+    assert_eq!(draw.render(false, "test_grid", 0, 0, [0.0; 4]), [0.25; 4]);
+}
+
 /// Fully fogged opaque surfaces retain colour and coverage. Partial fog, cutouts,
 /// HDR lighting and emissive overlays retain their original sampling paths.
 #[test]
@@ -1836,6 +1858,7 @@ fn fully_fogged_opaque_matches_original_and_preserves_cutouts() {
     for (alpha, distance, fog_alpha, lighting, written, linear, tier, overlay) in [
         (255, 0.0, 1.0, false, false, false, 0, 0),
         (255, 7.0, 1.0, false, false, false, 0, 0),
+        (255, 7.0, 0.75, false, false, false, 0, 0),
         (255, 11.999, 1.0, false, false, false, 0, 0),
         (255, 12.0, 1.0, false, false, false, 0, 0),
         (255, 20.0, 1.0, false, false, false, 0, 0),
