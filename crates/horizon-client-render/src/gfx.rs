@@ -11851,22 +11851,18 @@ impl Renderer {
                 .own_timing
                 .as_mut()
                 .is_some_and(pack_timing::PassTiming::sample_world_stages);
-        // Rotate one overlay group per detailed split sample: at most two extra
-        // boundaries, with all depth needed by a later segment stored until then.
-        let overlay_detail = if profile_world {
+        // Rotate one diagnostic group per detailed split sample. Extra pass boundaries
+        // store/load both targets and may perturb timings on Metal; ordinary frames
+        // keep their original passes.
+        let world_detail = if profile_world {
             self.own_timing
                 .as_ref()
-                .and_then(pack_timing::PassTiming::world_overlay_sample)
+                .and_then(pack_timing::PassTiming::world_detail_sample)
         } else {
             None
         };
         let final_depth = keep_depth || material.is_some() || msaa_on;
         let keep_depth = final_depth || profile_world;
-        let terrain_phase_two = if profile_world {
-            "World terrain phase 2"
-        } else {
-            "World after culling"
-        };
         let pack_frame = |pass: &mut wgpu::RenderPass<'_>| {
             if let Some(m) = material {
                 m.bind(pass);
@@ -11928,6 +11924,36 @@ impl Renderer {
         } else {
             0
         };
+        // The phase-one split below uses Flat's existing opaque/cutout pipeline
+        // groups. Visibility buffers, mesh shaders, GPU culling and packs retain
+        // their aggregate timings rather than being relabelled as this route.
+        let terrain_detail = world_detail.filter(|&group| {
+            group >= 6
+                && flat_frame
+                && self.flat.is_some()
+                && split_solid
+                && !mesh_frame
+                && !vis_frame
+                && !gpu_frame
+                && material.is_none()
+                && surface.is_none()
+        });
+        let phase_one = terrain_detail.and_then(|group| {
+            let flat = self.flat.as_ref()?;
+            if flat.phase1_calls == 0 {
+                None
+            } else if group == 6 {
+                Some("World solid terrain phase 1")
+            } else if flat.pass_calls[0] == 0 {
+                Some("World cutout terrain phase 1")
+            } else {
+                Some("World opaque terrain phase 1")
+            }
+        });
+        let early_sky = terrain_detail.is_some()
+            && !defer_sky
+            && ((sky_visible && (frame.skybox || frame.end_sky))
+                || (world_primitives && self.world_primitives.has_draws_through(0, 0)));
         {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: world_view,
@@ -11946,7 +11972,19 @@ impl Renderer {
             let first_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Horizon world"),
                 timestamp_writes: self.own_timing.as_mut().and_then(|timer| {
-                    timer.writes(if profile_world { "World terrain + sky" } else { "World" })
+                    timer.writes(if terrain_detail.is_some() {
+                        if early_sky {
+                            "World sky and AfterSky primitives"
+                        } else {
+                            phase_one.unwrap_or("World initial clear")
+                        }
+                    } else if profile_world && defer_sky {
+                        "World terrain before deferred sky"
+                    } else if profile_world {
+                        "World terrain + sky"
+                    } else {
+                        "World"
+                    })
                 }),
                 color_attachments: &attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -11971,6 +12009,25 @@ impl Renderer {
                 world_pixels,
                 "before translucent",
             );
+            macro_rules! world_segment {
+                ($name:expr) => {
+                    world_segment!($name, true)
+                };
+                ($name:expr, $store:expr) => {{
+                    drop(pass);
+                    pass = world_pass_after_culling(
+                        &mut encoder,
+                        world_view,
+                        world_depth,
+                        $store,
+                        self.own_timing.as_mut(),
+                        $name,
+                        world_pixels,
+                    );
+                    pass.set_bind_group(0, &self.group, &[]);
+                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+                }};
+            }
             pass.set_bind_group(0, &self.group, &[]);
             pack_frame(&mut pass);
             if !defer_sky && (frame.title || (sky_visible && (frame.skybox || frame.end_sky))) {
@@ -12089,6 +12146,44 @@ impl Renderer {
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             }
+            if early_sky && let Some(label) = phase_one {
+                world_segment!(label);
+            }
+            // A tiled occlusion probe may keep every draw in phase one. In
+            // that case the mandatory reload belongs to the next active stage.
+            // Visibility-buffer and GPU-compacted lists have different semantics.
+            let after_opaque = profile_world
+                && world_primitives
+                && !pack_draws_terrain
+                && self.world_primitives.has_draws_through(primitive_stage, 1);
+            let measure_phase_two =
+                profile_world && cull.is_some() && !vis_frame && !pack_draws_terrain;
+            let resume_next = if measure_phase_two {
+                let flat = self.flat.as_ref().filter(|_| flat_frame);
+                let commands = match flat {
+                    Some(flat) => flat.solid_calls - flat.phase1_calls,
+                    None => (solid_draws - phase1_draws) as usize,
+                };
+                if let Some(timer) = &mut self.own_timing {
+                    timer.record_phase_two(commands, flat.is_some());
+                }
+                commands == 0
+            } else {
+                false
+            };
+            let terrain_phase_two = if !profile_world {
+                "World after culling"
+            } else if gpu_occluding {
+                "World GPU culling and terrain phase 2"
+            } else if !resume_next {
+                "World terrain phase 2"
+            } else if defer_sky {
+                "World deferred sky"
+            } else if after_opaque {
+                "World AfterOpaque primitives"
+            } else {
+                "World entities"
+            };
             let terrain_pass =
                 |encoder: &mut wgpu::CommandEncoder, surface: &wgpu::TextureView, clear: bool| {
                     // Its lifetime forgotten: a closure cannot tie it to `encoder`'s.
@@ -12359,21 +12454,23 @@ impl Renderer {
                             0..phase2_calls,
                         )],
                     };
-                    let draw = |pass: &mut wgpu::RenderPass<'_>| {
-                        for (pipeline, calls, _) in passes {
-                            if calls.is_empty() {
-                                continue;
-                            }
-                            pass.set_pipeline(pipeline);
-                            flat.draw(pass, &flat.calls[calls.clone()], vertices);
-                        }
-                    };
                     pass.stage(self.own_timing.as_mut(), "solid terrain");
+                    let mut cutout_started = opaque == 0;
+                    for (i, (pipeline, calls, _)) in passes.iter().enumerate() {
+                        if calls.is_empty() {
+                            continue;
+                        }
+                        if terrain_detail == Some(7) && i > 0 && !cutout_started {
+                            world_segment!("World cutout terrain phase 1");
+                            cutout_started = true;
+                        }
+                        pass.set_pipeline(pipeline);
+                        flat.draw(&mut pass, &flat.calls[calls.clone()], vertices);
+                    }
                     match cull {
                         // As below: phase 1, the test, then phase 2's draws
                         // that the test saw, copied after it.
                         Some(cull) => {
-                            draw(&mut pass);
                             if cull.early() {
                                 if surface.is_some() {
                                     drop(pass);
@@ -12410,7 +12507,7 @@ impl Renderer {
                             }
                         }
                         // Without culling, phase 1 is all the solid calls.
-                        None => draw(&mut pass),
+                        None => {}
                     }
                     pass.set_bind_group(0, &self.group, &[]);
                     pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -12644,6 +12741,9 @@ impl Renderer {
                 pass = plain_pass(&mut encoder);
             }
             if defer_sky {
+                if profile_world && !resume_next {
+                    world_segment!("World deferred sky");
+                }
                 pass.stage(self.own_timing.as_mut(), "sky");
                 pass.set_bind_group(0, &self.group, &[]);
                 if frame.skybox {
@@ -12693,6 +12793,9 @@ impl Renderer {
             // RenderLevelStageEvent.AfterOpaqueBlocks: after solid and cutout terrain, before
             // entities.
             if world_primitives && !pack_draws_terrain {
+                if after_opaque && !resume_next {
+                    world_segment!("World AfterOpaque primitives");
+                }
                 self.world_primitives
                     .draw_through(&mut pass, &mut primitive_stage, 1);
                 pass.set_bind_group(0, &self.group, &[]);
@@ -12704,26 +12807,7 @@ impl Renderer {
             // are Horizon's own pipeline throughout, which writes the colour alone.
             let entity_surface = entity_stage.and_then(|e| e.surface);
             let prepared = !self.prepared_draws.is_empty();
-            macro_rules! world_segment {
-                ($name:literal) => {
-                    world_segment!($name, true)
-                };
-                ($name:literal, $store:expr) => {{
-                    drop(pass);
-                    pass = world_pass_after_culling(
-                        &mut encoder,
-                        world_view,
-                        world_depth,
-                        $store,
-                        self.own_timing.as_mut(),
-                        $name,
-                        world_pixels,
-                    );
-                    pass.set_bind_group(0, &self.group, &[]);
-                    pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-                }};
-            }
-            if profile_world {
+            if profile_world && (!resume_next || defer_sky || after_opaque) {
                 world_segment!("World entities");
             }
             let model_quads = if entity_stage.is_none()
@@ -13352,13 +13436,41 @@ impl Renderer {
                 );
                 pass.set_bind_group(0, &self.group, &[]);
             }
-            if profile_world {
-                if overlay_detail == Some(0) {
-                    world_segment!("World overlay text and cracks");
-                } else {
-                    world_segment!("World overlays", final_depth || overlay_detail.is_some());
-                }
+            // Only the sampled route inspects prepared batches. Empty stages still
+            // advance the primitive cursor, but do not start a timed render pass.
+            let overlay = if profile_world {
+                let after_weather = world_primitives && !pack_draws_weather && !oit_on;
+                let last = world_primitives::STAGES - 1;
+                let next = if after_weather { 4 } else { primitive_stage };
+                let outline = outline_edges > 0 && frame.outline_after_terrain && !pack_draws_outline;
+                let final_primitives =
+                    world_primitives && self.world_primitives.has_draws_through(next, last);
+                pack_timing::overlay_segments(
+                    [
+                        world_text_quads + world_text_offset_quads > 0
+                            || outline
+                            || translucent_crumbling_quads > 0,
+                        cloud_quads > 0 && !pack_draws_clouds,
+                        !pack_draws_weather && self.weather.has_draws(),
+                        after_weather && self.world_primitives.has_draws_through(primitive_stage, 3),
+                        frame.border.as_ref().is_some_and(|b| !b.sides.is_empty())
+                            || see_through_quads > 0
+                            || final_primitives,
+                        hand_in_world,
+                    ],
+                    world_detail,
+                )
+            } else {
+                [None; 6]
+            };
+            macro_rules! overlay_segment {
+                ($group:literal) => {
+                    if let Some((label, more)) = overlay[$group] {
+                        world_segment!(label, final_depth || more);
+                    }
+                };
             }
+            overlay_segment!(0);
             // Native world text is an ordinary depth-tested overlay, after
             // particles (also after the OIT composite) and before the hand.
             // Its own geometry is independent of block-entity lifetime.
@@ -13417,11 +13529,7 @@ impl Renderer {
                     0..1,
                 );
             }
-            if overlay_detail == Some(0) {
-                world_segment!("World overlays remainder", final_depth);
-            } else if overlay_detail == Some(1) {
-                world_segment!("World overlay clouds and weather");
-            }
+            overlay_segment!(1);
             if cloud_quads > 0 && !pack_draws_clouds && !oit_on {
                 pass.stage(self.own_timing.as_mut(), "clouds");
                 pass.set_pipeline(&self.cloud_pipeline);
@@ -13430,6 +13538,7 @@ impl Renderer {
                 pass.set_vertex_buffer(0, self.cloud_buffer.slice(..));
                 pass.draw_indexed(0..cloud_quads * 6, 0, 0..1);
             }
+            overlay_segment!(2);
             // LevelRenderer.executeClassicTransparency: weather after translucent
             // terrain and clouds, so the water behind the rain is drawn first.
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -13443,6 +13552,7 @@ impl Renderer {
                 }
                 pass.set_bind_group(0, &self.group, &[]);
             }
+            overlay_segment!(3);
             // RenderLevelStageEvent.AfterWeather: after the rain and snow this pass drew.
             if world_primitives && !pack_draws_weather && !oit_on {
                 self.world_primitives
@@ -13451,11 +13561,7 @@ impl Renderer {
                 pack_frame(&mut pass);
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             }
-            if overlay_detail == Some(1) {
-                world_segment!("World overlays remainder", final_depth);
-            } else if overlay_detail == Some(2) {
-                world_segment!("World overlay border labels and primitives");
-            }
+            overlay_segment!(4);
             // LevelRenderer: the world border after translucent terrain and weather.
             if let Some(b) = frame.border.as_ref().filter(|_| !frame.title && !oit_on) {
                 pass.stage(self.own_timing.as_mut(), "world border");
@@ -13493,11 +13599,7 @@ impl Renderer {
                     world_primitives::STAGES - 1,
                 );
             }
-            if overlay_detail == Some(2) {
-                world_segment!("World overlays remainder", final_depth);
-            } else if overlay_detail == Some(3) && hand_in_world {
-                world_segment!("World overlay hand", final_depth);
-            }
+            overlay_segment!(5);
             if hand_in_world {
                 pass.stage(self.own_timing.as_mut(), "hand");
                 pass.set_pipeline(&self.depth_reset);
