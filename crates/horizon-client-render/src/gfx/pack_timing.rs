@@ -194,6 +194,77 @@ enum Stage {
     Reading(Arc<AtomicU8>, u64),
 }
 
+/// Boundaries for the six overlay groups in draw order. The flag means depth
+/// must survive for another group. Never time an empty prefix, target or tail.
+pub(super) fn overlay_segments(
+    active: [bool; 6],
+    detail: Option<u32>,
+) -> [Option<(&'static str, bool)>; 6] {
+    const GROUP: [&str; 6] = [
+        "World overlay text outlines and cracks",
+        "World overlay clouds",
+        "World overlay weather",
+        "World overlay AfterWeather primitives",
+        "World overlay border labels and primitives",
+        "World overlay hand",
+    ];
+    // Index by the cut between groups, never by the frame's visible content.
+    const BEFORE: [&str; 5] = [
+        "World overlays before clouds",
+        "World overlays before weather",
+        "World overlays before AfterWeather",
+        "World overlays before border and labels",
+        "World overlays before hand",
+    ];
+    const AFTER: [&str; 5] = [
+        "World overlays after text outlines and cracks",
+        "World overlays after clouds",
+        "World overlays after weather",
+        "World overlays after AfterWeather",
+        "World overlays after border and labels",
+    ];
+    let mut segments = [None; 6];
+    let Some(i) = detail.map(|i| i as usize).filter(|&i| i < 6 && active[i]) else {
+        if active.contains(&true) {
+            segments[0] = Some(("World overlays", false));
+        }
+        return segments;
+    };
+    if active[..i].contains(&true) {
+        segments[0] = Some((BEFORE[i - 1], true));
+    }
+    let more = active[i + 1..].contains(&true);
+    segments[i] = Some((GROUP[i], more));
+    if more {
+        segments[i + 1] = Some((AFTER[i], false));
+    }
+    segments
+}
+
+/// Indirect commands encoded on sampled CPU-planned passes, not the number
+/// of sections the GPU found visible. Report once per capture or timer drop.
+#[derive(Default)]
+struct TerrainPhaseTwo {
+    samples: u64,
+    empty: u64,
+    flat_commands: u64,
+    section_commands: u64,
+}
+
+impl Drop for TerrainPhaseTwo {
+    fn drop(&mut self) {
+        if self.samples != 0 {
+            log::info!(
+                "terrain_phase2 samples={} empty={} flat_commands={} section_commands={}",
+                self.samples,
+                self.empty,
+                self.flat_commands,
+                self.section_commands,
+            );
+        }
+    }
+}
+
 pub struct PassTiming {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -230,8 +301,11 @@ pub struct PassTiming {
     timed_at: Option<Instant>,
     /// Whether timed frames are kept for `take_frames`.
     keep_frames: bool,
+    /// Latched when encoding starts. A delayed readback cannot join a new capture.
+    keep_current_frame: bool,
     capture_sample: u32,
     split_world: bool,
+    phase_two: TerrainPhaseTwo,
     frames: VecDeque<TimedFrame>,
 }
 
@@ -289,8 +363,10 @@ impl PassTiming {
             gap: Duration::ZERO,
             timed_at: None,
             keep_frames: false,
+            keep_current_frame: false,
             capture_sample: 0,
             split_world: false,
+            phase_two: TerrainPhaseTwo::default(),
             frames: VecDeque::new(),
         })
     }
@@ -337,6 +413,11 @@ impl PassTiming {
         self.recording() && self.kind == FrameKind::Parts
     }
 
+    /// Whether the capture keeps this timer's frames, including frames without timestamps.
+    pub(super) fn capture_active(&self) -> bool {
+        self.keep_frames
+    }
+
     /// Whether the frame being recorded counts.
     pub fn counters_frame(&self) -> bool {
         self.recording() && self.kind == FrameKind::Counters
@@ -352,10 +433,26 @@ impl PassTiming {
     /// Keeps every timed frame for `take_frames` while `on`; off drops those kept.
     pub fn keep_frames(&mut self, on: bool) {
         if !on {
+            if self.keep_frames {
+                self.phase_two = TerrainPhaseTwo::default();
+            }
             self.frames.clear();
+            self.keep_current_frame = false;
             self.capture_sample = 0;
         }
         self.keep_frames = on;
+    }
+
+    pub(super) fn record_phase_two(&mut self, commands: usize, flat: bool) {
+        let counts = &mut self.phase_two;
+        counts.samples += 1;
+        if commands == 0 {
+            counts.empty += 1;
+        } else if flat {
+            counts.flat_commands += commands as u64;
+        } else {
+            counts.section_commands += commands as u64;
+        }
     }
 
     pub(super) fn sample_world_stages(&mut self) -> bool {
@@ -369,11 +466,13 @@ impl PassTiming {
         self.split_world
     }
 
-    /// One overlay group on detailed Metal split samples, in a four-sample rotation.
-    /// These capture-only passes remain excluded from the ordinary rolling medians.
-    pub(super) fn world_overlay_sample(&self) -> Option<u32> {
+    /// One draw group on detailed Metal split samples, in an eight-sample rotation.
+    /// Groups 0..6 select overlays; 6 measures sky/terrain, 7 also splits phase-one
+    /// opaque/cutout draws on the ordinary flattened route. Unsupported routes keep
+    /// their aggregate. Capture-only splits stay out of the ordinary rolling medians.
+    pub(super) fn world_detail_sample(&self) -> Option<u32> {
         (self.split_world && self.want_detail && self.parts_frame())
-            .then_some((self.capture_sample / 8).wrapping_sub(1) % 4)
+            .then_some((self.capture_sample / 8).wrapping_sub(1) % 8)
     }
 
     /// The frames timed since the last call, oldest first.
@@ -443,6 +542,7 @@ impl PassTiming {
             };
             self.stage = Stage::Recording;
             self.split_world = false;
+            self.keep_current_frame = self.keep_frames;
             if self.keep_frames && self.kind != FrameKind::Counters {
                 self.capture_sample = self.capture_sample.wrapping_add(1);
             }
@@ -684,7 +784,7 @@ impl PassTiming {
                 window_push(&mut self.part_samples[i].2, *ms);
             }
         }
-        if self.keep_frames
+        if self.keep_current_frame
             && let Some(at) = self.timed_at
         {
             if self.frames.len() == FRAME_LOG {
@@ -1370,9 +1470,61 @@ mod tests {
     }
 
     #[test]
+    fn overlay_splits_only_time_nonempty_ranges_and_preserve_depth_until_the_last() {
+        for mask in 0..64 {
+            let active = std::array::from_fn(|i| mask & (1 << i) != 0);
+            for group in 0..8 {
+                let segments = super::overlay_segments(active, Some(group));
+                let mut starts = segments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.map(|(label, more)| (i, label, more)))
+                    .peekable();
+                assert_eq!(starts.peek().is_some(), mask != 0);
+                let target = group as usize;
+                let mut isolated = false;
+                while let Some((start, label, more)) = starts.next() {
+                    let end = starts.peek().map_or(6, |s| s.0);
+                    assert!(active[start..end].contains(&true));
+                    assert_eq!(more, end < 6);
+                    if (start..end).contains(&target) && active[target] {
+                        assert_eq!(start, target);
+                        assert!(!active[target + 1..end].contains(&true));
+                        isolated = true;
+                    } else if target >= 6 || !active[target] {
+                        assert_eq!((start, end, label), (0, 6, "World overlays"));
+                    }
+                }
+                assert_eq!(isolated, target < 6 && active[target]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_readback_cannot_join_the_next_capture() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device_with(wgpu::Features::TIMESTAMP_QUERY) else {
+            return;
+        };
+        let mut timing = PassTiming::new(&device, &queue).unwrap();
+        timing.keep_frames(true);
+        timing.begin(&device, &queue);
+        let _ = timing.writes("old");
+        timing.keep_frames(false);
+        timing.keep_frames(true);
+        timing.collect_times(&[100, 200]);
+        timing.begin(&device, &queue);
+        let _ = timing.writes("new");
+        timing.collect_times(&[300, 400]);
+        let frames = timing.take_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].passes[0].0, "new");
+    }
+
+    #[test]
     fn split_world_samples_reach_the_capture_without_doubling_overlay_times() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = device_with(wgpu::Features::TIMESTAMP_QUERY) else {
             return;
         };
         let mut timing = PassTiming::with_parts_mode(&device, &queue, PartsMode::SeparatePasses)
@@ -1399,9 +1551,9 @@ mod tests {
     }
 
     #[test]
-    fn detailed_overlay_samples_rotate_without_polluting_regular_medians() {
+    fn detailed_world_samples_rotate_without_polluting_regular_medians() {
         let _gpu = crate::gfx::test_gpu::lock();
-        let Some((device, queue)) = device() else {
+        let Some((device, queue)) = device_with(wgpu::Features::TIMESTAMP_QUERY) else {
             return;
         };
         let mut timing = PassTiming::with_parts_mode(&device, &queue, PartsMode::SeparatePasses)
@@ -1410,25 +1562,37 @@ mod tests {
         timing.counters = false;
         timing.set_detail(true);
         timing.keep_frames(true);
-        let labels = ["text", "weather", "primitives", "hand"];
+        let labels = [
+            "text",
+            "clouds",
+            "weather",
+            "after weather",
+            "primitives",
+            "hand",
+            "sky",
+            "opaque/cutout",
+        ];
         let mut sampled = Vec::new();
-        for _ in 0..64 {
+        for _ in 0..128 {
             timing.begin(&device, &queue);
             if timing.sample_world_stages() {
-                let group = timing.world_overlay_sample().expect("detail split") as usize;
+                let group = timing.world_detail_sample().expect("detail split") as usize;
                 sampled.push(group);
                 let _ = timing.writes("World terrain + sky");
                 let _ = timing.writes(labels[group]);
                 timing.collect_times(&[100, 200, 200, 300]);
             } else {
-                assert_eq!(timing.world_overlay_sample(), None);
+                assert_eq!(timing.world_detail_sample(), None);
                 let _ = timing.writes("World");
                 timing.collect_times(&[100, 300]);
             }
         }
-        assert_eq!(sampled, [0, 1, 2, 3, 0, 1, 2, 3]);
+        assert_eq!(
+            sampled,
+            [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7]
+        );
         let frames = timing.take_frames();
-        assert_eq!(frames.len(), 64);
+        assert_eq!(frames.len(), 128);
         for (frame, expected) in frames.iter().skip(7).step_by(8).zip(labels.iter().cycle()) {
             assert_eq!(frame.passes[1].0, *expected);
         }
@@ -1437,7 +1601,7 @@ mod tests {
         assert_eq!(medians[0].0, "World");
         timing.set_detail(false);
         timing.begin(&device, &queue);
-        assert_eq!(timing.world_overlay_sample(), None);
+        assert_eq!(timing.world_detail_sample(), None);
     }
 
     #[test]
@@ -1639,10 +1803,12 @@ mod tests {
 }";
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        device_with(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    }
+
+    fn device_with(needed: wgpu::Features) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let needed =
-            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
         if !adapter.features().contains(needed) {
             return None;
         }
