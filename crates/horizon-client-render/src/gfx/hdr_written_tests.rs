@@ -114,9 +114,10 @@ override test_layer_alpha: f32 = 1.0;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
 @fragment fn test_grid(wire: TerrainWire) -> @location(0) vec4<f32> {
-    // Layer 10 is layer zero of array six at a split of two. At this footprint
-    // RGSS has full weight and its first tap alone reaches texel (15, 15).
-    return sprite_at(vec2(15.0, 14.75) / 16.0, 10u, vec2(0.25, 0.0), vec2(0.0, 0.25));
+    // Layer 10 is layer zero of array six at a split of two. Only the first
+    // grid tap reaches texel (15, 15); the nearest path reads a dark texel.
+    let grad = globals.misc.x / 16.0;
+    return sprite_at(vec2(15.0, 14.75) / 16.0, 10u, vec2(grad, 0.0), vec2(0.0, grad));
 }
 // Frozen opaque fragment before the fully fogged shortcut.
 @fragment fn test_opaque_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
@@ -1837,13 +1838,28 @@ fn rotated_grid_selects_the_sprite_array_and_averages_four_taps() {
     let Some((device, queue)) = gpu() else {
         return;
     };
-    let globals = super::super::Globals {
-        filtering: [1.0, 16.0, 0.0, 4.0],
-        ..bytemuck::Zeroable::zeroed()
-    };
-    let mut draw = Draw::new(&device, &queue, true, &globals, 255);
-    draw.constants = vec![("SPRITE_ARRAYS", 6.0), ("SPRITE_SPLIT", 2.0)];
-    assert_eq!(draw.render(false, "test_grid", 0, 0, [0.0; 4]), [0.25; 4]);
+    // At 1.5 texels the grid has half weight; at two it replaces nearest entirely.
+    for (mode, footprint, expected) in [
+        (0.0, 4.0, 0.0),
+        (1.0, 1.0, 0.0),
+        (1.0, 1.5, 0.125),
+        (1.0, 2.0, 0.25),
+        (1.0, 4.0, 0.25),
+        (2.0, 4.0, 0.0),
+    ] {
+        let globals = super::super::Globals {
+            filtering: [mode, 16.0, 0.0, 4.0],
+            misc: [footprint, 0.0, 0.0, 0.0],
+            ..bytemuck::Zeroable::zeroed()
+        };
+        let mut draw = Draw::new(&device, &queue, true, &globals, 255);
+        draw.constants = vec![("SPRITE_ARRAYS", 6.0), ("SPRITE_SPLIT", 2.0)];
+        assert_eq!(
+            draw.render(false, "test_grid", 0, 0, [0.0; 4]),
+            [expected; 4],
+            "mode {mode}, footprint {footprint}"
+        );
+    }
 }
 
 /// Fully fogged opaque surfaces retain colour and coverage. Partial fog, cutouts,
