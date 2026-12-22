@@ -369,6 +369,13 @@ impl PassTiming {
         self.split_world
     }
 
+    /// One overlay group on detailed Metal split samples, in a four-sample rotation.
+    /// These capture-only passes remain excluded from the ordinary rolling medians.
+    pub(super) fn world_overlay_sample(&self) -> Option<u32> {
+        (self.split_world && self.want_detail && self.parts_frame())
+            .then_some((self.capture_sample / 8).wrapping_sub(1) % 4)
+    }
+
     /// The frames timed since the last call, oldest first.
     pub fn take_frames(&mut self) -> Vec<TimedFrame> {
         self.frames.drain(..).collect()
@@ -1389,6 +1396,48 @@ mod tests {
         let medians = timing.medians();
         assert_eq!(medians.len(), 1);
         assert_eq!(medians[0].0, "World");
+    }
+
+    #[test]
+    fn detailed_overlay_samples_rotate_without_polluting_regular_medians() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            return;
+        };
+        let mut timing = PassTiming::with_parts_mode(&device, &queue, PartsMode::SeparatePasses)
+            .unwrap();
+        // Exercise Metal's timestamp-only detail mode on any test adapter.
+        timing.counters = false;
+        timing.set_detail(true);
+        timing.keep_frames(true);
+        let labels = ["text", "weather", "primitives", "hand"];
+        let mut sampled = Vec::new();
+        for _ in 0..64 {
+            timing.begin(&device, &queue);
+            if timing.sample_world_stages() {
+                let group = timing.world_overlay_sample().expect("detail split") as usize;
+                sampled.push(group);
+                let _ = timing.writes("World terrain + sky");
+                let _ = timing.writes(labels[group]);
+                timing.collect_times(&[100, 200, 200, 300]);
+            } else {
+                assert_eq!(timing.world_overlay_sample(), None);
+                let _ = timing.writes("World");
+                timing.collect_times(&[100, 300]);
+            }
+        }
+        assert_eq!(sampled, [0, 1, 2, 3, 0, 1, 2, 3]);
+        let frames = timing.take_frames();
+        assert_eq!(frames.len(), 64);
+        for (frame, expected) in frames.iter().skip(7).step_by(8).zip(labels.iter().cycle()) {
+            assert_eq!(frame.passes[1].0, *expected);
+        }
+        let medians = timing.medians();
+        assert_eq!(medians.len(), 1);
+        assert_eq!(medians[0].0, "World");
+        timing.set_detail(false);
+        timing.begin(&device, &queue);
+        assert_eq!(timing.world_overlay_sample(), None);
     }
 
     #[test]
