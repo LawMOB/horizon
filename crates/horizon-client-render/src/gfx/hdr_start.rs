@@ -61,7 +61,9 @@ impl Renderer {
         } else if self.surface.is_some()
             && let Some(driver) = &self.hdr_driver
         {
-            let _ = std::fs::write(marker, crate::graphics::hdr_marker_text(driver));
+            if let Err(error) = std::fs::write(marker, crate::graphics::hdr_marker_text(driver)) {
+                log::warn!("Horizon renderer: could not mark HDR start: {error}");
+            }
             self.hdr_marker = Some(marker.to_owned());
         }
     }
@@ -79,11 +81,22 @@ impl Renderer {
         self.hdr_driver.as_deref()
     }
 
+    /// Only after queue.present, including the immediate FIFO path on iOS.
+    pub(super) fn confirm_hdr_present(&mut self) {
+        if self.hdr_marker.is_some() && self.hdr.is_some() {
+            self.drop_hdr_marker();
+            log::info!("Horizon renderer: HDR output presented its first frame");
+        }
+    }
+
     /// Removes this renderer's marker of an HDR output that hasn't presented a frame yet, for a
     /// clean exit: only a crash may leave it.
     pub fn drop_hdr_marker(&mut self) {
-        if let Some(marker) = self.hdr_marker.take() {
-            let _ = std::fs::remove_file(marker);
+        if let Some(marker) = self.hdr_marker.take()
+            && let Err(error) = std::fs::remove_file(marker)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("Horizon renderer: failed to clear HDR start marker: {error}");
         }
     }
 }
