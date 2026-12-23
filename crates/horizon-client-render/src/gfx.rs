@@ -1776,6 +1776,8 @@ pub struct Renderer {
     pub ios_touch_received: Option<Instant>,
     #[cfg(target_os = "ios")]
     ios_touch_timings: [output_apply::TouchTimings; 2],
+    #[cfg(target_os = "ios")]
+    ios_fifo_capture: Option<output_apply::FifoCapture>,
     /// CPU time of the last `render`, waits excluded.
     pub last_encode: std::time::Duration,
     /// What this renderer's display last reported (`DisplayWatch`), its own: another
@@ -2996,7 +2998,7 @@ impl Renderer {
             let hdr_output = hdr::output(&caps);
             if previous.is_none() {
                 log::info!(
-                    "Horizon renderer: HDR output {}",
+                    "Horizon renderer: display HDR capability: {}",
                     hdr_output.map_or("not offered by this display", hdr::Output::name)
                 );
             }
@@ -5169,6 +5171,8 @@ impl Renderer {
             ios_touch_received: None,
             #[cfg(target_os = "ios")]
             ios_touch_timings: Default::default(),
+            #[cfg(target_os = "ios")]
+            ios_fifo_capture: None,
             last_encode: std::time::Duration::ZERO,
             window,
             ray_scene: rt::scene::RayScene::forced(&device, settings.ray_tracing),
@@ -9005,6 +9009,7 @@ impl Renderer {
         // drawable. No GPU commands, timestamp slots or uploads are consumed here.
         let mut early_origins = false;
         let mut early_layers = false;
+        let mut early_entities = None;
         let early_walk = (cfg!(target_os = "ios")
             && self.surface.is_some()
             && self.config.present_mode == wgpu::PresentMode::Fifo
@@ -9046,6 +9051,20 @@ impl Renderer {
                         &self.sections.get(v.slot).animated_layers,
                     );
                 }
+            }
+            // Material grouping and the stable fluid/text sorts only need this frame's
+            // CPU slices. Do not consume a native stage's one-shot kind tags here.
+            if self.entity_batch.kinds.is_empty() {
+                let _batch = crate::spans::guard("ios_entity_batch");
+                let oit = self.improved_transparency_runs();
+                let counts = self.entity_batch.update(
+                    frame.entities,
+                    frame.additive,
+                    frame.hand,
+                    frame.see_through,
+                    oit,
+                );
+                early_entities = Some((oit, counts));
             }
             (views, projection, view, self.occlusion.generation())
         });
@@ -9092,7 +9111,8 @@ impl Renderer {
                 .as_ref()
                 .map(|s| crate::spans::time("surface_acquire", || s.get_current_texture()))
         };
-        self.last_wait = landed + queued + acquire.elapsed();
+        let acquire_wait = acquire.elapsed();
+        self.last_wait = landed + queued + acquire_wait;
         // Inside the acquire's time already.
         self.queue.take_waited();
         let (surface_frame, reconfigure) = match acquired {
@@ -9135,6 +9155,9 @@ impl Renderer {
             {
                 self.acquired_at = (self.config.present_mode == wgpu::PresentMode::Fifo)
                     .then(Instant::now);
+                if let Some(stats) = &mut self.ios_fifo_capture {
+                    stats.wait = acquire_wait;
+                }
             }
             self.acquire_validation_failures = 0;
             self.frame_gen.paused = false;
@@ -10650,13 +10673,18 @@ impl Renderer {
             native_solid_quads,
             native_cutout_quads,
             native_cutout_mipped_quads,
-        ] = self.entity_batch.update(
-            entities,
-            frame.additive,
-            frame.hand,
-            frame.see_through,
-            oit_on,
-        );
+        ] = match early_entities {
+            // The OIT targets can still fail to fit after acquisition. Rebuild in
+            // that case, before appending shadow-only vertices or posing models.
+            Some((oit, counts)) if !pack_entities && oit == oit_on => counts,
+            _ => self.entity_batch.update(
+                entities,
+                frame.additive,
+                frame.hand,
+                frame.see_through,
+                oit_on,
+            ),
+        };
         let pack_polygon_text = self
             .core_text
             .as_ref()
@@ -14130,8 +14158,7 @@ impl Renderer {
             && !first_frame
             && !reconfigure
             && readback.is_none()
-            && checks.is_none()
-            && self.hdr_marker.is_none();
+            && checks.is_none();
         if self.screenshot_result.is_none() && !direct_ios_present {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
@@ -14240,8 +14267,9 @@ impl Renderer {
             // before polling readbacks or running any completion callbacks.
             crate::spans::time("present", || self.queue.present(drawable));
             #[cfg(target_os = "ios")]
-            self.record_ios_touch(touch);
+            self.record_ios_present(touch);
             self.last_wait += present.elapsed();
+            self.confirm_hdr_present();
             self.queue.take_waited();
         }
         if exporting && export_result.is_ok() {
@@ -14346,13 +14374,8 @@ impl Renderer {
             }
             crate::spans::time("present", || self.queue.present(surface_frame));
             #[cfg(target_os = "ios")]
-            self.record_ios_touch(touch);
-            if self.hdr.is_some()
-                && let Some(marker) = self.hdr_marker.take()
-            {
-                let _ = std::fs::remove_file(marker);
-                log::info!("Horizon renderer: HDR output presented its first frame");
-            }
+            self.record_ios_present(touch);
+            self.confirm_hdr_present();
             if reconfigure {
                 self.configure_surface();
             }
