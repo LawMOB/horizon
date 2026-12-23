@@ -461,6 +461,11 @@ impl Game<'_> {
     /// save, world entry, the control socket, pads), then the next frame.
     pub(super) fn idle(&mut self, event_loop: &dyn EventLoopCtl) {
         #[cfg(target_os = "ios")]
+        {
+            // An early exit (saving, exporting, etc.) owns its deadline.
+            self.ios_redraw_retry = false;
+        }
+        #[cfg(target_os = "ios")]
         if let Some(mut wait) = self.redraw_finished.take() {
             wait.lap("ios_redraw_to_idle");
         }
@@ -611,11 +616,16 @@ impl Game<'_> {
         }
         // Consume the last frame's result: a hidden compositor may stop sending
         // redraws altogether, leaving a successful result stale indefinitely.
-        event_loop.set_control_flow(event_loop::redraw_flow(
-            &mut self.frame_drawn,
-            self.options.offscreen,
-            Instant::now(),
-        ));
+        let flow =
+            event_loop::redraw_flow(&mut self.frame_drawn, self.options.offscreen, Instant::now());
+        #[cfg(target_os = "ios")]
+        {
+            self.ios_redraw_retry = matches!(flow, ControlFlow::WaitUntil(_))
+                && self.focused
+                && !self.options.paced_by_split
+                && !self.scripted_run();
+        }
+        event_loop.set_control_flow(flow);
     }
 }
 
@@ -697,6 +707,7 @@ impl ApplicationHandler for Game<'_> {
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         self.redraw_requested = None;
         self.redraw_finished = None;
+        self.ios_redraw_retry = false;
         // A system interruption may suspend before UIKit cancels every finger.
         // Use the window's normal focus-loss cleanup even on the legacy lifecycle.
         if self.focused
