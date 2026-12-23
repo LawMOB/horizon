@@ -596,6 +596,10 @@ impl Game<'_> {
                 .perf
                 .start(t, &reports_dir(), trigger, options, start, Vec::new())?;
         self.profile.capture_began = Some(t);
+        #[cfg(target_os = "ios")]
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.begin_ios_fifo_capture(self.settings.horizon.hdr);
+        }
         self.profile.rendered_cpu = None;
         self.profile.started_by = trigger;
         self.profile.gpu = options.gpu;
@@ -723,6 +727,10 @@ impl Game<'_> {
     // Close the last partial diagnostic window here, even if shutdown or a new
     // capture follows immediately and there is no intervening redraw.
     fn finish_profile_gpu(&mut self) {
+        #[cfg(target_os = "ios")]
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.finish_ios_fifo_capture();
+        }
         if self.profile.gpu != GpuSwitch::Off {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_keep_timed_frames(false);
@@ -1161,10 +1169,6 @@ impl Game<'_> {
     }
 
     fn profile_saved(&mut self, saved: std::io::Result<horizon_client::server_perf::Saved>) {
-        #[cfg(target_os = "ios")]
-        if let Some(renderer) = &mut self.renderer {
-            renderer.finish_ios_touch_timings();
-        }
         self.stop_joined_server();
         spans::record_here(self.profile.spans_were_on);
         self.profile.trace_file = None;
