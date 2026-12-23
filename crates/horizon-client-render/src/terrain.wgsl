@@ -787,7 +787,14 @@ fn lit_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
     var out: TerrainOut;
-    out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), w);
+    let clip = globals.view_proj * vec4(pos, 1.0);
+    // A positive section step (even with visibility in its mantissa) has no
+    // dither depth bias. Keep tiles, transitions and oblique clip planes exact.
+    if w > 0.0 && w <= 0.001 && globals.world_view.z == 0.0 {
+        out.clip = clip;
+    } else {
+        out.clip = fade_depth(clip, w);
+    }
     out.local = position;
     out.uv = uv;
     out.layer = layer;
@@ -860,12 +867,11 @@ fn basic_corner(vertex: u32, opaque: bool) -> BasicWire {
     return basic_corner(vertex, false);
 }
 fn basic_finish(wire: BasicWire, texel: vec4<f32>, fogged: f32) -> vec4<f32> {
-    // The usual fully visible section needs neither the chunk fade nor the distance fog mix.
-    let lit = texel.rgb * wire.tint_visibility.rgb;
-    if !HDR_WRITE_LIGHT && wire.tint_visibility.w == 1.0 && fogged == 0.0 {
-        return vec4(lit, 1.0);
+    // Fully visible sections need only distance fog, including in the fog band.
+    var rgb = texel.rgb * wire.tint_visibility.rgb;
+    if wire.tint_visibility.w != 1.0 {
+        rgb = mix(globals.fog_color.rgb, rgb, wire.tint_visibility.w);
     }
-    let rgb = mix(globals.fog_color.rgb, lit, wire.tint_visibility.w);
     return solid_light(mix_fog(vec4(rgb, 1.0), fogged));
 }
 @fragment fn fs_basic_opaque(wire: BasicWire) -> @location(0) vec4<f32> {
@@ -879,9 +885,14 @@ fn basic_finish(wire: BasicWire, texel: vec4<f32>, fogged: f32) -> vec4<f32> {
     let texel = sprite_at(wire.uv_fog.xy, wire.layer & 0x7fffu, du, dv);
     return basic_finish(wire, texel, fogged);
 }
+// A completed chunk has the sprite's exact coverage. Test it before fog or tint.
+fn still_coverage(alpha: f32, visibility: f32) -> f32 {
+    if visibility == 1.0 { return alpha; }
+    return mix(globals.fog_color.a * alpha, alpha, visibility);
+}
 @fragment fn fs_basic_cutout(wire: BasicWire) -> @location(0) vec4<f32> {
     let texel = sprite(wire.uv_fog.xy, wire.layer & 0x7fffu);
-    let coverage = mix(globals.fog_color.a * texel.a, texel.a, wire.tint_visibility.w);
+    let coverage = still_coverage(texel.a, wire.tint_visibility.w);
     if coverage < 0.5 && (wire.layer & 0x8000u) == 0u { discard; }
     return basic_finish(wire, texel, fog_amount(wire.uv_fog.z, wire.uv_fog.w));
 }
@@ -891,7 +902,7 @@ fn basic_finish(wire: BasicWire, texel: vec4<f32>, fogged: f32) -> vec4<f32> {
     let dv = dpdy(in.uv);
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     let alpha = texel.a * in.color.a;
-    let coverage = mix(globals.fog_color.a * alpha, alpha, in.visibility);
+    let coverage = still_coverage(alpha, in.visibility);
     if coverage < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
     return solid_finish(in, texel, vec4(rgb, coverage), du, dv);
