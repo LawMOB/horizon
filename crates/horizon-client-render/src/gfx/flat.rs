@@ -149,11 +149,50 @@ impl SolidIndexCache {
         let mut old = self.previous.as_slice();
         let mut dirty = 0;
         for &range in &self.ranges {
-            while old.first().is_some_and(|prior| prior[3] < range[3]) {
+            let [count, _, base, dst] = range;
+            // Both lists are disjoint and sorted by destination. Keep an old run
+            // until its *end*: multiple new draws can reuse parts of that run.
+            while old.first().is_some_and(|r| r[3] + r[0] <= dst) {
                 old = &old[1..];
             }
-            if old.first() != Some(&range) {
-                quads[dirty] = range;
+            if old.first() == Some(&range) {
+                continue;
+            }
+            let limit = dst + count;
+            let mut cursor = dst;
+            let mut first_dirty = limit;
+            let mut end_dirty = dst;
+            for &[len, _, prior, at] in old {
+                if at >= limit {
+                    break;
+                }
+                // flatten.wgsl emits six indices per four vertices. Matching
+                // the base at the overlap proves every quad in it is identical.
+                let start = at.max(dst);
+                if prior.wrapping_add((start - at) / 6 * 4)
+                    != base.wrapping_add((start - dst) / 6 * 4)
+                {
+                    continue;
+                }
+                if cursor < start {
+                    first_dirty = first_dirty.min(cursor);
+                    end_dirty = start;
+                }
+                cursor = limit.min(at + len);
+            }
+            if cursor < limit {
+                first_dirty = first_dirty.min(cursor);
+                end_dirty = limit;
+            }
+            // Keep one workgroup at most per input range. A gap (including
+            // sorted or phase-two writes) between hits must be rewritten.
+            if first_dirty < end_dirty {
+                quads[dirty] = [
+                    end_dirty - first_dirty,
+                    QUADS,
+                    base.wrapping_add((first_dirty - dst) / 6 * 4),
+                    first_dirty,
+                ];
                 dirty += 1;
             }
         }
@@ -232,8 +271,9 @@ impl FlatIndexDiagnostics {
                     has_quads = true;
                     let planned = quads.len() as u64;
                     self.counts.quads_ranges += planned;
-                    if count < planned {
-                        let total: u64 = quads.iter().map(|r| u64::from(r[0])).sum();
+                    // A shortened range can save indices without saving a dispatch.
+                    let total: u64 = quads.iter().map(|r| u64::from(r[0])).sum();
+                    if indices < total {
                         self.counts.reused_indices += total - indices;
                         if count != 0 {
                             self.counts.partial_hits += 1;
@@ -1659,6 +1699,33 @@ mod tests {
     }
 
     #[test]
+    fn merged_quad_runs_rewrite_only_the_gap_and_keep_the_whole_result() {
+        let mut cache = SolidIndexCache::default();
+        // The middle six destinations previously held another source's data.
+        let mut prior = [[12, QUADS, 64, 0], [12, QUADS, 76, 18]];
+        assert_eq!(cache.compact(&mut prior), 2);
+        let merged = [[30, QUADS, 64, 0]];
+        let mut work = merged;
+        assert_eq!(cache.compact(&mut work), 1);
+        assert_eq!(work, [[6, QUADS, 72, 12]]);
+        let mut stats = FlatIndexDiagnostics::default();
+        stats.plan(
+            &cache.ranges,
+            IndexInvalidation::RangesChanged,
+            &work,
+            &[(Source::Quads, 0, 1)],
+        );
+        assert_eq!(stats.counts.reused_indices, 24);
+        assert_eq!(stats.counts.regenerated_indices, 6);
+        work = merged;
+        assert_eq!(cache.compact(&mut work), 0);
+        // Cutting the ends off a run leaves the retained quads at the same offsets.
+        assert_eq!(cache.compact(&mut [[18, QUADS, 68, 6]]), 0);
+        // The same destinations with different vertex indices cannot be retained.
+        assert_eq!(cache.compact(&mut [[18, QUADS, 64, 6]]), 1);
+    }
+
+    #[test]
     fn partial_quad_updates_preserve_matches_across_splits_and_source_changes() {
         let mut cache = SolidIndexCache::default();
         let a = [6, QUADS, 64, 0];
@@ -1668,13 +1735,13 @@ mod tests {
         assert_eq!(cache.compact(&mut [a, b, c, d]), 4);
 
         // Splitting b shifts c's ordinal but not its output. The last draw
-        // changes its base. Only the three changed draws need workgroups.
+        // changes its base. The first half of b has identical indices too.
         let split = [[6, QUADS, 128, 6], [6, QUADS, 160, 12]];
         let changed = [6, QUADS, 320, 36];
         let next = [a, split[0], split[1], c, changed];
         let mut work = next;
         let dirty = cache.compact(&mut work);
-        assert_eq!(&work[..dirty], &[split[0], split[1], changed]);
+        assert_eq!(&work[..dirty], &[split[1], changed]);
 
         let mut stats = FlatIndexDiagnostics::default();
         stats.plan(
@@ -1686,9 +1753,9 @@ mod tests {
         let totals = &stats.counts;
         assert_eq!((totals.misses, totals.partial_hits), (1, 1));
         assert_eq!(totals.quads_ranges, 5);
-        assert_eq!(totals.regenerated_indices, 18);
-        assert_eq!(totals.reused_indices, 24);
-        assert_eq!(totals.partial_reused_indices, 24);
+        assert_eq!(totals.regenerated_indices, 12);
+        assert_eq!(totals.reused_indices, 30);
+        assert_eq!(totals.partial_reused_indices, 30);
         work = next;
         assert_eq!(cache.compact(&mut work), 0);
 
