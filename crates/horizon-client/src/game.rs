@@ -1265,6 +1265,9 @@ struct Game<'a> {
     redraw_requested: Option<horizon_client::spans::Laps>,
     #[cfg(target_os = "ios")]
     redraw_finished: Option<horizon_client::spans::Laps>,
+    /// This idle turn armed the hidden-window fallback before UIKit drains redraws.
+    #[cfg(target_os = "ios")]
+    ios_redraw_retry: bool,
     /// FramerateLimitTracker.latestInputTime.
     last_input: Instant,
     /// Controllers (Horizon's own).
@@ -10183,6 +10186,7 @@ impl Game<'_> {
                     if changed {
                         self.redraw_requested = None;
                         self.redraw_finished = None;
+                        self.ios_redraw_retry = false;
                         if let Some(renderer) = &mut self.renderer {
                             renderer.interrupt_ios_pacing();
                         }
@@ -11203,6 +11207,19 @@ impl Game<'_> {
                         && !self.streaming.terrain_loading();
                     if let Some(r) = self.renderer.as_mut() {
                         let cpu = now.elapsed().saturating_sub(r.last_wait);
+                        // UIKit dispatches this redraw *after* about_to_wait. A successful
+                        // FIFO frame already paced us; cancel only this turn's fallback.
+                        #[cfg(target_os = "ios")]
+                        if std::mem::take(&mut self.ios_redraw_retry)
+                            && rendered
+                            && self.focused
+                            && !exporting
+                            && self.pending_save.is_none()
+                            && r.acquired_at.is_some()
+                        {
+                            let _resume = horizon_client::spans::guard("ios_redraw_resume");
+                            event_loop.set_control_flow(ControlFlow::Poll);
+                        }
                         horizon_threads::work::tick_end(cpu.as_nanos() as u64);
                         if rendered {
                             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
@@ -11663,6 +11680,8 @@ impl<'a> Game<'a> {
             redraw_requested: None,
             #[cfg(target_os = "ios")]
             redraw_finished: None,
+            #[cfg(target_os = "ios")]
+            ios_redraw_retry: false,
             last_input: now,
             pad: Default::default(),
             input_source: play_input::input_source(role),
