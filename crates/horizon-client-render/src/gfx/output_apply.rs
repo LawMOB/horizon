@@ -186,6 +186,51 @@ impl IosPacing {
     }
 }
 
+/// Successful FIFO presents, including frames with no touch input. GPU samples
+/// arrive in delayed batches, so they have their own denominator.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+pub(super) struct FifoCapture {
+    pub(super) wait: Duration,
+    previous: Option<Instant>,
+    sdr: u32,
+    hdr: u32,
+    max_wait: Duration,
+    long_wait: u32,
+    max_held: Duration,
+    gaps: u32,
+    long_gaps: u32,
+    max_gap: Duration,
+    gpu_samples: u32,
+    gpu_late: u32,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl FifoCapture {
+    fn presented(&mut self, now: Instant, held: Duration, hdr: bool, gpu_ms: &[f32]) {
+        if hdr {
+            self.hdr += 1;
+        } else {
+            self.sdr += 1;
+        }
+        self.max_wait = self.max_wait.max(self.wait);
+        self.long_wait += u32::from(self.wait >= Duration::from_millis(28));
+        self.max_held = self.max_held.max(held);
+        if let Some(previous) = self.previous.replace(now) {
+            let gap = now.saturating_duration_since(previous);
+            self.gaps += 1;
+            self.long_gaps += u32::from(gap >= Duration::from_millis(30));
+            self.max_gap = self.max_gap.max(gap);
+        }
+        for &ms in gpu_ms {
+            if ms.is_finite() && ms > 0.0 {
+                self.gpu_samples += 1;
+                self.gpu_late += u32::from(ms > 1000.0 / 60.0);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "ios")]
 #[derive(Default)]
 pub(super) struct TouchTimings {
@@ -204,15 +249,67 @@ impl Renderer {
         self.ios_pacing.pause();
         self.ios_touch_received = None;
         self.acquired_at = None;
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.previous = None;
+        }
     }
 
-    pub(super) fn record_ios_touch(&mut self, touch: Option<(Instant, Duration)>) {
-        if let Some((received, submit)) = touch
-            && let Some(acquired) = self.acquired_at
-        {
-            let now = Instant::now();
+    pub fn begin_ios_fifo_capture(&mut self, requested: HdrMode) {
+        self.ios_fifo_capture = Some(FifoCapture::default());
+        self.ios_touch_timings = Default::default();
+        log::info!(
+            "Horizon iOS output: requested={requested:?} offered={} held={} configured={} \
+             pending_first_frame={} surface={}x{} scale={:.0}% upscale={:.2}x present={:?} latency={}",
+            self.output.offered.map_or("none", hdr::Output::name),
+            self.output.held,
+            name(self.output.encoding),
+            self.hdr_marker.is_some(),
+            self.config.width,
+            self.config.height,
+            self.world_post.scale * 100.0,
+            self.world_post.upscale,
+            self.config.present_mode,
+            self.config.desired_maximum_frame_latency,
+        );
+    }
+
+    pub fn finish_ios_fifo_capture(&mut self) {
+        let Some(stats) = self.ios_fifo_capture.take() else {
+            return;
+        };
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        log::info!(
+            "Horizon iOS FIFO: presented_sdr={} presented_hdr={} acquire_ge_28ms={} \
+             acquire_max={:.2}ms acquire_to_present_max={:.2}ms intervals={} \
+             present_gap_ge_30ms={} present_gap_max={:.2}ms gpu_samples={} gpu_over_16ms67={}",
+            stats.sdr,
+            stats.hdr,
+            stats.long_wait,
+            ms(stats.max_wait),
+            ms(stats.max_held),
+            stats.gaps,
+            stats.long_gaps,
+            ms(stats.max_gap),
+            stats.gpu_samples,
+            stats.gpu_late,
+        );
+        self.finish_ios_touch_timings();
+    }
+
+    pub(super) fn record_ios_present(&mut self, touch: Option<(Instant, Duration)>) {
+        let Some(acquired) = self.acquired_at else {
+            return;
+        };
+        if touch.is_none() && self.ios_fifo_capture.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let held = now.saturating_duration_since(acquired);
+        if let Some(stats) = &mut self.ios_fifo_capture {
+            stats.presented(now, held, self.hdr.is_some(), &self.gpu_times);
+        }
+        if let Some((received, submit)) = touch {
             let present = now.saturating_duration_since(received);
-            let held = now.saturating_duration_since(acquired);
             let index = usize::from(self.config.desired_maximum_frame_latency != 1);
             let stats = &mut self.ios_touch_timings[index];
             stats.count += 1;
@@ -874,6 +971,26 @@ mod tests {
         assert_eq!(frame_latency(wgpu::PresentMode::Fifo), 2);
         assert_eq!(frame_latency(wgpu::PresentMode::Mailbox), 6);
         assert_eq!(frame_latency(wgpu::PresentMode::Immediate), 6);
+    }
+
+    #[test]
+    fn fifo_gaps_exclude_interruptions_and_count_gpu_batches_separately() {
+        let mut stats = FifoCapture::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        stats.presented(now, ms(1), false, &[]);
+        stats.wait = ms(28);
+        stats.presented(now + ms(30), ms(2), false, &[14.0, 18.0, f32::NAN]);
+        stats.previous = None;
+        stats.wait = ms(4);
+        stats.presented(now + ms(4000), ms(1), true, &[0.0]);
+        assert_eq!((stats.sdr, stats.hdr), (2, 1));
+        assert_eq!((stats.gaps, stats.long_gaps, stats.max_gap), (1, 1, ms(30)));
+        assert_eq!(
+            (stats.long_wait, stats.max_wait, stats.max_held),
+            (1, ms(28), ms(2))
+        );
+        assert_eq!((stats.gpu_samples, stats.gpu_late), (2, 1));
     }
 
     #[test]
