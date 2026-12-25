@@ -23,6 +23,8 @@ pub(crate) enum Kind {
     Transparency,
     Visibility,
     FrameGeneration,
+    #[cfg(target_os = "ios")]
+    Fifo,
     ShadowDraws,
     Buffers,
     PackAtlas,
@@ -41,6 +43,8 @@ impl Kind {
             Kind::Transparency => "Improved Transparency is off until the window's size changes",
             Kind::Visibility => "solid terrain draws without the visibility buffer",
             Kind::FrameGeneration => "frame generation is off until the window's size changes",
+            #[cfg(target_os = "ios")]
+            Kind::Fifo => "FIFO will draw directly until the next resize",
             Kind::ShadowDraws => {
                 "a shader pack's shadow map takes its solid terrain from the flat list until there \
                  is room for its indirect draws"
