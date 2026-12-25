@@ -11522,9 +11522,15 @@ impl Renderer {
         // The frame draws into whatever `target_texture` gave: the surface's image,
         // a readback stand-in in the frame's format (a 0.2 pack's float frame, with
         // frame generation too), or HDR's own frame. The view is in its format.
-        let view_target = target_texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(target_texture.format().remove_srgb_suffix()),
-            ..Default::default()
+        #[cfg(target_os = "ios")]
+        let staged_view = staged.as_ref().and_then(|_| self.ios_fifo_stage.view_for(&target_texture));
+        #[cfg(not(target_os = "ios"))]
+        let staged_view: Option<wgpu::TextureView> = None;
+        let view_target = staged_view.unwrap_or_else(|| {
+            target_texture.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(target_texture.format().remove_srgb_suffix()),
+                ..Default::default()
+            })
         });
         if let Some(timer) = &mut self.gpu_timer {
             timer.begin(&mut encoder, sample_markers);
@@ -14228,6 +14234,8 @@ impl Renderer {
             self.queue.submit(copies.into_iter().chain([commands]))
         });
         #[cfg(target_os = "ios")]
+        let staged_submit = (staged.is_some() && self.ios_fifo_capture.is_some()).then(Instant::now);
+        #[cfg(target_os = "ios")]
         let touch = self
             .ios_touch_received
             .take()
@@ -14341,7 +14349,12 @@ impl Renderer {
         let (surface_frame, reconfigure) = if let Some(image) = staged {
             let result = self.present_target(&image);
             match result {
-                Ok(Some((drawable, suboptimal))) => (Some(drawable), suboptimal),
+                Ok(Some((drawable, suboptimal))) => {
+                    if let (Some(stats), Some(submitted)) = (&mut self.ios_fifo_capture, staged_submit) {
+                        stats.staged_times = Some((submitted, Instant::now()));
+                    }
+                    (Some(drawable), suboptimal)
+                }
                 other => {
                     // All callbacks were started above, even for a refused drawable.
                     self.restore_drawn_world(world);
