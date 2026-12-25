@@ -599,6 +599,14 @@ impl Game<'_> {
         #[cfg(target_os = "ios")]
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.begin_ios_fifo_capture(self.settings.horizon.hdr);
+            let graphics = &self.settings.horizon;
+            log::info!(
+                "Horizon iOS resolution: selected={}% dynamic={}",
+                graphics.resolution_scale,
+                graphics.dynamic_resolution,
+            );
+            #[cfg(feature = "horizon-extras")]
+            log::info!("Horizon iOS mods: blazematica={}", blazematica::enabled());
         }
         self.profile.rendered_cpu = None;
         self.profile.started_by = trigger;
