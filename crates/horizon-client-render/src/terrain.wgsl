@@ -129,34 +129,26 @@ fn sample_nearest(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv
     }
     return sprite_grad(at, layer, du, dv);
 }
-// One nearest path for ordinary filtering, near RGSS and the transition band. Inlining
-// sample_nearest at all three sites duplicates the sprite-array switches in Metal.
+// sampleRGSS: four rotated-grid samples of the two nearest mip levels, faded in as the texels
+// shrink below two screen pixels, over sample_nearest.
 fn sample_rgss(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>, dv: vec2<f32>,
                sq: vec2<f32>, tiled: bool) -> vec4<f32> {
     let max_sq = max(sq.x, sq.y);
     let min_pixel = pixel.x;
     let min_sq = min_pixel * min_pixel;
-    let nearest_only = u32(globals.filtering.x) != 1u || max_sq <= min_sq;
-    var rgss: vec4<f32>;
-    if !nearest_only {
-        rgss = rotated_grid(uv, layer, pixel, du, dv);
-        // At full weight skip both the square roots and the nearest texture fetch.
-        if max_sq >= 4.0 * min_sq { return rgss; }
+    // Only the side of the mix that has weight is sampled: near texels (blend 0) take
+    // sample_nearest's one tap alone, far ones (blend 1) the rotated grid alone, skipping
+    // both `sqrt(sq)` ops and `smoothstep` outside the narrow (min_pixel, 2*min_pixel) band.
+    if max_sq <= min_sq {
+        return sample_nearest(uv, layer, pixel, du, dv, sqrt(sq), tiled);
+    }
+    let rgss = rotated_grid(uv, layer, pixel, du, dv);
+    if max_sq >= 4.0 * min_sq {
+        return rgss;
     }
     let texel_screen = sqrt(sq);
-    let nearest = sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled);
-    if nearest_only { return nearest; }
     let blend = smoothstep(min_pixel, min_pixel * 2.0, max(texel_screen.x, texel_screen.y));
-    return mix(nearest, rgss, blend);
-}
-// All four taps read one sprite. Choose its array once, not at each offset.
-fn grid_taps(atlas: texture_2d_array<f32>, uv: vec2<f32>, l: i32, exact: f32,
-             d0: vec2<f32>, d1: vec2<f32>) -> vec4<f32> {
-    let sum = textureSampleLevel(atlas, sprite_sampler, uv + d0, l, exact)
-        + textureSampleLevel(atlas, sprite_sampler, uv - d0, l, exact)
-        + textureSampleLevel(atlas, sprite_sampler, uv + d1, l, exact)
-        + textureSampleLevel(atlas, sprite_sampler, uv - d1, l, exact);
-    return sum * 0.25;
+    return mix(sample_nearest(uv, layer, pixel, du, dv, texel_screen, tiled), rgss, blend);
 }
 fn rotated_grid(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>,
                 dv: vec2<f32>) -> vec4<f32> {
@@ -177,21 +169,11 @@ fn rotated_grid(uv: vec2<f32>, layer: u32, pixel: vec2<f32>, du: vec2<f32>,
     // level is that mix: four texture instructions where the shader mix took eight.
     let d0 = vec2(0.125, 0.375) * pixel;
     let d1 = vec2(0.375, -0.125) * pixel;
-    let l = i32(layer % SPRITE_SPLIT);
-    if SPRITE_ARRAYS == 1u {
-        return grid_taps(sprites, uv, l, exact, d0, d1);
-    }
-    // gfx.rs's more_sprite_arrays extends this switch for larger packs.
-    switch layer / SPRITE_SPLIT {
-        case 0u: { return grid_taps(sprites, uv, l, exact, d0, d1); }
-        case 1u: { return grid_taps(sprites_1, uv, l, exact, d0, d1); }
-        case 2u: { return grid_taps(sprites_2, uv, l, exact, d0, d1); }
-        case 3u: { return grid_taps(sprites_3, uv, l, exact, d0, d1); }
-        case 4u: { return grid_taps(sprites_4, uv, l, exact, d0, d1); }
-        case 5u: { return grid_taps(sprites_5, uv, l, exact, d0, d1); }
-        case 6u: { return grid_taps(sprites_6, uv, l, exact, d0, d1); }
-        default: { return grid_taps(sprites_7, uv, l, exact, d0, d1); }
-    }
+    let sum = sprite_level(uv + d0, layer, exact)
+        + sprite_level(uv - d0, layer, exact)
+        + sprite_level(uv + d1, layer, exact)
+        + sprite_level(uv - d1, layer, exact);
+    return sum * 0.25;
 }
 // Distant terrain tiles (lod/mesh.rs) count their UVs in blocks past 1: each block takes the
 // sprite again, as separate faces would under the clamped sampler. Sprite UVs in [0, 1] stay.
@@ -213,7 +195,10 @@ fn sprite_at(tiled: vec2<f32>, layer: u32, du: vec2<f32>, dv: vec2<f32>) -> vec4
     }
     let pixel = vec2(1.0 / globals.filtering.y);
     let sq = du * du + dv * dv;
-    return sample_rgss(uv, layer, pixel, du, dv, sq, tiled_face);
+    if u32(globals.filtering.x) == 1u {
+        return sample_rgss(uv, layer, pixel, du, dv, sq, tiled_face);
+    }
+    return sample_nearest(uv, layer, pixel, du, dv, sqrt(sq), tiled_face);
 }
 
 // The terrain stages' values, as the code reads them. What crosses from the vertex stage to the
@@ -393,7 +378,13 @@ fn dynamic_block_light(pos: vec3<f32>) -> f32 {
     var level = 0.0;
     for (var i = 0u; i < count; i++) {
         let l = globals.dynamic_lights[i];
-        level = max(level, l.w - distance(pos, l.xyz));
+        let reach = l.w - level;
+        if reach > 0.0 {
+            let delta = abs(pos - l.xyz);
+            if all(delta <= vec3(reach)) {
+                level = max(level, l.w - length(delta));
+            }
+        }
     }
     return level * 16.0;
 }
@@ -402,7 +393,14 @@ fn native_colored_light(pos: vec3<f32>) -> vec3<f32> {
     for (var i = 0u; i < min(globals.colored_count.x, 16u); i++) {
         let at = globals.colored_lights[i * 2u];
         let color = globals.colored_lights[i * 2u + 1u];
-        rgb += color.rgb * max(0.0, 1.0 - distance(pos, at.xyz) / at.w) * color.a;
+        if at.w > 0.0 {
+            let delta = abs(pos - at.xyz);
+            if all(delta <= vec3(at.w)) {
+                rgb += color.rgb * max(0.0, 1.0 - length(delta) / at.w) * color.a;
+            }
+        } else {
+            rgb += color.rgb * max(0.0, 1.0 - distance(pos, at.xyz) / at.w) * color.a;
+        }
     }
     return min(rgb, vec3(1.0));
 }
@@ -469,8 +467,7 @@ fn fade_code(w: f32) -> u32 {
 // still leaves out the other's: decided before any of the vertex's work, outside the
 // clip volume, it makes no pixel.
 fn opaque_quad(layer: u32, w: f32) -> bool {
-    // A dither code starts at -1. Comparing w directly avoids a floor and conversion per corner.
-    return (layer & 0x8000u) != 0u && w > -1.0;
+    return (layer & 0x8000u) != 0u && fade_code(w) == 0u;
 }
 fn left_out() -> TerrainOut {
     var out: TerrainOut;
@@ -787,14 +784,7 @@ fn lit_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
     let pos = position + origin;
     var out: TerrainOut;
-    let clip = globals.view_proj * vec4(pos, 1.0);
-    // A positive section step (even with visibility in its mantissa) has no
-    // dither depth bias. Keep tiles, transitions and oblique clip planes exact.
-    if w > 0.0 && w <= 0.001 && globals.world_view.z == 0.0 {
-        out.clip = clip;
-    } else {
-        out.clip = fade_depth(clip, w);
-    }
+    out.clip = fade_depth(globals.view_proj * vec4(pos, 1.0), w);
     out.local = position;
     out.uv = uv;
     out.layer = layer;
@@ -826,18 +816,10 @@ fn linear_fog(d: f32, start: f32, end: f32) -> f32 {
     return (d - start) / (end - start);
 }
 fn apply_fog(color: vec4<f32>, spherical: f32, cylindrical: f32) -> vec4<f32> {
-    return mix_fog(color, fog_amount(spherical, cylindrical));
-}
-// Keep linear_fog's ordering for disabled and zero-width ranges. Opaque fragments
-// use the result both to skip a hidden sprite and to shade a partly fogged one.
-fn fog_amount(spherical: f32, cylindrical: f32) -> f32 {
-    if spherical <= globals.fog.x && cylindrical <= globals.fog.z { return 0.0; }
-    return max(linear_fog(spherical, globals.fog.x, globals.fog.y),
-        linear_fog(cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
-}
-fn mix_fog(color: vec4<f32>, fogged: f32) -> vec4<f32> {
-    if fogged == 0.0 { return color; }
-    return vec4(mix(color.rgb, globals.fog_color.rgb, fogged), color.a);
+    if spherical <= globals.fog.x && cylindrical <= globals.fog.z { return color; }
+    let f = max(linear_fog(spherical, globals.fog.x, globals.fog.y),
+                linear_fog(cylindrical, globals.fog.z, globals.fog.w));
+    return vec4(mix(color.rgb, globals.fog_color.rgb, f * globals.fog_color.a), color.a);
 }
 // Flat iOS terrain with the vanilla lightmap, no HDR or emissive overlay and no
 // dithering. Lightmap alpha is one, so cutouts can carry visibility in its place.
@@ -866,35 +848,18 @@ fn basic_corner(vertex: u32, opaque: bool) -> BasicWire {
 @vertex fn vs_basic_cutout(@builtin(vertex_index) vertex: u32) -> BasicWire {
     return basic_corner(vertex, false);
 }
-fn basic_finish(wire: BasicWire, texel: vec4<f32>, fogged: f32) -> vec4<f32> {
-    // Fully visible sections need only distance fog, including in the fog band.
-    var rgb = texel.rgb * wire.tint_visibility.rgb;
-    if wire.tint_visibility.w != 1.0 {
-        rgb = mix(globals.fog_color.rgb, rgb, wire.tint_visibility.w);
-    }
-    return solid_light(mix_fog(vec4(rgb, 1.0), fogged));
+fn basic_finish(wire: BasicWire, texel: vec4<f32>) -> vec4<f32> {
+    let rgb = mix(globals.fog_color.rgb, texel.rgb * wire.tint_visibility.rgb, wire.tint_visibility.w);
+    return solid_light(apply_fog(vec4(rgb, 1.0), wire.uv_fog.z, wire.uv_fog.w));
 }
 @fragment fn fs_basic_opaque(wire: BasicWire) -> @location(0) vec4<f32> {
-    // Evaluate gradients before the pixel-dependent return; cutouts still sample alpha.
-    let du = dpdx(wire.uv_fog.xy);
-    let dv = dpdy(wire.uv_fog.xy);
-    let fogged = fog_amount(wire.uv_fog.z, wire.uv_fog.w);
-    if !HDR_WRITE_LIGHT && globals.fog_color.a == 1.0 && fogged == 1.0 {
-        return solid_light(vec4(globals.fog_color.rgb, 1.0));
-    }
-    let texel = sprite_at(wire.uv_fog.xy, wire.layer & 0x7fffu, du, dv);
-    return basic_finish(wire, texel, fogged);
-}
-// A completed chunk has the sprite's exact coverage. Test it before fog or tint.
-fn still_coverage(alpha: f32, visibility: f32) -> f32 {
-    if visibility == 1.0 { return alpha; }
-    return mix(globals.fog_color.a * alpha, alpha, visibility);
+    return basic_finish(wire, sprite(wire.uv_fog.xy, wire.layer & 0x7fffu));
 }
 @fragment fn fs_basic_cutout(wire: BasicWire) -> @location(0) vec4<f32> {
     let texel = sprite(wire.uv_fog.xy, wire.layer & 0x7fffu);
-    let coverage = still_coverage(texel.a, wire.tint_visibility.w);
+    let coverage = mix(globals.fog_color.a * texel.a, texel.a, wire.tint_visibility.w);
     if coverage < 0.5 && (wire.layer & 0x8000u) == 0u { discard; }
-    return basic_finish(wire, texel, fog_amount(wire.uv_fog.z, wire.uv_fog.w));
+    return basic_finish(wire, texel);
 }
 @fragment fn fs_cutout_still(wire: CutoutWire) -> @location(0) vec4<f32> {
     let in = from_cutout_wire(wire);
@@ -902,7 +867,7 @@ fn still_coverage(alpha: f32, visibility: f32) -> f32 {
     let dv = dpdy(in.uv);
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     let alpha = texel.a * in.color.a;
-    let coverage = still_coverage(alpha, in.visibility);
+    let coverage = mix(globals.fog_color.a * alpha, alpha, in.visibility);
     if coverage < 0.5 && (in.layer & 0x8000u) == 0u { discard; }
     let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
     return solid_finish(in, texel, vec4(rgb, coverage), du, dv);
@@ -943,15 +908,9 @@ struct TerrainMsaa {
 fn opaque_color(in: TerrainOut) -> vec4<f32> {
     let du = dpdx(in.uv);
     let dv = dpdy(in.uv);
-    let fogged = fog_amount(in.spherical, in.cylindrical);
-    // Keep HDR/emissive processing and depth writes. Cutouts still sample alpha.
-    if !HDR_LIGHTING && !HDR_WRITE_LIGHT && in.emissive_layer == 0xffffffffu &&
-        globals.fog_color.a == 1.0 && fogged == 1.0 {
-        return solid_light(vec4(globals.fog_color.rgb, 1.0));
-    }
     let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
     let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
-    return solid_light(solid_finish_fogged(in, texel, vec4(rgb, 1.0), du, dv, fogged));
+    return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
 }
 // The water mirror (gfx.rs's reflection pass): what lies below the water plane
 // (`fog_ends.w`, camera-relative) would show above it in the mirror, so it is cut away.
@@ -1005,11 +964,6 @@ fn solid_light(finished: vec4<f32>) -> vec4<f32> {
 // `solid_finish` with the UV's screen gradients given (`sprite_at`).
 fn solid_finish_at(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<f32>,
                    dv: vec2<f32>) -> vec4<f32> {
-    let fogged = fog_amount(in.spherical, in.cylindrical);
-    return solid_finish_fogged(in, texel, color, du, dv, fogged);
-}
-fn solid_finish_fogged(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: vec2<f32>,
-                       dv: vec2<f32>, fogged: f32) -> vec4<f32> {
     // The mark, in the result's alpha for `solid_light`: below 0.75 a light source's pixel
     // shines, at which tier (mesher::hdr_tier) and how much (hdr_mark), by the texel's own
     // brightness, so its light level and face shading don't change it. Only pixels as bright
@@ -1018,7 +972,12 @@ fn solid_finish_fogged(in: TerrainOut, texel: vec4<f32>, color: vec4<f32>, du: v
     // out without it.
     var emissive = 1.0;
     var lit = color.rgb;
-    if fogged == 0.0 && !HDR_LIGHTING && in.emissive_layer == 0xffffffffu {
+    // The same fog factor fades both the HDR mark and the final surface colour.
+    var fogged = 0.0;
+    if in.spherical > globals.fog.x || in.cylindrical > globals.fog.z {
+        fogged = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
+            linear_fog(in.cylindrical, globals.fog.z, globals.fog.w)) * globals.fog_color.a;
+    } else if !HDR_LIGHTING && in.emissive_layer == 0xffffffffu {
         return vec4(color.rgb, 1.0);
     }
     if HDR_LIGHTING && HDR_WRITE_LIGHT && globals.hdr_light.w != 0.0 && in.emission > 0u {
