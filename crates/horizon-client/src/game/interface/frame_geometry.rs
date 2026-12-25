@@ -510,11 +510,7 @@ impl Game<'_> {
     ) -> Vec<horizon_client::weather::Vertex> {
         use horizon_client::weather;
         let (intensity, _) = self.view_weather(alpha as f32);
-        let vanilla = self.pack_ids.is_none() && self.native_shaders.picked.is_empty();
-        let classic = vanilla && !self.settings.improved_transparency;
-        // The shared atlas is RGBA8Unorm. The classic shader discards below
-        // 0.1 even for a fully opaque texel. No column exceeds the rain level.
-        if intensity <= 0.0 || (classic && intensity < 0.1) {
+        if intensity <= 0.0 {
             return Vec::new();
         }
         let atlas = &self.gui.atlas;
@@ -532,7 +528,10 @@ impl Game<'_> {
         // The 32x32 direction table supports at most a 15-block radius.
         let radius = self.settings.weather_radius.clamp(0, 15);
         let eye = camera.to_array();
-        let view = self.view_frustum.as_ref().filter(|_| vanilla);
+        let view = self
+            .view_frustum
+            .as_ref()
+            .filter(|_| self.pack_ids.is_none() && self.native_shaders.picked.is_empty());
         let mut rain = Vec::new();
         let mut snow_vertices = Vec::new();
         // Saturation keeps extreme camera coordinates from overflowing the loop.
@@ -582,11 +581,6 @@ impl Game<'_> {
                     intensity,
                     [r.u0, r.v0, r.u1 - r.u0, r.v1 - r.v0],
                 );
-                // All four vertices share the column's packed alpha. Test the
-                // actual byte after distance falloff, including snow's 0.8 cap.
-                if classic && (vertices[0].color >> 24) <= 25 {
-                    continue;
-                }
                 if snow {
                     snow_vertices.extend(vertices);
                 } else {
