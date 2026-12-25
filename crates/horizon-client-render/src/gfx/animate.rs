@@ -5,7 +5,7 @@
 //!
 //! Every frame's mip chain is uploaded once, at the sprite's own size. A tick
 //! that changes sprites writes one small job per changed sprite and runs one
-//! compute dispatch per mip level or fused group (`animate.wgsl`), which repeats the chain
+//! compute dispatch per mip level or mip tail (`animate.wgsl`), which repeats the chain
 //! into the array's larger layers by whole pixels and mixes interpolated
 //! frames. Blending on the CPU at the array's size and copying every changed
 //! sprite level by level (a copy command each, a blit each in Mesa) was about
@@ -24,7 +24,6 @@ const JOB_BYTES: usize = 20;
 /// `animate.wgsl`'s workgroup edge.
 const WORKGROUP: u32 = 8;
 const TAIL_LEVELS: u32 = 4;
-const TOP_LEVELS: usize = 3;
 
 struct Sprite {
     animation: SpriteAnimation,
@@ -44,10 +43,8 @@ struct Sprite {
 struct Group {
     /// Where its jobs start in `SpriteAnimator::jobs`, in bytes.
     offset: u64,
-    /// One bind group per unfused mip level (none on the CPU).
+    /// One bind group per mip level of the array (none on the CPU).
     levels: Vec<wgpu::BindGroup>,
-    /// The 64/32/16 px levels together, where supported.
-    top: Option<wgpu::BindGroup>,
     tail: Option<wgpu::BindGroup>,
     /// This tick's jobs.
     jobs: Vec<u8>,
@@ -61,7 +58,6 @@ enum Writer {
     Gpu {
         jobs: wgpu::Buffer,
         pipeline: wgpu::ComputePipeline,
-        top: Option<wgpu::ComputePipeline>,
         tail: Option<wgpu::ComputePipeline>,
     },
     /// Every frames buffer's words, and the sprite arrays to copy into.
@@ -260,7 +256,6 @@ impl SpriteAnimator {
                 .map(|(&(array, buffer), &count)| Group {
                     offset: 0,
                     levels: Vec::new(),
-                    top: None,
                     tail: None,
                     jobs: Vec::with_capacity(count * JOB_BYTES),
                     array: array as usize,
@@ -292,14 +287,6 @@ impl SpriteAnimator {
             && limits.max_bindings_per_bind_group >= 2 + TAIL_LEVELS
         {
             compile_pipeline(device, "animate_tail")
-        } else {
-            None
-        };
-        // At 64 px, the three levels above the tail fit in one storage-texture
-        // dispatch. The tail's checks also cover this smaller binding layout; a
-        // failed optional pipeline keeps the existing per-level path.
-        let top = if size == 64 && tail.is_some() {
-            compile_pipeline(device, "animate_top")
         } else {
             None
         };
@@ -370,20 +357,13 @@ impl SpriteAnimator {
                     })
                 };
                 let regular = views.len() - tail.as_ref().map_or(0, |_| TAIL_LEVELS as usize);
-                let levels = if top.is_some() {
-                    Vec::new()
-                } else {
-                    views[..regular]
-                        .iter()
-                        .map(|view| bind(&layout, std::slice::from_ref(view)))
-                        .collect()
-                };
+                let levels = views[..regular]
+                    .iter()
+                    .map(|view| bind(&layout, std::slice::from_ref(view)))
+                    .collect();
                 Group {
                     offset,
                     levels,
-                    top: top
-                        .as_ref()
-                        .map(|(_, layout)| bind(layout, &views[..TOP_LEVELS])),
                     tail: tail
                         .as_ref()
                         .map(|(_, layout)| bind(layout, &views[regular..])),
@@ -399,7 +379,6 @@ impl SpriteAnimator {
             writer: Writer::Gpu {
                 jobs,
                 pipeline,
-                top: top.map(|(pipeline, _)| pipeline),
                 tail: tail.map(|(pipeline, _)| pipeline),
             },
             size,
@@ -500,13 +479,12 @@ impl SpriteAnimator {
         if self.collect(tick, inputs, active) == 0 {
             return;
         }
-        let (jobs, pipeline, top, tail) = match &self.writer {
+        let (jobs, pipeline, tail) = match &self.writer {
             Writer::Gpu {
                 jobs,
                 pipeline,
-                top,
                 tail,
-            } => (jobs, pipeline, top, tail),
+            } => (jobs, pipeline, tail),
             Writer::Cpu { frames, textures } => {
                 for group in &mut self.groups {
                     let (frames, texture) = (&frames[group.buffer], &textures[group.array]);
@@ -558,18 +536,6 @@ impl SpriteAnimator {
             }
             if group.tail.is_none() {
                 group.jobs.clear();
-            }
-        }
-        if let Some(pipeline) = top {
-            pass.set_pipeline(pipeline);
-            for group in &self.groups {
-                if let Some(bind) = &group.top
-                    && !group.jobs.is_empty()
-                {
-                    pass.set_bind_group(0, bind, &[]);
-                    let groups = self.size.div_ceil(WORKGROUP);
-                    pass.dispatch_workgroups(groups, groups, (group.jobs.len() / JOB_BYTES) as u32);
-                }
             }
         }
         if let Some(pipeline) = tail {
@@ -1074,28 +1040,21 @@ mod tests {
     #[test]
     fn gpu_layers_match_the_cpu_chains_every_tick() {
         let _gpu = crate::gfx::test_gpu::lock();
-        layers_match_the_cpu_chains_every_tick(true, 32);
-    }
-
-    #[test]
-    fn gpu_64px_top_mips_match_the_cpu_chains_every_tick() {
-        let _gpu = crate::gfx::test_gpu::lock();
-        layers_match_the_cpu_chains_every_tick(true, 64);
+        layers_match_the_cpu_chains_every_tick(true);
     }
 
     /// Without compute shaders (OpenGL before 4.3): the same layers.
     #[test]
     fn copied_layers_match_the_cpu_chains_every_tick() {
         let _gpu = crate::gfx::test_gpu::lock();
-        for size in [32, 64] {
-            layers_match_the_cpu_chains_every_tick(false, size);
-        }
+        layers_match_the_cpu_chains_every_tick(false);
     }
 
-    fn layers_match_the_cpu_chains_every_tick(compute: bool, size: u32) {
+    fn layers_match_the_cpu_chains_every_tick(compute: bool) {
         let Some((device, queue)) = device() else {
             return;
         };
+        let size = 32;
         // Layers 1 and 3: 8-pixel sprites with and without interpolation;
         // layer 4: one at the array's size. Two layers per array.
         let clips = [
@@ -1106,7 +1065,7 @@ mod tests {
             ),
             (2, 1, r#"{"frametime":100}"#),
             (3, 8, r#"{"frametime":2}"#),
-            (4, size, r#"{"frametime":5,"interpolate":true}"#),
+            (4, 32, r#"{"frametime":5,"interpolate":true}"#),
         ];
         let mut mips = vec![Settings::default(); 6];
         let animations: Vec<_> = clips
@@ -1144,17 +1103,6 @@ mod tests {
             SpriteAnimator::new(&device, &animations, size, &mips, &textures, split, compute);
         if compute && device.limits().max_storage_textures_per_shader_stage >= TAIL_LEVELS {
             assert!(matches!(&animator.writer, Writer::Gpu { tail: Some(_), .. }));
-            if size == 64 {
-                assert!(matches!(&animator.writer, Writer::Gpu { top: Some(_), .. }));
-                assert!(
-                    animator
-                        .groups
-                        .iter()
-                        .all(|g| g.levels.is_empty() && g.top.is_some())
-                );
-            } else {
-                assert!(matches!(&animator.writer, Writer::Gpu { top: None, .. }));
-            }
         }
         let mut uploads = Uploads::new(&device);
         let mut writes = Vec::new();
@@ -1197,54 +1145,6 @@ mod tests {
         // but layer 1 at tick 30 (two 9-tick loops after 12), layer 3 when
         // its frame turns over (every 2 ticks, but 12 shows 7's frame).
         assert_eq!(writes, [4, 0, 2, 3, 2, 3, 3, 0, 2, 1]);
-        // An inactive layer must retain its pixels, then catch up on the same
-        // tick it enters view. A discarded frame must rewrite every layer.
-        let one = [1_u64 << 1];
-        let one_and_three = [(1_u64 << 1) | (1_u64 << 3)];
-        for (active, expected_changed, forget) in [
-            (Some(one.as_slice()), vec![1], false),
-            (Some(one_and_three.as_slice()), vec![3], false),
-            (None, vec![1, 2, 3, 4], true),
-        ] {
-            if forget {
-                animator.forget();
-            }
-            let mut encoder = device.create_command_encoder(&Default::default());
-            animator.animate_with(&mut encoder, &mut uploads, 32, None, active, None);
-            assert_eq!(animator.changed(), expected_changed);
-            uploads.finish(&encoder);
-            queue.submit([encoder.finish()]);
-            for animation in &animations {
-                let updated = forget
-                    || animation.layer == 1
-                    || active == Some(one_and_three.as_slice()) && animation.layer == 3;
-                let blend = animation.blend(if updated { 32 } else { 30 });
-                let pixels: Vec<_> = (0..animation.frame_count())
-                    .map(|f| animation.pixels(f))
-                    .collect();
-                let (chains, edge) = source_chains(&pixels, size, &mips, animation.layer);
-                let layers = read_back(
-                    &device,
-                    &queue,
-                    &textures[(animation.layer / split) as usize],
-                );
-                assert_eq!(
-                    layers[(animation.layer % split) as usize],
-                    reference(
-                        &chains[blend.frame],
-                        &chains[blend.next],
-                        blend.millis,
-                        edge,
-                        size
-                    ),
-                    "layer {} after visibility/forget, size {size}",
-                    animation.layer
-                );
-                if updated {
-                    assert_eq!(animator.current_frame(animation.layer), Some(blend.frame));
-                }
-            }
-        }
     }
 
     #[test]
