@@ -1387,6 +1387,8 @@ impl Game<'_> {
         self.remote_break_restricted_body(pos)
     }
     pub(in crate::game) fn remote_use_block(&mut self, hand: Hand) -> bool {
+        #[cfg(target_os = "ios")]
+        let _phase = horizon_client::spans::guard("client_use_block");
         self.remote_use_block_body(hand)
     }
     pub(in crate::game) fn predict_item_on_block(
@@ -1433,6 +1435,8 @@ impl Game<'_> {
         hit: &super::Hit,
         held: Option<&ItemStack>,
     ) -> (InteractionResult, DryUse) {
+        #[cfg(target_os = "ios")]
+        let _phase = horizon_client::spans::guard("client_predict_block");
         self.remote_block_reacts_hand_body(hand, hit, held)
     }
     #[allow(dead_code)] // the mod API's point; the hand-aware one is what the game calls
@@ -1464,6 +1468,8 @@ impl Game<'_> {
         hit: &super::Hit,
         stack: &ItemStack,
     ) -> Option<DryPlace> {
+        #[cfg(target_os = "ios")]
+        let _phase = horizon_client::spans::guard("client_predict_place");
         self.remote_can_place_body(hit, stack)
     }
     fn remote_use_bucket(
@@ -1488,6 +1494,8 @@ impl Game<'_> {
         self.patched_held_use_body(stack)
     }
     fn remote_use_hands(&mut self, attempt: mod_api::InteractionAttempt) {
+        #[cfg(target_os = "ios")]
+        let _phase = horizon_client::spans::guard("client_use_hands");
         self.remote_use_hands_body(attempt)
     }
     fn remote_tick_using(&mut self) {
@@ -1502,6 +1510,8 @@ impl Game<'_> {
         self.request_remote_mining_stop_body()
     }
     fn remote_handle_input(&mut self) {
+        #[cfg(target_os = "ios")]
+        let _phase = horizon_client::spans::guard("client_handle_input");
         self.remote_handle_input_body()
     }
     fn remote_send_carried(&self) {
@@ -2122,6 +2132,8 @@ impl horizon_client::interaction_input::InteractionWorld for RemoteInputWorld<'_
         } else {
             mod_api::InteractionAttempt::Press
         };
+        #[cfg(target_os = "ios")]
+        let _phase = horizon_client::spans::guard("client_start_use");
         self.0.remote_use(attempt);
     }
     fn pick(&mut self) {
