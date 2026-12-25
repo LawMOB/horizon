@@ -20,7 +20,9 @@ impl Game<'_> {
             #[cfg(feature = "horizon-extras")]
             if blazematica::client_tick_enabled() {
                 let _owner = mod_api::__private::enter(blazematica::ID, "client_tick_pre");
-                crate::game::blazematica_game::tick(self);
+                horizon_client::spans::time("blazematica_pre", || {
+                    crate::game::blazematica_game::tick(self);
+                });
             }
             self.native_client_tick_pre();
             if self.title.is_none() && !self.pause {
@@ -49,7 +51,9 @@ impl Game<'_> {
             // ClientTickEvent.Post, the tick's work done.
             #[cfg(feature = "horizon-extras")]
             crate::game::spectra::tick(self);
-            self.native_client_tick_post();
+            horizon_client::spans::time("native_client_tick_post", || {
+                self.native_client_tick_post();
+            });
             self.clock.record(started.elapsed());
             if let Some(report) = self.clock.take_sprint_report() {
                 self.sprint_report(&report);
