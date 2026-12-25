@@ -513,7 +513,7 @@ impl Game<'_> {
                 );
             }
             // Dynamic Resolution's scale, which moves on its own.
-            if super::frame_autotune::dynamic_active(&self.settings.horizon) {
+            if self.settings.horizon.dynamic_resolution {
                 let scale = super::frame_autotune::world_scale(
                     &self.settings.horizon,
                     &self.dynamic_resolution,
