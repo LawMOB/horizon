@@ -9070,13 +9070,23 @@ impl Game<'_> {
         // screen does not hide it: vanilla checks the HUD and the game mode, not the screen.
         let adventure = self.mode == horizon_client::command::args::GameMode::Adventure;
         let can_build = self.may_build() || adventure;
+        #[cfg(target_os = "ios")]
+        {
+            self.inventory_icons.aimed = None;
+        }
         let outline = if block_outline_drawn(
             self.ui.hide_gui,
             self.entity_targeted(),
             can_build,
             self.shows_panorama(),
         ) {
-            self.pick()
+            let picked = self.pick();
+            #[cfg(target_os = "ios")]
+            {
+                // Reuse the outline ray. Never query the world for a second pick.
+                self.inventory_icons.aimed = picked.map(|hit| hit.pos);
+            }
+            picked
                 .filter(|h| {
                     self.may_build()
                         || !self.block_action_restricted(h.pos)
