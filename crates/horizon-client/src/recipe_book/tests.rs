@@ -60,6 +60,7 @@ fn content_recipe_unlocks_and_appears_in_book() {
         (1, vec!["example:test".into()])
     );
     let mut book = Book::build(&recipes, &items);
+    assert_eq!(book.placements.get("example:test").unwrap().ingredients.len(), 1);
     book.set_display_ids(&index);
     let mut client = ClientBook::default();
     for id in index.display_ids("example:test") {
