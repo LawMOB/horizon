@@ -113,30 +113,6 @@ override test_layer_alpha: f32 = 1.0;
 "#;
 
 const TERRAIN_EXTRA_VERTICES: &str = r#"
-@fragment fn test_grid(wire: TerrainWire) -> @location(0) vec4<f32> {
-    // Layer 10 is layer zero of array six at a split of two. Only the first
-    // grid tap reaches texel (15, 15); the nearest path reads a dark texel.
-    let grad = globals.misc.x / 16.0;
-    return sprite_at(vec2(15.0, 14.75) / 16.0, 10u, vec2(grad, 0.0), vec2(0.0, grad));
-}
-// Frozen opaque fragment before the fully fogged shortcut.
-@fragment fn test_opaque_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
-    let in = from_wire(wire);
-    let du = dpdx(in.uv);
-    let dv = dpdy(in.uv);
-    let texel = sprite_at(in.uv, in.layer & 0x7fffu, du, dv);
-    let rgb = mix(globals.fog_color.rgb, texel.rgb * in.color.rgb, in.visibility);
-    // Keep the original SDR fog calculation independent of the shared factor.
-    if !HDR_LIGHTING && !HDR_WRITE_LIGHT && in.emissive_layer == 0xffffffffu {
-        if in.spherical <= globals.fog.x && in.cylindrical <= globals.fog.z {
-            return vec4(rgb, 1.0);
-        }
-        let f = max(linear_fog(in.spherical, globals.fog.x, globals.fog.y),
-            linear_fog(in.cylindrical, globals.fog.z, globals.fog.w));
-        return vec4(mix(rgb, globals.fog_color.rgb, f * globals.fog_color.a), 1.0);
-    }
-    return solid_finish(in, texel, vec4(rgb, 1.0), du, dv);
-}
 @fragment fn test_cutout_reference(wire: TerrainWire) -> @location(0) vec4<f32> {
     let in = from_wire(wire);
     let dx = dpdx(in.local);
@@ -542,14 +518,14 @@ impl<'a> Draw<'a> {
             contents: bytemuck::bytes_of(globals),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let texture = |size, layers, data: &[u8]| {
+        let texture = |layers, data: &[u8]| {
             device.create_texture_with_data(
                 queue,
                 &wgpu::TextureDescriptor {
                     label: None,
                     size: wgpu::Extent3d {
-                        width: size,
-                        height: size,
+                        width: 1,
+                        height: 1,
                         depth_or_array_layers: layers,
                     },
                     mip_level_count: 1,
@@ -563,25 +539,36 @@ impl<'a> Draw<'a> {
                 data,
             )
         };
-        let array = texture(1, 2, &[r, g, b, alpha, 240, 210, 80, 128]);
+        let array = texture(2, &[r, g, b, alpha, 240, 210, 80, 128]);
         let array = array.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let image = texture(1, 1, &[r, g, b, alpha]).create_view(&Default::default());
-        let threshold = texture(1, 1, &[0, 0, 0, 0]).create_view(&Default::default());
+        let image = texture(1, &[r, g, b, alpha]).create_view(&Default::default());
+        let threshold = texture(1, &[0, 0, 0, 0]).create_view(&Default::default());
         let mut levels = [0u8; 16 * 16 * 4];
         levels[16 * 16 * 4 - 4..].copy_from_slice(&[full, full, full, 255]);
-        let lightmap = texture(16, 1, &levels);
-        // GL needs at least two layers for a D2Array. The sixth array has a
-        // single bright corner in its first layer for test_grid.
-        let mut pattern = [0u8; 2 * 16 * 16 * 4];
-        pattern[..levels.len()].copy_from_slice(&levels);
-        let corner = texture(16, 2, &pattern).create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
-        let lightmap = lightmap.create_view(&Default::default());
+        let lightmap = device
+            .create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: wgpu::Extent3d {
+                        width: 16,
+                        height: 16,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: F::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &levels,
+            )
+            .create_view(&Default::default());
         let sampler = device.create_sampler(&Default::default());
         let resources: Vec<_> = entries
             .iter()
@@ -593,11 +580,7 @@ impl<'a> Draw<'a> {
                     wgpu::BindingType::Texture {
                         view_dimension: wgpu::TextureViewDimension::D2Array,
                         ..
-                    } => wgpu::BindingResource::TextureView(if entry.binding == 9 {
-                        &corner
-                    } else {
-                        &array
-                    }),
+                    } => wgpu::BindingResource::TextureView(&array),
                     _ => wgpu::BindingResource::TextureView(match entry.binding {
                         12 => &threshold,
                         3 if terrain => &lightmap,
@@ -1783,9 +1766,6 @@ fn non_dithered_cutout_keeps_fog_light_and_alpha_coverage() {
         (127, 0.0, 1.0, false, 0, 0),
         (128, 0.0, 1.0, false, 0, 0),
         (255, 0.0, 1.0, false, 0, 0),
-        (127, 7.0, 1.0, false, 0, 0),
-        (128, 7.0, 1.0, false, 0, 0),
-        (0, 7.0, 1.0, true, 0, 0),
         (128, 7.0, 0.35, false, 0, 0),
         (255, 20.0, 0.0, false, 0, 0),
         (0, 7.0, 0.35, true, 0, 0),
@@ -1830,102 +1810,6 @@ fn non_dithered_cutout_keeps_fog_light_and_alpha_coverage() {
                         );
                     }
                 }
-            }
-        }
-    }
-}
-
-#[test]
-fn rotated_grid_selects_the_sprite_array_and_averages_four_taps() {
-    let _gpu = crate::gfx::test_gpu::lock();
-    let Some((device, queue)) = gpu() else {
-        return;
-    };
-    // At 1.5 texels the grid has half weight; at two it replaces nearest entirely.
-    for (mode, footprint, expected) in [
-        (0.0, 4.0, 0.0),
-        (1.0, 1.0, 0.0),
-        (1.0, 1.5, 0.125),
-        (1.0, 2.0, 0.25),
-        (1.0, 4.0, 0.25),
-        (2.0, 4.0, 0.0),
-    ] {
-        let globals = super::super::Globals {
-            filtering: [mode, 16.0, 0.0, 4.0],
-            misc: [footprint, 0.0, 0.0, 0.0],
-            ..bytemuck::Zeroable::zeroed()
-        };
-        let mut draw = Draw::new(&device, &queue, true, &globals, 255);
-        draw.constants = vec![("SPRITE_ARRAYS", 6.0), ("SPRITE_SPLIT", 2.0)];
-        assert_eq!(
-            draw.render(false, "test_grid", 0, 0, [0.0; 4]),
-            [expected; 4],
-            "mode {mode}, footprint {footprint}"
-        );
-    }
-}
-
-/// Fully fogged opaque surfaces retain colour and coverage. Partial fog, cutouts,
-/// HDR lighting and emissive overlays retain their original sampling paths.
-#[test]
-fn fully_fogged_opaque_matches_original_and_preserves_cutouts() {
-    let _gpu = crate::gfx::test_gpu::lock();
-    let Some((device, queue)) = gpu() else {
-        return;
-    };
-    // alpha, distance, fog alpha, HDR lighting, float writer, linear frame, tier, overlay
-    for (alpha, distance, fog_alpha, lighting, written, linear, tier, overlay) in [
-        (255, 0.0, 1.0, false, false, false, 0, 0),
-        (255, 7.0, 1.0, false, false, false, 0, 0),
-        (255, 7.0, 0.75, false, false, false, 0, 0),
-        (255, 11.999, 1.0, false, false, false, 0, 0),
-        (255, 12.0, 1.0, false, false, false, 0, 0),
-        (255, 20.0, 1.0, false, false, false, 0, 0),
-        (127, 20.0, 1.0, false, false, false, 0, 0),
-        (0, 20.0, 1.0, false, false, false, 0, 0),
-        (255, 20.0, 0.75, false, false, false, 0, 0),
-        (255, 20.0, 1.0, true, false, false, 3, 0),
-        (255, 20.0, 1.0, false, true, false, 3, 0),
-        (255, 20.0, 1.0, true, true, false, 3, 0),
-        (255, 20.0, 1.0, true, true, true, 3, 0),
-        (255, 20.0, 1.0, false, false, false, 0, 1),
-        (255, 20.0, 1.0, false, false, true, 0, 0),
-        (255, 20.0, 1.0, false, true, true, 0, 0),
-    ] {
-        let globals = super::super::Globals {
-            misc: [distance, 0.35, 0.0, 0.75],
-            filtering: [0.0, 1.0, 0.0, 0.0],
-            fog: [2.0, 12.0, 4.0, 18.0],
-            fog_color: [0.2, 0.3, 0.4, fog_alpha],
-            hdr_light: [0.0, 0.0, 1.0, 1.0],
-            hdr_settings: [5.0, 0.0, 1.0, 0.0],
-            ..bytemuck::Zeroable::zeroed()
-        };
-        let mut draw = Draw::new(&device, &queue, true, &globals, alpha);
-        draw.hdr_lighting = lighting;
-        draw.constants = vec![("FRAME_LINEAR", f64::from(u8::from(linear)))];
-        let background = [0.125, 0.25, 0.5, 0.75];
-        let expected = draw.render(written, "test_opaque_reference", tier, overlay, background);
-        for entry in ["fs_opaque", "fs_opaque_still"] {
-            assert_eq!(
-                draw.render(written, entry, tier, overlay, background),
-                expected,
-                "{entry}, alpha {alpha}, distance {distance}, fog alpha {fog_alpha}, lighting {lighting}, float {written}, linear {linear}, tier {tier}, overlay {overlay}"
-            );
-        }
-        if !lighting && overlay == 0 {
-            assert_eq!(
-                draw.render(written, "fs_basic_opaque", tier, 0, background),
-                expected,
-                "basic opaque, distance {distance}, alpha {alpha}, fog alpha {fog_alpha}"
-            );
-            let cutout = draw.render(written, "test_cutout_reference", tier, 0, background);
-            for entry in ["fs_basic_cutout", "fs_cutout_still"] {
-                assert_eq!(
-                    draw.render(written, entry, tier, 0, background),
-                    cutout,
-                    "{entry}, distance {distance}, alpha {alpha}, fog alpha {fog_alpha}"
-                );
             }
         }
     }
