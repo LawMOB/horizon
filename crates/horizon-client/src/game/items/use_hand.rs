@@ -82,8 +82,14 @@ impl Game<'_> {
         }
         // ServerPlayerGameMode.useItemOn: after the spectator and sneak gates, BlockState.useItemOn first. ITEM_USED_ON_BLOCK sees the stack from before it, whichever phase consumes.
         let held = self.held().cloned();
-        let empty = ItemStack::new("minecraft:air", 0);
-        let before = held.as_ref().unwrap_or(&empty);
+        let empty;
+        let before = match held.as_ref() {
+            Some(stack) => stack,
+            None => {
+                empty = ItemStack::new("minecraft:air", 0);
+                &empty
+            }
+        };
         if use_block.or(!(sneaking && hands_full))
             && let Some(hit) = block_hit
         {
@@ -107,11 +113,16 @@ impl Game<'_> {
                 // ItemStack.useOn's adventure can_place_on gate. It reads the
                 // hand as the block phase's listeners left it, as
                 // `state.useItemOn(player.getItemInHand(hand), ...)` does.
-                if let Some(stack) = self.held().cloned()
+                if let Some(stack) = self
+                    .held()
+                    .filter(|s| matches!(&*s.item, "minecraft:flint_and_steel" | "minecraft:fire_charge"))
+                    .cloned()
                     && self.ignite_tnt(&stack)?
                 {
                     return Ok(true);
                 }
+                #[cfg(target_os = "ios")]
+                let container_checks = horizon_client::spans::guard("use_container_checks");
                 if self.use_on_cauldron(hit.pos)? {
                     self.swing_arm();
                     return Ok(true);
@@ -145,6 +156,10 @@ impl Game<'_> {
                     self.swing_arm();
                     return Ok(true);
                 }
+                #[cfg(target_os = "ios")]
+                drop(container_checks);
+                #[cfg(target_os = "ios")]
+                let _special_checks = horizon_client::spans::guard("use_special_checks");
                 if self.use_vault(hit.pos, held.as_ref())? {
                     self.swing_arm();
                     return Ok(true);
@@ -201,17 +216,20 @@ impl Game<'_> {
                     location: Vec3::new(hit.point[0], hit.point[1], hit.point[2]),
                     inside: hit.inside,
                 };
-                let item = held.as_ref().map(|s| s.item.to_string());
-                let adds_candle = self
-                    .with_level(|b, _, _| b.cake_candle_state(state, item.as_deref()).is_some());
-                let pots_flower = self
-                    .with_level(|b, _, _| b.potted_flower_state(state, item.as_deref()).is_some());
+                // Both queries read only the immutable behaviour table. Keep
+                // each level boundary's entity setup and effect flushes, but
+                // avoid building player/collision lists for either query.
+                let item = held.as_ref().map(|s| &*s.item);
+                let adds_candle = self.res.behaviours().cake_candle_state(state, item).is_some();
+                self.skip_level_call();
+                let pots_flower = self.res.behaviours().potted_flower_state(state, item).is_some();
+                self.skip_level_call();
                 let sign_consumes = self.sign_consumes_click(hit.pos);
                 use horizon_world::level::{InteractionResult, UseBranch};
                 let item_result = match block_answer {
                     Some(answer) => native_hooks::block_use_result(answer),
                     None => self.with_level(|b, level, ticks| {
-                        b.block_use_item_on(level, ticks, state, block_hit, player, item.as_deref())
+                        b.block_use_item_on(level, ticks, state, block_hit, player, item)
                     }),
                 };
                 let mut empty_template_ran = false;
@@ -470,7 +488,10 @@ impl Game<'_> {
         let spawn_egg = stack.item.ends_with("_spawn_egg");
         use horizon_client::first_person::UseResult;
         let swings = self.swings_started;
-        match self.use_tool(&stack, block_hit.is_some())? {
+        let tool = horizon_client::spans::time("use_tool", || {
+            self.use_tool(&stack, block_hit.is_some())
+        })?;
+        match tool {
             UseResult::Success { swing } => {
                 if (UseResult::Success { swing }).should_swing(swings, self.swings_started) {
                     self.swing_arm();
@@ -653,7 +674,9 @@ impl Game<'_> {
             PlaceOutcome::Failed
         } else {
             self.sculk_prepare();
-            self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx))
+            horizon_client::spans::time("use_place_block", || {
+                self.with_level(|b, level, ticks| b.place_block(level, ticks, &ctx))
+            })
         };
         let PlaceOutcome::Placed { pos, state } = outcome else {
             self.process_level_events()?;
