@@ -54,7 +54,7 @@ impl IconPlan {
 
 #[cfg(target_os = "ios")]
 pub(super) mod prewarm {
-    use super::{Game, IconPlan};
+    use super::{BlockEntity, Game, IconPlan};
     use horizon_assets::item_model::DisplayContext;
     use horizon_client::item_render::ItemRenderer;
     use horizon_threads::jobs::{self, Class, Rank, Registration, Source};
@@ -69,6 +69,8 @@ pub(super) mod prewarm {
     #[derive(Default)]
     pub(in crate::game) struct Icons {
         last: Option<Instant>,
+        pub(in crate::game) aimed: Option<[i32; 3]>,
+        previous: Option<[i32; 3]>,
         worker: Option<(Arc<Queue>, Registration)>,
     }
 
@@ -109,19 +111,31 @@ pub(super) mod prewarm {
     impl Game<'_> {
         pub(in crate::game) fn warm_inventory_icons(&mut self) {
             let icons = &mut self.inventory_icons;
-            if icons
-                .last
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
-            {
-                return;
-            }
-            icons.last = Some(Instant::now());
             let renderer = &self.pack.item_renderer;
             if renderer.cit.is_some() {
                 return;
             }
-            // The hotbar already draws every frame. Only consider the 27 hidden
-            // inventory slots, four armour slots and offhand, once per second.
+            let now = Instant::now();
+            let elapsed = icons.last.map(|t| now.saturating_duration_since(t));
+            let refresh = elapsed.is_none_or(|dt| dt >= Duration::from_secs(1));
+            if !refresh && (icons.aimed == icons.previous
+                || elapsed.is_some_and(|dt| dt < Duration::from_millis(150)))
+            {
+                return;
+            }
+            icons.previous = icons.aimed;
+            // Only use slots already resident in the client. Never generate loot,
+            // resolve a neighbour or query the server to warm a closed container.
+            let chest = icons.aimed
+                .and_then(|[x, y, z]| self.world.block_entities.get(&(x, y, z)))
+                .filter(|entity| matches!(entity, BlockEntity::Chest(_)))
+                .map(|entity| entity.slots())
+                .unwrap_or_default();
+            if !refresh && chest.is_empty() {
+                return;
+            }
+            icons.last = Some(now);
+            // Hotbar icons already draw every frame. Bound the extra work to one half.
             let stacks = self
                 .inventory
                 .iter()
@@ -129,6 +143,7 @@ pub(super) mod prewarm {
                 .take(27)
                 .chain(&self.armor)
                 .chain([&self.offhand])
+                .chain(chest.iter().take(27))
                 .flatten();
             if icons.worker.is_none() && stacks.clone().next().is_none() {
                 return;
