@@ -322,6 +322,7 @@ impl CloudMask {
 #[derive(Default)]
 pub(crate) struct Mesh {
     key: Option<MeshKey>,
+    pending_upload: bool,
     cells: Vec<(i16, i16)>,
     cached_radius: Option<i32>,
     mask: Option<CloudMask>,
@@ -496,19 +497,35 @@ fn emit_flat_cell(vertices: &mut Vec<crate::mesher::Vertex>, x0: f32, z0: f32, u
 }
 
 impl Mesh {
-    /// Returns true only when vertices must be uploaded. Sub-cell motion and
-    /// color changes update only the uniform, as in CloudRenderer.prepare.
     /// Builds the mesh again on the next `prepare`, as for new clouds: its vertices did not
     /// reach the GPU.
     pub fn forget(&mut self) {
         self.key = None;
+        self.pending_upload = false;
     }
 
+    /// Stage geometry before taking a drawable. A refused frame leaves the
+    /// upload pending, even if the next frame hits the very same mesh key.
+    pub(crate) fn stage(&mut self, input: &Input<'_>) {
+        let (key, _) = input.state();
+        if self.key.as_ref() != Some(&key) {
+            self.rebuild(input, key);
+            self.pending_upload = true;
+        }
+    }
+
+    /// Return whether to upload vertices and this frame's (never cached) uniform.
     pub fn prepare(&mut self, input: &Input<'_>) -> (bool, Uniform) {
         let (key, uniform) = input.state();
         if self.key.as_ref() == Some(&key) {
-            return (false, uniform);
+            return (std::mem::take(&mut self.pending_upload), uniform);
         }
+        self.rebuild(input, key);
+        self.pending_upload = false;
+        (true, uniform)
+    }
+
+    fn rebuild(&mut self, input: &Input<'_>, key: MeshKey) {
         if self.mask.as_ref().is_none_or(|m| !m.matches(input.texture)) {
             self.mask = Some(CloudMask::build(input.texture));
         }
@@ -517,7 +534,7 @@ impl Mesh {
         if mask.filled_count == 0 {
             self.vertices.shrink_to_fit();
             self.key = Some(key);
-            return (true, uniform);
+            return;
         }
 
         if self.cached_radius != Some(key.radius) {
@@ -657,13 +674,45 @@ impl Mesh {
         }
 
         self.key = Some(key);
-        (true, uniform)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_upload_survives_skipped_drawables_and_uses_current_uniform() {
+        let texture = (8, 8, (0..64).map(|i| i % 3 != 0).collect());
+        let mut input = Input {
+            texture: &texture,
+            uv: [0.5; 2],
+            camera: glam::DVec3::new(1.0, 100.0, 1.0),
+            time: 0,
+            partial_tick: 0.0,
+            range: 2,
+            fast: false,
+            color: [1.0; 4],
+        };
+        let mut mesh = Mesh::default();
+        mesh.stage(&input);
+        input.camera.x += SNAP_CELLS as f64 * 12.0;
+        mesh.stage(&input);
+        input.camera.y += 1.0;
+        mesh.stage(&input);
+        let (upload, uniform) = mesh.prepare(&input);
+        let mut fresh = Mesh::default();
+        assert!(upload);
+        assert_eq!(uniform.offset, fresh.prepare(&input).1.offset);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&mesh.vertices),
+            bytemuck::cast_slice::<_, u8>(&fresh.vertices)
+        );
+        mesh.stage(&input);
+        assert!(!mesh.prepare(&input).0);
+        mesh.forget();
+        assert!(mesh.prepare(&input).0);
+    }
+
     #[test]
     fn cached_mesh_tracks_geometry_but_not_subcell_motion_or_color() {
         let texture = (8, 8, (0..64).map(|i| i % 3 != 0).collect());
