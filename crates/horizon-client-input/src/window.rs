@@ -308,7 +308,10 @@ impl FramerateLimiter {
     ) -> bool {
         if !refresh_hz.is_finite()
             || refresh_hz < 1.0
-            || f64::from(framerate_limit) < refresh_hz
+            // A nominal 60 Hz panel may report just over 60. Avoid adding a
+            // second clock to its successful FIFO waits at the 60 FPS preset.
+            || (f64::from(framerate_limit) < refresh_hz
+                && !(framerate_limit == 60 && refresh_hz <= 60.1))
         {
             return false;
         }
@@ -1078,6 +1081,8 @@ mod tests {
             clock.now += 16_666_667;
         }
         // A 60 cap on a 120 Hz screen and a 30 cap on 60 Hz still need the timer.
+        assert!(limiter.follow_display(60, 60.01, &mut clock));
+        assert!(!limiter.follow_display(60, 61.0, &mut clock));
         assert!(!limiter.follow_display(60, 120.0, &mut clock));
         for invalid in [0.0, f64::NAN, f64::INFINITY] {
             assert!(!limiter.follow_display(60, invalid, &mut clock));
