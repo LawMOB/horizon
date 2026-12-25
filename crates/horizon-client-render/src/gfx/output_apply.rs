@@ -120,6 +120,88 @@ pub(super) fn frame_latency(mode: wgpu::PresentMode) -> u32 {
     }
 }
 
+/// Metal allows one or two frames ahead. Mode 3 adds one application target,
+/// never a fourth CAMetalLayer drawable. Read the choice once per renderer.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IosFifo {
+    Adaptive,
+    Short,
+    Direct,
+    Staged,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl IosFifo {
+    fn choose(name: &str, requested: Option<&str>) -> Self {
+        if name != "Apple A13" && !name.starts_with("Apple A13 ") {
+            return Self::Adaptive;
+        }
+        match requested {
+            Some("1") => Self::Short,
+            Some("2") => Self::Direct,
+            _ => Self::Staged,
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(super) fn new(name: &str) -> Self {
+        let setting = std::env::var("HORIZON_IOS_FIFO").ok();
+        let mode = Self::choose(name, setting.as_deref().or(option_env!("HORIZON_IOS_FIFO")));
+        log::info!("Horizon iOS FIFO policy: {mode:?} ({name})");
+        mode
+    }
+}
+
+/// One reusable surface-sized texture. Submissions share the same ordered
+/// queue: the previous copy is always ahead of the next write to this target.
+#[cfg(target_os = "ios")]
+#[derive(Default)]
+pub(super) struct FifoStage {
+    image: Option<wgpu::Texture>,
+    unavailable: bool,
+}
+
+#[cfg(target_os = "ios")]
+impl FifoStage {
+    pub(super) fn disable(&mut self) {
+        self.image = None;
+        self.unavailable = true;
+    }
+
+    pub(super) fn target(
+        &mut self,
+        device: &wgpu::Device,
+        config: &wgpu::SurfaceConfiguration,
+    ) -> Option<wgpu::Texture> {
+        if self.unavailable {
+            return None;
+        }
+        let size = wgpu::Extent3d {
+            width: config.width,
+            height: config.height,
+            depth_or_array_layers: 1,
+        };
+        if self.image.as_ref().is_none_or(|t| t.size() != size || t.format() != config.format) {
+            self.image = None;
+            self.image = super::frame_targets::made(device, super::frame_targets::Kind::Fifo, || {
+                device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Horizon iOS FIFO staging"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &config.view_formats,
+                })
+            });
+            self.unavailable = self.image.is_none();
+        }
+        self.image.clone()
+    }
+}
+
 #[cfg(any(target_os = "ios", test))]
 #[derive(Default)]
 pub(super) struct IosPacing {
@@ -133,17 +215,28 @@ pub(super) struct IosPacing {
 impl IosPacing {
     fn observe(
         &mut self,
-        gpu_name: &str,
+        mode: IosFifo,
         acquired: Instant,
         preset: u32,
         refresh_millihertz: Option<u32>,
         playing: bool,
         current: u32,
     ) -> u32 {
-        // A13 fell back immediately after the shorter queue missed refreshes. Keep
-        // the original FIFO configuration across menus, focus and cap changes.
-        if gpu_name == "Apple A13"
-            || gpu_name.starts_with("Apple A13 ")
+        // Staging never changes the CAMetalLayer depth. Explicit mode 1 is a
+        // short-queue experiment; a refusal or repeated misses ends the trial.
+        if mode == IosFifo::Short {
+            if !self.backed_off && playing && current == 1 {
+                if let Some(previous) = self.previous.replace(acquired) {
+                    let gap = acquired.saturating_duration_since(previous);
+                    self.misses = (self.misses << 1) | u64::from(gap >= Duration::from_millis(24));
+                    self.backed_off = self.misses.count_ones() >= 4;
+                }
+            } else {
+                self.pause();
+            }
+            return if self.backed_off || (!playing && current != 1) { 2 } else { 1 };
+        }
+        if mode != IosFifo::Adaptive
             || preset != 120
             || refresh_millihertz.is_some_and(|rate| !(59_000..=61_000).contains(&rate))
         {
@@ -192,6 +285,7 @@ impl IosPacing {
 #[derive(Default)]
 pub(super) struct FifoCapture {
     pub(super) wait: Duration,
+    pub(super) staged: u32,
     previous: Option<Instant>,
     sdr: u32,
     hdr: u32,
@@ -259,7 +353,7 @@ impl Renderer {
         self.ios_touch_timings = Default::default();
         log::info!(
             "Horizon iOS output: requested={requested:?} offered={} held={} configured={} \
-             pending_first_frame={} surface={}x{} scale={:.0}% upscale={:.2}x present={:?} latency={}",
+             pending_first_frame={} surface={}x{} scale={:.0}% upscale={:.2}x present={:?} latency={} policy={:?}",
             self.output.offered.map_or("none", hdr::Output::name),
             self.output.held,
             name(self.output.encoding),
@@ -270,6 +364,7 @@ impl Renderer {
             self.world_post.upscale,
             self.config.present_mode,
             self.config.desired_maximum_frame_latency,
+            self.ios_fifo_mode,
         );
     }
 
@@ -279,11 +374,12 @@ impl Renderer {
         };
         let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
         log::info!(
-            "Horizon iOS FIFO: presented_sdr={} presented_hdr={} acquire_ge_28ms={} \
+            "Horizon iOS FIFO: presented_sdr={} presented_hdr={} staged={} acquire_ge_28ms={} \
              acquire_max={:.2}ms acquire_to_present_max={:.2}ms intervals={} \
              present_gap_ge_30ms={} present_gap_max={:.2}ms gpu_samples={} gpu_over_16ms67={}",
             stats.sdr,
             stats.hdr,
+            stats.staged,
             stats.long_wait,
             ms(stats.max_wait),
             ms(stats.max_held),
@@ -352,7 +448,7 @@ impl Renderer {
     ) {
         let current = self.config.desired_maximum_frame_latency;
         let desired = self.ios_pacing.observe(
-            &self.info.name,
+            self.ios_fifo_mode,
             acquired,
             preset,
             refresh_millihertz,
@@ -996,15 +1092,38 @@ mod tests {
     #[test]
     fn a13_keeps_two_frames_even_after_sustained_steady_play() {
         for name in ["Apple A13 GPU", "Apple A13"] {
+            let mode = IosFifo::choose(name, None);
+            assert_eq!(mode, IosFifo::Staged);
             let mut pacing = IosPacing::default();
             let mut now = Instant::now();
             let mut latency = 1;
             for _ in 0..240 {
                 now += Duration::from_millis(17);
-                latency = pacing.observe(name, now, 120, Some(60_000), true, latency);
+                latency = pacing.observe(mode, now, 120, Some(60_000), true, latency);
                 assert_eq!(latency, 2);
             }
         }
+    }
+
+    #[test]
+    fn a13_short_trial_backs_off_and_stays_direct_across_pauses() {
+        assert_eq!(IosFifo::choose("Apple A13", Some("2")), IosFifo::Direct);
+        assert_eq!(IosFifo::choose("Apple A13 GPU", Some("3")), IosFifo::Staged);
+        assert_eq!(IosFifo::choose("Apple A14 GPU", Some("3")), IosFifo::Adaptive);
+        let mode = IosFifo::choose("Apple A13 GPU", Some("1"));
+        let mut pacing = IosPacing::default();
+        let mut now = Instant::now();
+        let display = Some(60_000);
+        assert_eq!(pacing.observe(mode, now, 60, display, false, 2), 2);
+        assert_eq!(pacing.observe(mode, now, 60, display, true, 2), 1);
+        for _ in 0..4 {
+            now += Duration::from_millis(33);
+            assert_eq!(pacing.observe(mode, now, 60, display, true, 1), 1);
+        }
+        now += Duration::from_millis(33);
+        assert_eq!(pacing.observe(mode, now, 60, display, true, 1), 2);
+        pacing.pause();
+        assert_eq!(pacing.observe(mode, now, 60, display, true, 2), 2);
     }
 
     #[test]
@@ -1014,7 +1133,7 @@ mod tests {
         let mut latency = 2;
         let mut frame = |ms, preset, refresh, playing| {
             now += Duration::from_millis(ms);
-            latency = pacing.observe("Apple A14 GPU", now, preset, refresh, playing, latency);
+            latency = pacing.observe(IosFifo::Adaptive, now, preset, refresh, playing, latency);
             latency
         };
         for refresh in [None, Some(120_000)] {
