@@ -452,15 +452,6 @@ impl ModPipelines {
         quads
     }
 
-    /// Only prepared runs with a usable pipeline can contribute to this stage.
-    pub(super) fn has_draws(&self, first: usize, last: usize) -> bool {
-        self.runs.iter().any(|run| {
-            (first..=last).contains(&run.stage)
-                && !run.quads.is_empty()
-                && matches!(self.pipelines.get(run.slot), Some(Some(_)))
-        })
-    }
-
     /// Draws the prepared runs of stages `first..=last` in the order queued, with `indices`
     /// (6 a quad, `u32`). Leaves the pass with its own pipeline, bind group 0 and buffers, and
     /// bind group 1 after a textured pipeline.
@@ -897,8 +888,6 @@ mod tests {
         let mut primitives = WorldPrimitives::new(&gpu.0, (format, false));
 
         let at = render(&gpu, &mut primitives, format, batch, STAGES - 1);
-        assert!(primitives.has_draws_through(2, 2));
-        assert!(!primitives.has_draws_through(3, 4));
         let clear = [64.0, 64.0, 64.0, 255.0];
         assert_near(
             at(8, 16),
