@@ -318,19 +318,23 @@ impl Game<'_> {
             // or a lit candle cake (CandleCakeBlock.useItemOn).
             if !spectator && vanilla_block {
                 self.redstone_ore_particles(hit.pos);
-                let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
-                let name = self.block_name(hit.pos);
-                let lit =
-                    self.pack.assets.registry.state(state).is_some_and(|s| {
-                        s.properties.get("lit").map(String::as_str) == Some("true")
-                    });
-                let snuffs = if name.ends_with("candle_cake") {
-                    hit.point[1] - f64::from(hit.pos[1]) > 0.5
-                } else {
-                    name.ends_with("candle") && self.may_build()
-                };
-                if held.is_none() && lit && snuffs {
-                    self.candle_smoke(hit.pos, state);
+                // A held item cannot snuff a candle. Keep ore particles above
+                // independent of the hand, and skip the state lookups here.
+                if held.is_none() {
+                    let name = self.block_name(hit.pos);
+                    let snuffs = if name.ends_with("candle_cake") {
+                        hit.point[1] - f64::from(hit.pos[1]) > 0.5
+                    } else {
+                        name.ends_with("candle") && self.may_build()
+                    };
+                    if snuffs {
+                        let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+                        if self.pack.assets.registry.state(state).is_some_and(|s| {
+                            s.properties.get("lit").map(String::as_str) == Some("true")
+                        }) {
+                            self.candle_smoke(hit.pos, state);
+                        }
+                    }
                 }
             }
             let result = if !spectator
@@ -522,8 +526,9 @@ impl Game<'_> {
             if item_used && held_block {
                 let consumable = held
                     .as_ref()
-                    .and_then(|stack| self.items().get(&stack.item).cloned())
-                    .filter(|info| info.consumable.is_some());
+                    .and_then(|stack| self.items().get(&stack.item))
+                    .filter(|info| info.consumable.is_some())
+                    .cloned();
                 let placed = if reacts {
                     None
                 } else {
