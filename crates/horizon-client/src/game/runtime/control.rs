@@ -1705,7 +1705,7 @@ impl Game<'_> {
                     &self.settings.horizon,
                     &self.dynamic_resolution
                 ),
-                "dynamic_resolution": super::frame_autotune::dynamic_active(&self.settings.horizon),
+                "dynamic_resolution": self.settings.horizon.dynamic_resolution,
                 "gpu_frame": r.gpu_frame(),
                 "gpu_fading": r.gpu_fading(),
                 "gpu_culling_offer": format!("{:?}", r.gpu_culling_offer()),
