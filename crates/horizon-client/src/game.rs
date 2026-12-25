@@ -7441,7 +7441,7 @@ impl Game<'_> {
         allow_block_actions: bool,
     ) -> Result<horizon_client::first_person::UseResult> {
         use horizon_client::first_person::UseResult;
-        let item = stack.item.trim_start_matches("minecraft:").to_owned();
+        let item = stack.item.trim_start_matches("minecraft:");
         let at = |p: [i32; 3]| {
             [
                 f64::from(p[0]) + 0.5,
@@ -11489,6 +11489,11 @@ impl<'a> Game<'a> {
         let root = options.resources.clone();
         let mod_sources = options.mods.clone();
         let registry = pack.assets.registry;
+        // The dispatcher has a per-thread lazy default. Initialize it during
+        // client/server setup, never by simulating a click. Resource installs
+        // can still replace it, so keep no snapshot across a reload.
+        #[cfg(target_os = "ios")]
+        drop(cauldron_interactions::snapshot());
         // Until a world is opened the streamer is idle.
         let mut streaming = Streaming::new(
             Arc::new(TestTerrain::new(registry, res.biomes())?),
