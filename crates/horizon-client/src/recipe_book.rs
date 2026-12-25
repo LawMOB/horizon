@@ -445,14 +445,24 @@ impl Book {
             .enumerate()
             .map(|(i, id)| (id.to_string(), i))
             .collect();
-        let placements: HashMap<_, _> = entries
-            .iter()
-            .filter_map(|entry| {
-                let placement = recipes.placement(&entry.id)?;
-                (!placement.impossible()).then(|| (entry.id.clone(), placement))
-            })
-            .collect();
-        entries.retain(|entry| placements.contains_key(&entry.id));
+        let placement_sources = recipes.book_placement_sources();
+        let mut placements = HashMap::with_capacity(entries.len());
+        entries.retain(|entry| {
+            if placements.contains_key(&entry.id) {
+                return true;
+            }
+            let Some(source) =
+                placement_sources.get(entry.id.trim_start_matches("minecraft:")).copied()
+            else {
+                return false;
+            };
+            let placement = source.build();
+            if placement.impossible() {
+                return false;
+            }
+            placements.insert(entry.id.clone(), placement);
+            true
+        });
         Self {
             entries,
             placements,
