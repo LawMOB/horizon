@@ -7,14 +7,6 @@ use horizon_client::gfx::Renderer;
 use horizon_client::graphics::{GpuCullingMode, Graphics};
 use horizon_client::perf_overlay::FrameGraph;
 
-// This iOS build renders at the window's pixel size. Leave saved settings intact
-// (including those imported from a desktop), but never feed them to the scaler.
-const NATIVE_ONLY: bool = cfg!(target_os = "ios");
-
-pub(super) fn dynamic_active(g: &Graphics) -> bool {
-    !NATIVE_ONLY && g.dynamic_resolution
-}
-
 /// One rendered frame of `r`, its CPU and whole time in milliseconds. `settled`: the player is
 /// in a world that has loaded, the only frames either mode counts (a chunk load's slow frames
 /// would read as a slow scene).
@@ -27,9 +19,17 @@ pub(super) fn observe(
     (cpu_ms, frame_ms): (f32, f32),
 ) {
     // The performance overlay names the scale while it moves on its own.
-    let adaptive = dynamic_active(g);
-    graph.dynamic_scale = adaptive.then(|| dynamic.scale(g.resolution_scale));
+    graph.dynamic_scale = g
+        .dynamic_resolution
+        .then(|| dynamic.scale(g.resolution_scale));
     if !settled {
+        if cfg!(target_os = "ios")
+            && g.dynamic_resolution
+            && g.target_fps == 60
+            && r.shader_pack_kind().is_none()
+        {
+            dynamic.interrupt();
+        }
         return;
     }
     let gpu_ms = r.gpu_times.last().copied();
@@ -51,9 +51,11 @@ pub(super) fn observe(
     }
     // Dynamic Resolution: gentle while a shader pack runs (its history starts over at each
     // change), quick for Horizon's own renderer.
-    if adaptive {
+    if g.dynamic_resolution {
         let pace = if r.shader_pack_kind().is_some() {
             Pace::Gentle
+        } else if cfg!(target_os = "ios") && g.target_fps == 60 {
+            Pace::Mobile
         } else {
             Pace::Quick
         };
@@ -71,11 +73,10 @@ pub(super) fn observe(
     }
 }
 
-/// The applied world scale: always 100% on iOS, otherwise fixed or adaptive.
+/// The world's resolution scale in percent: Dynamic Resolution's where it is on, else the
+/// setting's.
 pub(super) fn world_scale(g: &Graphics, dynamic: &DynamicResolution) -> u32 {
-    if NATIVE_ONLY {
-        100
-    } else if g.dynamic_resolution {
+    if g.dynamic_resolution {
         dynamic.scale(g.resolution_scale)
     } else {
         g.resolution_scale
@@ -84,44 +85,11 @@ pub(super) fn world_scale(g: &Graphics, dynamic: &DynamicResolution) -> u32 {
 
 /// The world's post-processing settings, at the resolution scale `scale` (percent).
 pub(super) fn apply_world_post(r: &mut Renderer, g: &Graphics, scale: u32) {
-    // TAA upscaling divides the input *after* the resolution scale is applied.
-    let (scale, upscale) = render_ratios(g, scale, NATIVE_ONLY);
     r.set_world_post(
-        scale,
+        scale as f32 / 100.0,
         g.fxaa,
         g.taa,
-        upscale,
+        g.upscaling.ratio(),
         g.upscaling_sharpness as f32 / 100.0,
     );
-}
-
-fn render_ratios(g: &Graphics, scale: u32, native_only: bool) -> (f32, f32) {
-    if native_only {
-        (1.0, 1.0)
-    } else {
-        (scale as f32 / 100.0, g.upscaling.ratio())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_client::graphics::Upscaling;
-
-    #[test]
-    fn native_rendering_keeps_both_axes_at_surface_size_with_an_old_taa_preset() {
-        let g = Graphics {
-            dynamic_resolution: true,
-            resolution_scale: 75,
-            taa: true,
-            upscaling: Upscaling::Performance,
-            ..Graphics::default()
-        };
-        let size = |native| {
-            let (scale, upscale) = render_ratios(&g, g.resolution_scale, native);
-            [1792.0_f32, 828.0].map(|n| (n * scale / upscale).round() as u32)
-        };
-        assert_eq!(size(true), [1792, 828]);
-        assert_eq!(size(false), [672, 311]);
-    }
 }
