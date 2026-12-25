@@ -158,7 +158,8 @@ impl IosFifo {
 #[cfg(target_os = "ios")]
 #[derive(Default)]
 pub(super) struct FifoStage {
-    image: Option<wgpu::Texture>,
+    // The view owns its texture. Replacing the target drops both together.
+    image: Option<wgpu::TextureView>,
     unavailable: bool,
 }
 
@@ -182,10 +183,13 @@ impl FifoStage {
             height: config.height,
             depth_or_array_layers: 1,
         };
-        if self.image.as_ref().is_none_or(|t| t.size() != size || t.format() != config.format) {
+        if self.image.as_ref().is_none_or(|v| {
+            let t = v.texture();
+            t.size() != size || t.format() != config.format
+        }) {
             self.image = None;
             self.image = super::frame_targets::made(device, super::frame_targets::Kind::Fifo, || {
-                device.create_texture(&wgpu::TextureDescriptor {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Horizon iOS FIFO staging"),
                     size,
                     mip_level_count: 1,
@@ -194,11 +198,20 @@ impl FifoStage {
                     format: config.format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &config.view_formats,
+                });
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(config.format.remove_srgb_suffix()),
+                    ..Default::default()
                 })
             });
             self.unavailable = self.image.is_none();
         }
-        self.image.clone()
+        self.image.as_ref().map(|view| view.texture().clone())
+    }
+
+    pub(super) fn view_for(&self, target: &wgpu::Texture) -> Option<wgpu::TextureView> {
+        // A readback stand-in can have the same size and format as the stage.
+        self.image.as_ref().filter(|v| v.texture() == target).cloned()
     }
 }
 
@@ -279,6 +292,24 @@ impl IosPacing {
     }
 }
 
+// Only store CPU timestamps on complete Staged frames. A GPU reading
+// received here may belong to a much earlier submission.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Debug)]
+struct StagedGap {
+    frame: u32,
+    end: Instant,
+    gap: Duration,
+    to_submit: Duration,
+    to_acquire: Duration,
+    wait: Duration,
+    copy: Duration,
+    present: Duration,
+}
+
+#[cfg(any(target_os = "ios", test))]
+const GAP_LIMIT: usize = 64;
+
 /// Successful FIFO presents, including frames with no touch input. GPU samples
 /// arrive in delayed batches, so they have their own denominator.
 #[cfg(any(target_os = "ios", test))]
@@ -286,6 +317,10 @@ impl IosPacing {
 pub(super) struct FifoCapture {
     pub(super) wait: Duration,
     pub(super) staged: u32,
+    pub(super) staged_times: Option<(Instant, Instant)>,
+    started: Option<Instant>,
+    slow_staged: Vec<StagedGap>,
+    dropped_gaps: u32,
     previous: Option<Instant>,
     sdr: u32,
     hdr: u32,
@@ -301,6 +336,35 @@ pub(super) struct FifoCapture {
 
 #[cfg(any(target_os = "ios", test))]
 impl FifoCapture {
+    fn begin() -> Self {
+        Self {
+            started: Some(Instant::now()),
+            slow_staged: Vec::with_capacity(GAP_LIMIT),
+            ..Self::default()
+        }
+    }
+
+    fn record_gap(&mut self, previous: Instant, now: Instant, held: Duration, gap: Duration) {
+        let Some((submitted, copied)) = self.staged_times else {
+            return;
+        };
+        let to_submit = submitted.saturating_duration_since(previous);
+        if self.slow_staged.len() == GAP_LIMIT {
+            self.dropped_gaps += 1;
+            return;
+        }
+        self.slow_staged.push(StagedGap {
+            frame: self.sdr + self.hdr,
+            end: now,
+            gap,
+            to_submit,
+            to_acquire: gap.saturating_sub(to_submit + self.wait + held),
+            wait: self.wait,
+            copy: held.saturating_sub(now.saturating_duration_since(copied)),
+            present: now.saturating_duration_since(copied),
+        });
+    }
+
     fn presented(&mut self, now: Instant, held: Duration, hdr: bool, gpu_ms: &[f32]) {
         if hdr {
             self.hdr += 1;
@@ -313,9 +377,13 @@ impl FifoCapture {
         if let Some(previous) = self.previous.replace(now) {
             let gap = now.saturating_duration_since(previous);
             self.gaps += 1;
-            self.long_gaps += u32::from(gap >= Duration::from_millis(30));
+            if gap >= Duration::from_millis(30) {
+                self.long_gaps += 1;
+                self.record_gap(previous, now, held, gap);
+            }
             self.max_gap = self.max_gap.max(gap);
         }
+        self.staged_times = None;
         for &ms in gpu_ms {
             if ms.is_finite() && ms > 0.0 {
                 self.gpu_samples += 1;
@@ -349,7 +417,7 @@ impl Renderer {
     }
 
     pub fn begin_ios_fifo_capture(&mut self, requested: HdrMode) {
-        self.ios_fifo_capture = Some(FifoCapture::default());
+        self.ios_fifo_capture = Some(FifoCapture::begin());
         self.ios_touch_timings = Default::default();
         log::info!(
             "Horizon iOS output: requested={requested:?} offered={} held={} configured={} \
@@ -389,6 +457,26 @@ impl Renderer {
             stats.gpu_samples,
             stats.gpu_late,
         );
+        if let Some(started) = stats.started {
+            for event in &stats.slow_staged {
+                log::info!(
+                    "Horizon iOS Staged gap: frame={} t={:.3}s gap={:.3}ms prev_to_submit={:.3}ms \
+                     submit_to_acquire={:.3}ms acquire={:.3}ms copy_submit={:.3}ms \
+                     copy_to_present={:.3}ms",
+                    event.frame,
+                    event.end.saturating_duration_since(started).as_secs_f64(),
+                    ms(event.gap),
+                    ms(event.to_submit),
+                    ms(event.to_acquire),
+                    ms(event.wait),
+                    ms(event.copy),
+                    ms(event.present),
+                );
+            }
+        }
+        if stats.dropped_gaps != 0 {
+            log::info!("Horizon iOS Staged gap: omitted={}", stats.dropped_gaps);
+        }
         self.finish_ios_touch_timings();
     }
 
@@ -1087,6 +1175,35 @@ mod tests {
             (1, ms(28), ms(2))
         );
         assert_eq!((stats.gpu_samples, stats.gpu_late), (2, 1));
+    }
+
+    #[test]
+    fn staged_gaps_keep_the_matching_submit_and_ignore_direct_and_resumed_frames() {
+        let mut stats = FifoCapture::begin();
+        let start = stats.started.unwrap();
+        let ms = Duration::from_millis;
+        stats.presented(start, ms(1), false, &[]);
+        stats.wait = ms(28);
+        stats.staged_times = Some((start + ms(3), start + ms(34)));
+        stats.presented(start + ms(35), ms(2), false, &[]);
+        stats.presented(start + ms(73), ms(2), false, &[]);
+        stats.previous = None;
+        stats.staged_times = Some((start + ms(1000), start + ms(1031)));
+        stats.presented(start + ms(1032), ms(2), false, &[]);
+        assert_eq!(stats.long_gaps, 2);
+        assert_eq!(stats.slow_staged.len(), 1);
+        let row = &stats.slow_staged[0];
+        assert_eq!((row.frame, row.end, row.gap), (2, start + ms(35), ms(35)));
+        assert_eq!((row.to_submit, row.to_acquire), (ms(3), ms(2)));
+        assert_eq!((row.wait, row.copy, row.present), (ms(28), ms(1), ms(1)));
+        for i in 1..=GAP_LIMIT as u64 {
+            let at = start + ms(1032 + i * 35);
+            stats.staged_times = Some((at - ms(32), at - ms(1)));
+            stats.presented(at, ms(2), false, &[]);
+        }
+        assert_eq!(stats.slow_staged.len(), GAP_LIMIT);
+        assert_eq!(stats.dropped_gaps, 1);
+        assert_eq!(stats.long_gaps, GAP_LIMIT as u32 + 2);
     }
 
     #[test]
