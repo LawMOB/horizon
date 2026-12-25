@@ -76,17 +76,6 @@ impl Renderer {
     }
     /// Keeps each timed frame's pass times for `take_timed_frames` while `on` (a capture records them).
     pub fn set_keep_timed_frames(&mut self, on: bool) {
-        if !on && self.keep_timed_frames {
-            if let Some(flat) = &mut self.flat {
-                flat.finish_index_diagnostics();
-            }
-            if let Some(timing) = &mut self.own_timing {
-                timing.keep_frames(false);
-            }
-            if let Some(Some(timing)) = Self::pass_timer(&mut self.pack_post, &mut self.external) {
-                timing.keep_frames(false);
-            }
-        }
         self.keep_timed_frames = on;
     }
     /// The frames both timers timed since the last call, without waiting on the GPU.
