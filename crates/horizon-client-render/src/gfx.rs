@@ -13896,10 +13896,26 @@ impl Renderer {
         &mut self,
         image: &wgpu::Texture,
     ) -> Result<Option<(wgpu::SurfaceTexture, bool)>> {
+        // Prepare the blit while the submitted world is running. Never keep a
+        // drawable across frames. Keep acquisition outside the copy's error
+        // scopes: it can reconfigure the surface or trigger device recovery.
+        let size = image.size();
+        let format = image.format();
+        let source = image.as_image_copy();
+        let encoder = crate::spans::time("ios_fifo_prepare_copy", || {
+            frame_targets::made(&self.device, frame_targets::Kind::Fifo, || {
+                self.device.create_command_encoder(&Default::default())
+            })
+        });
+        let Some(mut encoder) = encoder else {
+            self.ios_fifo_stage.disable();
+            self.refusal = Some(NotDrawn::NoRoom);
+            return Ok(None);
+        };
         let Some((drawable, suboptimal)) = self.acquire_drawable()? else {
             return Ok(None);
         };
-        if image.size() != drawable.texture.size() || image.format() != drawable.texture.format() {
+        if size != drawable.texture.size() || format != drawable.texture.format() {
             drop(drawable);
             self.ios_fifo_stage.disable();
             self.configure_surface();
@@ -13908,12 +13924,7 @@ impl Renderer {
         }
         let copied = crate::spans::time("ios_fifo_copy", || {
             frame_targets::made(&self.device, frame_targets::Kind::Fifo, || {
-                let mut encoder = self.device.create_command_encoder(&Default::default());
-                encoder.copy_texture_to_texture(
-                    image.as_image_copy(),
-                    drawable.texture.as_image_copy(),
-                    image.size(),
-                );
+                encoder.copy_texture_to_texture(source, drawable.texture.as_image_copy(), size);
                 self.queue.submit([encoder.finish()]);
             })
         });
@@ -14120,7 +14131,9 @@ impl Renderer {
             && readback.is_none()
             && checks.is_none()
             && self.hdr_marker.is_none();
-        if self.screenshot_result.is_none() && !direct_ios_present {
+        // Staged frames also reach the regular poll below: they never take
+        // the submit-thread early return and have no screenshot of their own.
+        if self.screenshot_result.is_none() && !direct_ios_present && staged.is_none() {
             self.screenshot_result = self.screenshot_readbacks.poll();
         }
         let (encoder, mut surface_frame, after) = if !exporting
