@@ -11,7 +11,7 @@ use core_foundation::base::CFRelease;
 use core_foundation::date::CFAbsoluteTimeGetCurrent;
 use core_foundation::runloop::{
     kCFRunLoopCommonModes, CFRunLoopAddTimer, CFRunLoopGetMain, CFRunLoopRef, CFRunLoopTimerCreate,
-    CFRunLoopTimerInvalidate, CFRunLoopTimerRef, CFRunLoopTimerSetNextFireDate,
+    CFRunLoopTimerInvalidate, CFRunLoopTimerRef, CFRunLoopTimerSetNextFireDate, CFRunLoopWakeUp,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -138,6 +138,9 @@ pub(crate) struct AppState {
     app_state: Option<AppStateImpl>,
     control_flow: ControlFlow,
     waker: EventLoopWaker,
+    // Present only after dispatching GPU redraws this turn. Recycle the empty set
+    // on wakeup; requests made while drawing stay in deferred_gpu_redraws.
+    dispatched_gpu_redraws: Option<HashSet<Retained<WinitUIWindow>>>,
     // A redraw requested while drawing belongs to the next turn, including requests
     // made from a reentrant user callback. Keep it outside the transient state enum.
     deferred_gpu_redraws: HashSet<Retained<WinitUIWindow>>,
@@ -166,6 +169,7 @@ impl AppState {
                     }),
                     control_flow: ControlFlow::default(),
                     waker,
+                    dispatched_gpu_redraws: None,
                     deferred_gpu_redraws: HashSet::new(),
                 });
             }
@@ -292,9 +296,10 @@ impl AppState {
             s => bug!("`EventHandler` unexpectedly woke up {:?}", s),
         };
 
+        let queued_gpu_redraws = self.dispatched_gpu_redraws.take().unwrap_or_default();
         self.set_state(AppStateImpl::ProcessingEvents {
             handler,
-            queued_gpu_redraws: Default::default(),
+            queued_gpu_redraws,
             active_control_flow: self.control_flow,
         });
         Some(event)
@@ -401,12 +406,18 @@ impl AppState {
             // Unlike on macOS, handle Poll to Poll transition here to call the waker
             (_, ControlFlow::Poll) => {
                 self.set_state(AppStateImpl::PollFinished { waiting_handler });
-                self.waker.start()
+                self.waker.start();
+                if self.dispatched_gpu_redraws.is_some() {
+                    // Nudge the next turn only after the final Poll decision. Keep the
+                    // timer as a fallback if Core Foundation coalesces the wakeup.
+                    // SAFETY: this observer runs on the main run loop, which outlives it.
+                    unsafe { CFRunLoopWakeUp(CFRunLoopGetMain()) };
+                }
             },
         }
         // An explicit next-frame request made while drawing must not wait for a
         // previously chosen Wait/WaitUntil deadline (or sleep indefinitely).
-        if !self.deferred_gpu_redraws.is_empty() {
+        if new != ControlFlow::Poll && !self.deferred_gpu_redraws.is_empty() {
             self.waker.start();
         }
     }
@@ -716,17 +727,18 @@ pub fn handle_main_events_cleared(mtm: MainThreadMarker) {
     handle_nonuser_event(mtm, EventWrapper::StaticEvent(Event::AboutToWait));
 
     let mut this = AppState::get_mut(mtm);
-    let redraws = this.main_events_cleared_transition();
+    let mut redraws = this.main_events_cleared_transition();
     drop(this);
 
     if !redraws.is_empty() {
-        let events = redraws.into_iter().map(|window| {
+        let events = redraws.drain().map(|window| {
             EventWrapper::StaticEvent(Event::WindowEvent {
                 window_id: RootWindowId(window.id()),
                 event: WindowEvent::RedrawRequested,
             })
         });
         handle_nonuser_events(mtm, events);
+        AppState::get_mut(mtm).dispatched_gpu_redraws = Some(redraws);
     }
 }
 
