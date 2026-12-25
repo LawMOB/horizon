@@ -68,6 +68,55 @@ impl Placement {
         self.slots.is_empty()
     }
 }
+/// A borrowed recipe source used to avoid copying every placement into the book index.
+#[derive(Clone, Copy)]
+pub(crate) enum PlacementSource<'a> {
+    Cooking(&'a Ingredient),
+    Crafting(&'a Recipe),
+}
+impl PlacementSource<'_> {
+    pub(crate) fn build(self) -> Placement {
+        match self {
+            Self::Cooking(ingredient) => {
+                Placement::of(vec![Some(ingredient.clone())], None)
+            }
+            Self::Crafting(recipe) => match recipe {
+                Recipe::Shaped {
+                    width,
+                    height,
+                    cells,
+                    ..
+                } => Placement::of(cells.clone(), Some((*width, *height))),
+                Recipe::Shapeless { ingredients, .. } => {
+                    Placement::of(ingredients.iter().cloned().map(Some).collect(), None)
+                }
+                Recipe::Special(Special::Transmute {
+                    input,
+                    material,
+                    max,
+                    ..
+                }) => {
+                    let mut list = vec![Some(input.clone())];
+                    list.extend(std::iter::repeat_n(Some(material.clone()), *max));
+                    Placement::of(list, None)
+                }
+                Recipe::Special(Special::Dye { target, dye, .. }) => {
+                    Placement::of(vec![Some(target.clone()), Some(dye.clone())], None)
+                }
+                Recipe::Special(Special::Imbue {
+                    source, material, ..
+                }) => Placement::of(
+                    (0..9)
+                        .map(|i| Some(if i == 4 { source } else { material }.clone()))
+                        .collect(),
+                    None,
+                ),
+                // CustomRecipe.placementInfo: NOT_PLACEABLE.
+                Recipe::Special(_) | Recipe::Mod(_) => Placement::default(),
+            },
+        }
+    }
+}
 /// A recipe result: `ItemStackTemplate` (`id`, `count`, `components`), or a bare item id
 /// (`ItemStackTemplate.CODEC` falls back to `Item.CODEC`), with the id optional for the
 /// transmuting recipes that keep the input's item.
@@ -2203,48 +2252,35 @@ impl Recipes {
         };
         Self::assemble_if_matches(&ctx, &input, stacks.as_slice(), recipe).is_some()
     }
+    /// Build a borrowed index once for the recipe book cold-open path.
+    pub(crate) fn book_placement_sources<'a>(
+        &'a self,
+    ) -> HashMap<&'a str, PlacementSource<'a>> {
+        let mut sources = HashMap::with_capacity(self.cooking.len() + self.crafting.len());
+        for cooking in &self.cooking {
+            sources
+                .entry(cooking.id.as_str())
+                .or_insert(PlacementSource::Cooking(&cooking.ingredient));
+        }
+        for (name, recipe) in &self.crafting {
+            sources
+                .entry(name.as_str())
+                .or_insert(PlacementSource::Crafting(recipe));
+        }
+        sources
+    }
+    fn placement_source(&self, id: &str) -> Option<PlacementSource<'_>> {
+        let name = id.trim_start_matches("minecraft:");
+        if let Some(cooking) = self.cooking.iter().find(|c| c.id == name) {
+            return Some(PlacementSource::Cooking(&cooking.ingredient));
+        }
+        let (_, recipe) = self.crafting.iter().find(|(n, _)| n == name)?;
+        Some(PlacementSource::Crafting(recipe))
+    }
     /// `Recipe.placementInfo` of a crafting or cooking recipe by id; None for
     /// an unknown id, an empty placement when it is impossible to place.
     pub fn placement(&self, id: &str) -> Option<Placement> {
-        let name = id.trim_start_matches("minecraft:");
-        if let Some(c) = self.cooking.iter().find(|c| c.id == name) {
-            return Some(Placement::of(vec![Some(c.ingredient.clone())], None));
-        }
-        let (_, recipe) = self.crafting.iter().find(|(n, _)| n == name)?;
-        Some(match recipe {
-            Recipe::Shaped {
-                width,
-                height,
-                cells,
-                ..
-            } => Placement::of(cells.clone(), Some((*width, *height))),
-            Recipe::Shapeless { ingredients, .. } => {
-                Placement::of(ingredients.iter().cloned().map(Some).collect(), None)
-            }
-            Recipe::Special(Special::Transmute {
-                input,
-                material,
-                max,
-                ..
-            }) => {
-                let mut list = vec![Some(input.clone())];
-                list.extend(std::iter::repeat_n(Some(material.clone()), *max));
-                Placement::of(list, None)
-            }
-            Recipe::Special(Special::Dye { target, dye, .. }) => {
-                Placement::of(vec![Some(target.clone()), Some(dye.clone())], None)
-            }
-            Recipe::Special(Special::Imbue {
-                source, material, ..
-            }) => Placement::of(
-                (0..9)
-                    .map(|i| Some(if i == 4 { source } else { material }.clone()))
-                    .collect(),
-                None,
-            ),
-            // CustomRecipe.placementInfo: NOT_PLACEABLE.
-            Recipe::Special(_) | Recipe::Mod(_) => Placement::default(),
-        })
+        self.placement_source(id).map(PlacementSource::build)
     }
     /// The `experience` of the cooking recipe with this file name, and 0 for one this data
     /// pack does not have (a save from another pack can name it).
