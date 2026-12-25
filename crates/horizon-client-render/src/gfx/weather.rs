@@ -17,21 +17,11 @@ impl Weather {
     /// The weather's pipeline onto a frame of `format`, holding linear light when `linear`.
     pub fn new(
         device: &wgpu::Device,
-        frame: (wgpu::TextureFormat, bool),
-        entities: &wgpu::BindGroupLayout,
-        shader: &wgpu::ShaderModule,
-    ) -> Self {
-        let reuse = super::reuse::Reuse::default();
-        Self::with_reuse(device, &reuse.on(device), frame, entities, shader)
-    }
-    pub(super) fn with_reuse(
-        device: &wgpu::Device,
-        kept: &super::reuse::On<'_>,
         (format, linear): (wgpu::TextureFormat, bool),
         entities: &wgpu::BindGroupLayout,
         shader: &wgpu::ShaderModule,
     ) -> Self {
-        let bindings = kept.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Weather time"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 1,
@@ -44,14 +34,14 @@ impl Weather {
                 count: None,
             }],
         });
-        let layout = kept.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Weather layout"),
             bind_group_layouts: &[Some(entities), Some(&bindings)],
             ..Default::default()
         });
         let attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x4,
             3=>Float32x4,4=>Uint32x4,5=>Unorm8x4,6=>Uint8x4,7=>Uint32];
-        let pipeline = kept.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Weather"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -146,10 +136,6 @@ impl Weather {
         }
         uploads.buffer(encoder, &self.vertices, 0, bytemuck::cast_slice(vertices));
         uploads.buffer(encoder, &self.uniform, 0, bytemuck::bytes_of(&time));
-    }
-    /// A failed buffer resize can leave a nonempty frame with no uploaded streaks.
-    pub(super) fn has_draws(&self) -> bool {
-        self.count >= 4
     }
     /// The classic pipeline, for its layouts.
     pub fn pipeline(&self) -> &wgpu::RenderPipeline {
