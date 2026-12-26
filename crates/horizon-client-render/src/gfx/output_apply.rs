@@ -161,11 +161,17 @@ pub(super) struct FifoStage {
     // The view owns its texture. Replacing the target drops both together.
     image: Option<wgpu::TextureView>,
     unavailable: bool,
+    pub(super) recovery: StagedRecovery,
 }
 
 #[cfg(target_os = "ios")]
 impl FifoStage {
+    pub(super) fn reset_recovery(&mut self) {
+        self.recovery = StagedRecovery::default();
+    }
+
     pub(super) fn disable(&mut self) {
+        self.reset_recovery();
         self.image = None;
         self.unavailable = true;
     }
@@ -292,6 +298,66 @@ impl IosPacing {
     }
 }
 
+/// A short trial of the existing early-acquire path after an alternating
+/// series of late Metal drawables. The layer keeps the same queue depth.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+pub(super) struct StagedRecovery {
+    previous: Option<Instant>,
+    recent: u8,
+    remaining: u8,
+    cooldown: u8,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl StagedRecovery {
+    #[cfg(target_os = "ios")]
+    pub(super) fn enabled() -> bool {
+        let value = std::env::var("HORIZON_IOS_FIFO_RECOVERY").ok();
+        value.as_deref().or(option_env!("HORIZON_IOS_FIFO_RECOVERY")) != Some("0")
+    }
+
+    pub(super) fn direct(&self) -> bool {
+        self.remaining != 0
+    }
+
+    fn presented(&mut self, now: Instant, drawable: Option<Duration>, held: Duration) {
+        let Some(previous) = self.previous.replace(now) else {
+            return;
+        };
+        let gap = now.saturating_duration_since(previous);
+        if self.direct() {
+            // Direct holds the drawable while encoding. Bail out on the first
+            // missed refresh or if CPU work consumes most of the next slot.
+            self.remaining -= 1;
+            if gap >= Duration::from_millis(24) || held >= Duration::from_millis(12) {
+                self.remaining = 0;
+            }
+            if !self.direct() {
+                self.cooldown = 120;
+            }
+            return;
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return;
+        }
+        // Count only delays inside nextDrawable, not a stalled tick, an
+        // application interruption or a slow copy. Misses can alternate.
+        if gap >= Duration::from_millis(80) {
+            self.recent = 0;
+            return;
+        }
+        let delayed = gap >= Duration::from_millis(30)
+            && drawable.is_some_and(|d| d >= Duration::from_millis(26) && d >= gap * 4 / 5);
+        self.recent = ((self.recent << 1) | u8::from(delayed)) & 0b111;
+        if self.recent.count_ones() >= 2 {
+            self.recent = 0;
+            self.remaining = 8;
+        }
+    }
+}
+
 // Only store CPU timestamps on complete Staged frames. A GPU reading
 // received here may belong to a much earlier submission.
 #[cfg(any(target_os = "ios", test))]
@@ -303,6 +369,7 @@ struct StagedGap {
     to_submit: Duration,
     to_acquire: Duration,
     wait: Duration,
+    next_drawable: Option<Duration>,
     copy: Duration,
     present: Duration,
 }
@@ -316,6 +383,13 @@ const GAP_LIMIT: usize = 64;
 #[derive(Default)]
 pub(super) struct FifoCapture {
     pub(super) wait: Duration,
+    measured: u32,
+    long_drawable: u32,
+    max_drawable: Duration,
+    max_other: Duration,
+    recovery_frames: u32,
+    recovery_long_gaps: u32,
+    max_recovery_gap: Duration,
     pub(super) staged: u32,
     pub(super) staged_times: Option<(Instant, Instant)>,
     started: Option<Instant>,
@@ -344,7 +418,14 @@ impl FifoCapture {
         }
     }
 
-    fn record_gap(&mut self, previous: Instant, now: Instant, held: Duration, gap: Duration) {
+    fn record_gap(
+        &mut self,
+        previous: Instant,
+        now: Instant,
+        held: Duration,
+        gap: Duration,
+        next_drawable: Option<Duration>,
+    ) {
         let Some((submitted, copied)) = self.staged_times else {
             return;
         };
@@ -360,12 +441,28 @@ impl FifoCapture {
             to_submit,
             to_acquire: gap.saturating_sub(to_submit + self.wait + held),
             wait: self.wait,
+            next_drawable,
             copy: held.saturating_sub(now.saturating_duration_since(copied)),
             present: now.saturating_duration_since(copied),
         });
     }
 
-    fn presented(&mut self, now: Instant, held: Duration, hdr: bool, gpu_ms: &[f32]) {
+    fn presented(
+        &mut self,
+        now: Instant,
+        held: Duration,
+        hdr: bool,
+        gpu_ms: &[f32],
+        next_drawable: Option<Duration>,
+        recovering: bool,
+    ) {
+        if let Some(elapsed) = next_drawable {
+            self.measured += 1;
+            self.long_drawable += u32::from(elapsed >= Duration::from_millis(28));
+            self.max_drawable = self.max_drawable.max(elapsed);
+            self.max_other = self.max_other.max(self.wait.saturating_sub(elapsed));
+        }
+        self.recovery_frames += u32::from(recovering);
         if hdr {
             self.hdr += 1;
         } else {
@@ -377,9 +474,13 @@ impl FifoCapture {
         if let Some(previous) = self.previous.replace(now) {
             let gap = now.saturating_duration_since(previous);
             self.gaps += 1;
+            if recovering {
+                self.max_recovery_gap = self.max_recovery_gap.max(gap);
+                self.recovery_long_gaps += u32::from(gap >= Duration::from_millis(30));
+            }
             if gap >= Duration::from_millis(30) {
                 self.long_gaps += 1;
-                self.record_gap(previous, now, held, gap);
+                self.record_gap(previous, now, held, gap, next_drawable);
             }
             self.max_gap = self.max_gap.max(gap);
         }
@@ -409,6 +510,7 @@ pub(super) struct TouchTimings {
 impl Renderer {
     pub fn interrupt_ios_pacing(&mut self) {
         self.ios_pacing.pause();
+        self.ios_fifo_stage.reset_recovery();
         self.ios_touch_received = None;
         self.acquired_at = None;
         if let Some(stats) = &mut self.ios_fifo_capture {
@@ -457,12 +559,35 @@ impl Renderer {
             stats.gpu_samples,
             stats.gpu_late,
         );
+        log::info!(
+            "Horizon iOS Metal: measured={} next_drawable_ge_28ms={} next_drawable_max={:.3}ms \
+             acquire_other_max={:.3}ms recovery={} recovery_frames={} recovery_gap_ge_30ms={} \
+             recovery_gap_max={:.3}ms",
+            stats.measured,
+            stats.long_drawable,
+            ms(stats.max_drawable),
+            ms(stats.max_other),
+            self.ios_recovery_enabled,
+            stats.recovery_frames,
+            stats.recovery_long_gaps,
+            ms(stats.max_recovery_gap),
+        );
         if let Some(started) = stats.started {
             for event in &stats.slow_staged {
+                let metal = event.next_drawable.map_or_else(
+                    || "next_drawable=na acquire_other=na".to_owned(),
+                    |wait| {
+                        format!(
+                            "next_drawable={:.3}ms acquire_other={:.3}ms",
+                            ms(wait),
+                            ms(event.wait.saturating_sub(wait)),
+                        )
+                    },
+                );
                 log::info!(
                     "Horizon iOS Staged gap: frame={} t={:.3}s gap={:.3}ms prev_to_submit={:.3}ms \
                      submit_to_acquire={:.3}ms acquire={:.3}ms copy_submit={:.3}ms \
-                     copy_to_present={:.3}ms",
+                     copy_to_present={:.3}ms {metal}",
                     event.frame,
                     event.end.saturating_duration_since(started).as_secs_f64(),
                     ms(event.gap),
@@ -480,17 +605,30 @@ impl Renderer {
         self.finish_ios_touch_timings();
     }
 
-    pub(super) fn record_ios_present(&mut self, touch: Option<(Instant, Duration)>) {
+    pub(super) fn record_ios_present(&mut self, touch: Option<(Instant, Duration)>, staged: bool) {
         let Some(acquired) = self.acquired_at else {
             return;
         };
-        if touch.is_none() && self.ios_fifo_capture.is_none() {
+        let recovering = self.ios_fifo_stage.recovery.direct();
+        let observe = self.ios_recovery_enabled && (staged || recovering);
+        if touch.is_none() && self.ios_fifo_capture.is_none() && !observe {
             return;
         }
         let now = Instant::now();
         let held = now.saturating_duration_since(acquired);
+        let next_drawable = self.ios_next_drawable.take();
         if let Some(stats) = &mut self.ios_fifo_capture {
-            stats.presented(now, held, self.hdr.is_some(), &self.gpu_times);
+            stats.presented(
+                now,
+                held,
+                self.hdr.is_some(),
+                &self.gpu_times,
+                next_drawable,
+                recovering,
+            );
+        }
+        if observe {
+            self.ios_fifo_stage.recovery.presented(now, next_drawable, held);
         }
         if let Some((received, submit)) = touch {
             let present = now.saturating_duration_since(received);
@@ -534,6 +672,9 @@ impl Renderer {
         refresh_millihertz: Option<u32>,
         playing: bool,
     ) {
+        if !playing || !matches!(refresh_millihertz, Some(59_000..=61_000)) {
+            self.ios_fifo_stage.reset_recovery();
+        }
         let current = self.config.desired_maximum_frame_latency;
         let desired = self.ios_pacing.observe(
             self.ios_fifo_mode,
@@ -815,6 +956,8 @@ impl Present for Applying<'_> {
             _ => None,
         };
         if let Some(surface) = &r.surface {
+            #[cfg(target_os = "ios")]
+            r.ios_fifo_stage.reset_recovery();
             r.frame_gen.stop_to_configure();
             // The submit thread may still present to the old swapchain.
             r.queue.wait();
@@ -1085,6 +1228,8 @@ impl Renderer {
     /// After a new window surface: what it offers, and an output that failed on the old one
     /// may be tried again. The settings apply again.
     pub(super) fn surface_recreated(&mut self) {
+        #[cfg(target_os = "ios")]
+        self.ios_fifo_stage.reset_recovery();
         let offer = offer(self.surface.as_deref(), &self.adapter);
         self.output_caps.hdr = offer.unwrap_or(self.output_caps.hdr);
         self.display_fresh = true;
@@ -1162,12 +1307,12 @@ mod tests {
         let mut stats = FifoCapture::default();
         let now = Instant::now();
         let ms = Duration::from_millis;
-        stats.presented(now, ms(1), false, &[]);
+        stats.presented(now, ms(1), false, &[], None, false);
         stats.wait = ms(28);
-        stats.presented(now + ms(30), ms(2), false, &[14.0, 18.0, f32::NAN]);
+        stats.presented(now + ms(30), ms(2), false, &[14.0, 18.0, f32::NAN], None, false);
         stats.previous = None;
         stats.wait = ms(4);
-        stats.presented(now + ms(4000), ms(1), true, &[0.0]);
+        stats.presented(now + ms(4000), ms(1), true, &[0.0], None, false);
         assert_eq!((stats.sdr, stats.hdr), (2, 1));
         assert_eq!((stats.gaps, stats.long_gaps, stats.max_gap), (1, 1, ms(30)));
         assert_eq!(
@@ -1182,28 +1327,85 @@ mod tests {
         let mut stats = FifoCapture::begin();
         let start = stats.started.unwrap();
         let ms = Duration::from_millis;
-        stats.presented(start, ms(1), false, &[]);
+        stats.presented(start, ms(1), false, &[], None, false);
         stats.wait = ms(28);
         stats.staged_times = Some((start + ms(3), start + ms(34)));
-        stats.presented(start + ms(35), ms(2), false, &[]);
-        stats.presented(start + ms(73), ms(2), false, &[]);
+        stats.presented(start + ms(35), ms(2), false, &[], Some(ms(27)), false);
+        stats.presented(start + ms(73), ms(2), false, &[], Some(ms(28)), true);
         stats.previous = None;
         stats.staged_times = Some((start + ms(1000), start + ms(1031)));
-        stats.presented(start + ms(1032), ms(2), false, &[]);
+        stats.presented(start + ms(1032), ms(2), false, &[], None, false);
         assert_eq!(stats.long_gaps, 2);
         assert_eq!(stats.slow_staged.len(), 1);
         let row = &stats.slow_staged[0];
         assert_eq!((row.frame, row.end, row.gap), (2, start + ms(35), ms(35)));
         assert_eq!((row.to_submit, row.to_acquire), (ms(3), ms(2)));
         assert_eq!((row.wait, row.copy, row.present), (ms(28), ms(1), ms(1)));
+        assert_eq!(row.next_drawable, Some(ms(27)));
+        assert_eq!((stats.measured, stats.long_drawable), (2, 1));
+        assert_eq!((stats.max_drawable, stats.max_other), (ms(28), ms(1)));
+        assert_eq!((stats.recovery_frames, stats.recovery_long_gaps), (1, 1));
+        assert_eq!(stats.max_recovery_gap, ms(38));
         for i in 1..=GAP_LIMIT as u64 {
             let at = start + ms(1032 + i * 35);
             stats.staged_times = Some((at - ms(32), at - ms(1)));
-            stats.presented(at, ms(2), false, &[]);
+            stats.presented(at, ms(2), false, &[], None, false);
         }
         assert_eq!(stats.slow_staged.len(), GAP_LIMIT);
         assert_eq!(stats.dropped_gaps, 1);
         assert_eq!(stats.long_gaps, GAP_LIMIT as u32 + 2);
+    }
+
+    #[test]
+    fn only_a_burst_of_metal_waits_can_switch_the_next_frame_to_direct() {
+        let ms = Duration::from_millis;
+        let mut pace = StagedRecovery::default();
+        let t = Instant::now();
+        // No sample, CPU stalls and isolated misses cannot start a trial.
+        for (at, wait) in [
+            (0, None),
+            (33, Some(30)),
+            (66, None),
+            (116, Some(26)),
+            (133, Some(13)),
+        ] {
+            pace.presented(t + ms(at), wait.map(ms), ms(1));
+            assert!(!pace.direct());
+        }
+        // Gaps like frames 29115 and 29117 in the A13 capture, one good frame between.
+        pace.presented(t + ms(183), Some(ms(45)), ms(1));
+        pace.presented(t + ms(200), Some(ms(13)), ms(1));
+        assert!(!pace.direct());
+        pace.presented(t + ms(233), Some(ms(27)), ms(1));
+        for i in 1..=8 {
+            assert!(pace.direct());
+            pace.presented(t + ms(233 + 17 * i), Some(ms(13)), ms(4));
+        }
+        assert!(!pace.direct());
+    }
+
+    #[test]
+    fn recovery_stops_on_the_first_slow_direct_frame_and_will_not_oscillate() {
+        let ms = Duration::from_millis;
+        for (gap, held) in [(33, 3), (17, 13)] {
+            let mut pace = StagedRecovery::default();
+            let t = Instant::now();
+            for at in [0, 33, 66] {
+                pace.presented(t + ms(at), Some(ms(30)), ms(1));
+            }
+            assert!(pace.direct());
+            let end = t + ms(66 + gap);
+            pace.presented(end, Some(ms(gap - held)), ms(held));
+            assert!(!pace.direct());
+            for i in 1..=120 {
+                pace.presented(end + ms(33 * i), Some(ms(30)), ms(1));
+                assert!(!pace.direct());
+            }
+            for i in 121..=122 {
+                pace.presented(end + ms(33 * i), Some(ms(30)), ms(1));
+            }
+            assert!(pace.direct());
+        }
     }
 
     #[test]
