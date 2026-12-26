@@ -1769,6 +1769,10 @@ pub struct Renderer {
     #[cfg(target_os = "ios")]
     ios_fifo_stage: output_apply::FifoStage,
     #[cfg(target_os = "ios")]
+    ios_recovery_enabled: bool,
+    #[cfg(target_os = "ios")]
+    ios_next_drawable: Option<Duration>,
+    #[cfg(target_os = "ios")]
     pub ios_touch_received: Option<Instant>,
     #[cfg(target_os = "ios")]
     ios_touch_timings: [output_apply::TouchTimings; 2],
@@ -5181,6 +5185,8 @@ impl Renderer {
         );
         let views = world_views::Kept::new(flipped, translucent_flipped, entity_pipeline_with);
         bound.kept = true;
+        #[cfg(target_os = "ios")]
+        let ios_fifo_mode = output_apply::IosFifo::new(&info.name);
         Ok(Self {
             msaa,
             display: None,
@@ -5212,7 +5218,12 @@ impl Renderer {
             #[cfg(target_os = "ios")]
             ios_touch_timings: Default::default(),
             #[cfg(target_os = "ios")]
-            ios_fifo_mode: output_apply::IosFifo::new(&info.name),
+            ios_fifo_mode,
+            #[cfg(target_os = "ios")]
+            ios_recovery_enabled: ios_fifo_mode == output_apply::IosFifo::Staged
+                && output_apply::StagedRecovery::enabled(),
+            #[cfg(target_os = "ios")]
+            ios_next_drawable: None,
             #[cfg(target_os = "ios")]
             ios_fifo_stage: Default::default(),
             #[cfg(target_os = "ios")]
@@ -5955,6 +5966,8 @@ impl Renderer {
         let max = self.device.limits().max_texture_dimension_2d;
         self.suspended = !drawable_size(width, height, max);
         if self.suspended {
+            #[cfg(target_os = "ios")]
+            self.ios_fifo_stage.reset_recovery();
             return;
         }
         #[cfg(target_os = "ios")]
@@ -7285,6 +7298,8 @@ impl Renderer {
     /// Configures the window surface again. One that fails is still the one
     /// wgpu configured before, which acquisition reports as a validation error.
     fn configure_surface(&mut self) {
+        #[cfg(target_os = "ios")]
+        self.ios_fifo_stage.reset_recovery();
         self.frame_gen.stop_to_configure();
         // The submit thread may still present to the old swapchain.
         self.queue.wait();
@@ -8651,6 +8666,8 @@ impl Renderer {
             // A settling redraw only drains terrain transfers. Running the world
             // passes here would spend a TAA phase and mutate shader-pack history.
             self.flush_frame_export_uploads();
+            #[cfg(target_os = "ios")]
+            self.ios_fifo_stage.reset_recovery();
             return Ok(false);
         }
         // A scene capture describes a world, unlike a screenshot of what was presented.
@@ -8670,6 +8687,7 @@ impl Renderer {
         if !matches!(rendered, Ok(true)) {
             self.acquired_at = None;
             self.ios_pacing.pause();
+            self.ios_fifo_stage.reset_recovery();
         }
         #[cfg(target_os = "ios")]
         {
@@ -8723,6 +8741,15 @@ impl Renderer {
         use wgpu::CurrentSurfaceTexture as Surface;
         let surface = self.surface.as_ref().expect("window drawable");
         let started = Instant::now();
+        #[cfg(target_os = "ios")]
+        let (acquired, next_drawable) = crate::spans::time("surface_acquire", || {
+            if self.ios_fifo_capture.is_some() || self.ios_recovery_enabled {
+                wgpu::hal::metal::Surface::time_next_drawable(|| surface.get_current_texture())
+            } else {
+                (surface.get_current_texture(), None)
+            }
+        });
+        #[cfg(not(target_os = "ios"))]
         let acquired = crate::spans::time("surface_acquire", || surface.get_current_texture());
         let elapsed = started.elapsed();
         self.last_wait += elapsed;
@@ -8760,6 +8787,7 @@ impl Renderer {
         };
         #[cfg(target_os = "ios")]
         {
+            self.ios_next_drawable = next_drawable;
             if let Some(stats) = &mut self.ios_fifo_capture {
                 stats.wait = elapsed;
             }
@@ -9129,8 +9157,15 @@ impl Renderer {
             && frame.menu_blur.is_none()
             && self.shader_pack_kind().is_none()
         {
-            self.ios_fifo_stage.target(&self.device, &self.config)
+            // Recover only on otherwise eligible frames. This takes the normal
+            // direct route below, without a resize, a second wait or a new target.
+            if self.ios_fifo_stage.recovery.direct() {
+                None
+            } else {
+                self.ios_fifo_stage.target(&self.device, &self.config)
+            }
         } else {
+            self.ios_fifo_stage.reset_recovery();
             None
         };
         #[cfg(not(target_os = "ios"))]
@@ -14250,7 +14285,7 @@ impl Renderer {
             // before polling readbacks or running any completion callbacks.
             crate::spans::time("present", || self.queue.present(drawable));
             #[cfg(target_os = "ios")]
-            self.record_ios_present(touch);
+            self.record_ios_present(touch, false);
             self.confirm_hdr_present();
             self.last_wait += present.elapsed();
             self.queue.take_waited();
@@ -14346,8 +14381,8 @@ impl Renderer {
         // this final copy needs a drawable, and it precedes the next frame's
         // render on the same queue. GPU timer samples cover the scene, not this copy.
         #[cfg(target_os = "ios")]
-        let (surface_frame, reconfigure) = if let Some(image) = staged {
-            let result = self.present_target(&image);
+        let (surface_frame, reconfigure) = if let Some(image) = &staged {
+            let result = self.present_target(image);
             match result {
                 Ok(Some((drawable, suboptimal))) => {
                     if let (Some(stats), Some(submitted)) = (&mut self.ios_fifo_capture, staged_submit) {
@@ -14380,7 +14415,7 @@ impl Renderer {
             }
             crate::spans::time("present", || self.queue.present(surface_frame));
             #[cfg(target_os = "ios")]
-            self.record_ios_present(touch);
+            self.record_ios_present(touch, staged.is_some());
             self.confirm_hdr_present();
             if reconfigure {
                 self.configure_surface();
