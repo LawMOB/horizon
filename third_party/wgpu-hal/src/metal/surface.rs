@@ -17,6 +17,22 @@ use parking_lot::{Mutex, RwLock};
 
 use super::OsFeatures;
 
+// A surface acquire is synchronous. Scope this to the calling thread so a
+// second window or a present worker cannot supply the wrong drawable time.
+#[cfg(target_os = "ios")]
+#[derive(Clone, Copy)]
+enum DrawableProbe {
+    Off,
+    Armed,
+    Ready(std::time::Duration),
+}
+
+#[cfg(target_os = "ios")]
+std::thread_local! {
+    static DRAWABLE_PROBE: core::cell::Cell<DrawableProbe> =
+        const { core::cell::Cell::new(DrawableProbe::Off) };
+}
+
 /// Walks up from `start` to the `NSWindow` hosting this layer: the first ancestor
 /// layer with a delegate is the backing `NSView`, and we return its `window`.
 /// `None` if no ancestor has a delegate.
@@ -35,6 +51,27 @@ fn hosting_window(
 }
 
 impl super::Surface {
+    /// Time only CAMetalLayer.nextDrawable inside one synchronous acquire.
+    /// No measurement if the backend never asks the layer for a drawable.
+    #[cfg(target_os = "ios")]
+    pub fn time_next_drawable<T>(acquire: impl FnOnce() -> T) -> (T, Option<std::time::Duration>) {
+        struct Restore<'a>(&'a core::cell::Cell<DrawableProbe>, DrawableProbe);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        DRAWABLE_PROBE.with(|probe| {
+            let _restore = Restore(probe, probe.replace(DrawableProbe::Armed));
+            let result = acquire();
+            let time = match probe.get() {
+                DrawableProbe::Ready(elapsed) => Some(elapsed),
+                _ => None,
+            };
+            (result, time)
+        })
+    }
+
     pub fn new(layer: Retained<CAMetalLayer>) -> Self {
         Self {
             render_layer: Mutex::new(layer),
@@ -401,9 +438,15 @@ impl crate::Surface for super::Surface {
         }
 
         let acquired = autoreleasepool(|_| {
-            render_layer
-                .nextDrawable()
-                .map(|drawable| (drawable.to_owned(), drawable.texture().to_owned()))
+            #[cfg(target_os = "ios")]
+            let started = matches!(DRAWABLE_PROBE.get(), DrawableProbe::Armed)
+                .then(std::time::Instant::now);
+            let next = render_layer.nextDrawable();
+            #[cfg(target_os = "ios")]
+            if let Some(start) = started {
+                DRAWABLE_PROBE.set(DrawableProbe::Ready(start.elapsed()));
+            }
+            next.map(|drawable| (drawable.to_owned(), drawable.texture().to_owned()))
         });
 
         if bound_wait && available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
