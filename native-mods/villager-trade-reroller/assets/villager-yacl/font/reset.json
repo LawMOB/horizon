@@ -1,0 +1,13 @@
+{
+  "providers": [
+    {
+      "type": "bitmap",
+      "file": "villager_yacl:font/reset.png",
+      "ascent": 7,
+      "height": 8,
+      "chars": [
+        "\u27F2"
+      ]
+    }
+  ]
+}
