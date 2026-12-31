@@ -1371,7 +1371,7 @@ impl Game<'_> {
     pub(super) fn stop_remote_mining(&mut self) -> bool {
         self.stop_remote_mining_body()
     }
-    fn remote_mining(&mut self, start: bool) -> bool {
+    pub(super) fn remote_mining(&mut self, start: bool) -> bool {
         self.remote_mining_body(start)
     }
     fn veto_mining_prediction(
@@ -1514,7 +1514,7 @@ impl Game<'_> {
         let _phase = horizon_client::spans::guard("client_handle_input");
         self.remote_handle_input_body()
     }
-    fn remote_send_carried(&self) {
+    pub(super) fn remote_send_carried(&self) {
         self.remote_send_carried_body()
     }
     fn remote_sweep_event(&mut self, target: &str, living: bool) {
