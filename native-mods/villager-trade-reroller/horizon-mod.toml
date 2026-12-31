@@ -1,0 +1,19 @@
+# The id is `villager`, not `villager-reroll`: ids cannot hold a hyphen, and a mod may only write config
+# files that start with its id. This one owns the Java mod's `villager-reroll.json`.
+id = "villager"
+name = "Villager Trade Reroller"
+version = "4.1.3"
+authors = ["Joplayz (original)", "ItsTheLemon (Horizon port)"]
+license = "MIT"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+namespaces = ["villager-reroll", "villager_yacl"]
+description = "Rerolls a villager's trades by itself until the trade you want comes up. Unofficial Horizon port of Villager Trade Reroller by Joplayz, https://github.com/Joplayz/villager-reroll."
+credits = "Original mod: Villager Trade Reroller by Joplayz, https://modrinth.com/mod/villager-trade-reroller"
+homepage = "https://github.com/ItsTheLemon/horizon-villager-trade-reroller"
+
+[native]
+game = "26.3"
+horizon = "4129c246b6875d84ecdffd05a834060f99688ffe"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
