@@ -428,6 +428,10 @@ impl Game<'_> {
             m.session.level = p.level;
             m.session.xp = p.xp;
             m.session.villager = p.show_progress;
+            #[cfg(feature = "horizon-extras")]
+            if mod_villager::enabled() {
+                mod_villager::offers_received(p.container);
+            }
         }
     }
     /// ClientboundOpenScreenPacket for the menus Horizon draws.
