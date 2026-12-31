@@ -71,6 +71,10 @@ impl Game<'_> {
     }
     /// `Minecraft.pause`: a single-player game with a pausing screen open.
     pub(super) fn pauses_game(&self) -> bool {
+        let pauses = self.screen.is_pause_screen();
+        #[cfg(feature = "horizon-extras")]
+        let pauses = pauses || (self.mod_screen() == Some(mod_villager::MOD_ID)
+            && mod_villager::screen_pauses());
         self.has_singleplayer_server()
             && !self.is_published()
             && !self.has_split_players()
@@ -80,7 +84,7 @@ impl Game<'_> {
                 // screen Minecraft set, over whatever was open.
                 self.dialog_open().then(|| self.dialogs.pauses_world()),
                 self.book.as_ref().map(|book| book.pauses_world()),
-                self.screen.is_pause_screen(),
+                pauses,
                 self.win_screen_pauses(),
             )
     }
@@ -287,7 +291,7 @@ impl Game<'_> {
         if let Some(pos) = horizon_client::mouse::mouse_position_after_grab_change(
             capture,
             was_grabbed,
-            size,
+            horizon_client::viewport::gui_size(size),
             scale,
         ) {
             self.cursor = pos;
