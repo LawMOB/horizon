@@ -1,5 +1,5 @@
 //! Bounded capture-only Metal measurements. No logging or waiting on the hot path.
-use super::ios_pacing::{Pace, RELAXED_FLOOR};
+use super::ios_pacing::Pace;
 use std::collections::VecDeque;
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::Duration;
@@ -42,7 +42,6 @@ pub(super) struct Context {
     pub(super) scene_done: Option<bool>,
     pub(super) decision: Decision,
     pub(super) pace: Pace,
-    pub(super) floor: Option<Duration>,
     pub(super) pressure: bool,
 }
 
@@ -260,56 +259,8 @@ impl SceneLead {
     }
 }
 
-// Compare regular and late *adjacent* gameplay presents by the hint sent on N.
-// Each phase has its own denominator: an absent completion is not a zero.
-#[derive(Default)]
-struct MeanNs {
-    sum: u64,
-    count: u32,
-}
-
-impl MeanNs {
-    fn add(&mut self, ns: Option<u64>) {
-        if let Some(ns) = ns {
-            self.sum = self.sum.saturating_add(ns);
-            self.count += 1;
-        }
-    }
-
-    fn mean(&self) -> Option<u64> {
-        self.sum.checked_div(u64::from(self.count))
-    }
-}
-
-#[derive(Default)]
-struct PresentTimes {
-    count: u32,
-    commit: MeanNs,
-    queue: MeanNs,
-    gpu_display: MeanNs,
-    ready_before_previous: u32,
-}
-
-impl PresentTimes {
-    fn record(&mut self, ns: u64, phases: Phases) {
-        self.count += 1;
-        self.commit.add(phases.commit_display);
-        self.queue.add(phases.queue);
-        self.gpu_display.add(phases.gpu_display);
-        // End of the present command buffer, not completion callback delivery.
-        self.ready_before_previous += u32::from(phases.gpu_display.is_some_and(|d| d >= ns));
-    }
-}
-
 #[derive(Default)]
 pub(super) struct DisplayTrace {
-    // No hint / base / relaxed, then <25 / 25..30 / >=30 ms.
-    gameplay: [[PresentTimes; 3]; 3],
-    gameplay_submitted: [u32; 3],
-    gameplay_zero: [u32; 3],
-    zero_run: u32,
-    longest_zero_run: u32,
-    bridged_zeros: u32,
     lead: SceneLead,
     pub(super) mode: Mode,
     pending: VecDeque<Pending>,
@@ -379,23 +330,11 @@ impl DisplayTrace {
         let Pending { stamp, ctx, reset } = self.pending.pop_front().expect("queued present");
         if reset {
             self.previous = None;
-            self.zero_run = 0;
             self.resets += 1;
         }
         let shown = stamp[0].load(Ordering::Acquire);
-        let mut gameplay_hint = None;
         if self.mode == Mode::Detail {
             self.lead.observe(ctx, shown, reset);
-            if !matches!(ctx.pace, Pace::Paused | Pace::Loading) {
-                let hint = match ctx.floor {
-                    None => 0,
-                    Some(floor) if floor == RELAXED_FLOOR => 2,
-                    Some(_) => 1,
-                };
-                self.gameplay_submitted[hint] += 1;
-                self.gameplay_zero[hint] += u32::from(shown == u64::MAX);
-                gameplay_hint = Some(hint);
-            }
         }
         let phases = Phases::read(&stamp, shown);
         if let (Some(queue), Some(gpu)) = (phases.queue, phases.gpu) {
@@ -404,15 +343,6 @@ impl DisplayTrace {
             self.max_queue = self.max_queue.max(queue);
             self.max_gpu = self.max_gpu.max(gpu);
         }
-        if shown == u64::MAX {
-            // Metal called the handler but reported no display. Never replace
-            // presentedTime with callback delivery or an interpolated timestamp.
-            self.zero += 1;
-            self.zero_run += 1;
-            self.longest_zero_run = self.longest_zero_run.max(self.zero_run);
-            return stamp;
-        }
-        let zeros = std::mem::take(&mut self.zero_run);
         if shown == 0 {
             if finish {
                 self.tail += 1;
@@ -421,6 +351,12 @@ impl DisplayTrace {
             }
             // No callback yet. Don't join across an unknown presentation.
             self.previous = None;
+            return stamp;
+        }
+        if shown == u64::MAX {
+            // A callback explicitly returned zero. The next interval, if
+            // measurable, is a bridge and not a single displayed frame.
+            self.zero += 1;
             return stamp;
         }
         self.valid += 1;
@@ -441,10 +377,6 @@ impl DisplayTrace {
         let ns = shown - last;
         let row = Gap { prev, ns, ctx, plus2, phases, shown };
         if ctx.frame - prev == 1 {
-            if let Some(hint) = gameplay_hint {
-                let band = usize::from(ns >= 25_000_000) + usize::from(ns >= LONG);
-                self.gameplay[hint][band].record(ns, phases);
-            }
             if let Some(later) = plus2.filter(|c| is_drawable_miss(c.cpu_gap, c.drawable)) {
                 self.drawable_slow += 1;
                 self.drawable_slow_matched += u32::from(ns >= LONG);
@@ -455,7 +387,6 @@ impl DisplayTrace {
             }
             self.adjacent.record(row);
         } else {
-            self.bridged_zeros += zeros;
             self.bridged.record(row);
         }
         stamp
@@ -518,25 +449,6 @@ impl DisplayTrace {
             "Horizon iOS drawable links: eligible_plus2={} display_ge_30ms={} comparable={} end_within_2ms={}",
             self.drawable_slow, self.drawable_slow_matched, self.drawable_comparable, self.end_near_display,
         );
-        log::info!(
-            "Horizon iOS display timestamps: reported_zero={} longest_zero_run={} bridged_zeros={} unpaired_zeros={}",
-            self.zero, self.longest_zero_run, self.bridged_zeros, self.zero - self.bridged_zeros,
-        );
-        if self.mode == Mode::Detail {
-            for (i, hint) in ["none", "base", "relaxed"].into_iter().enumerate() {
-                log::info!(
-                    "Horizon iOS gameplay timestamps: hint={hint} submitted={} reported_zero={}",
-                    self.gameplay_submitted[i], self.gameplay_zero[i],
-                );
-                for (band, p) in ["lt25", "25_to_30", "ge30"].into_iter().zip(&self.gameplay[i]) {
-                    log::info!(
-                        "Horizon iOS gameplay present: hint={hint} band={band} count={} commit_n={} commit_display_mean_ms={} queue_n={} queue_mean_ms={} gpu_display_n={} gpu_display_mean_ms={} ready_before_previous={}",
-                        p.count, p.commit.count, ms(p.commit.mean()), p.queue.count, ms(p.queue.mean()),
-                        p.gpu_display.count, ms(p.gpu_display.mean()), p.ready_before_previous,
-                    );
-                }
-            }
-        }
         for (kind, bucket) in [("adjacent", &self.adjacent), ("bridge", &self.bridged)] {
             log::info!(
                 "Horizon iOS display intervals: kind={kind} count={} ge_25ms={} ge_30ms={} ge_50ms={} max_ms={} slow_same_cpu={} slow_plus2_available={} slow_plus2_drawable={} slow_both={} omitted={} hinted={} hinted_ge_30ms={} unhinted={} unhinted_ge_30ms={}",
@@ -556,7 +468,7 @@ impl DisplayTrace {
                     |end| format!("{:.3}", (i128::from(end) - i128::from(gap.shown)) as f64 / 1e6),
                 );
                 log::info!(
-                    "Horizon iOS display gap: kind={kind} frame={} prev={} t={:.3}s gap_ms={} cpu_gap_ms={} prev_to_submit_ms={} drawable_ms={} decision={:?} commit_display_ms={} queue_ms={} present_gpu_ms={} gpu_display_ms={} complete_lag_ms={} delivery_ms={} transaction={} plus2={} plus2_cpu_ms={} plus2_drawable_ms={} plus2_pending={} plus2_scene_done={} end_minus_display_ms={end_delta} pace={:?} hinted={} pressure={} plus2_pace={} floor_ms={} frame_steps={} mean_step_ms={}",
+                    "Horizon iOS display gap: kind={kind} frame={} prev={} t={:.3}s gap_ms={} cpu_gap_ms={} prev_to_submit_ms={} drawable_ms={} decision={:?} commit_display_ms={} queue_ms={} present_gpu_ms={} gpu_display_ms={} complete_lag_ms={} delivery_ms={} transaction={} plus2={} plus2_cpu_ms={} plus2_drawable_ms={} plus2_pending={} plus2_scene_done={} end_minus_display_ms={end_delta} pace={:?} hinted={} pressure={} plus2_pace={}",
                     c.frame, gap.prev, c.t.as_secs_f64(), ms(Some(gap.ns)), dur(c.cpu_gap),
                     dur(c.to_submit), dur(c.drawable), c.decision, ms(p.commit_display), ms(p.queue),
                     ms(p.gpu), ms(p.gpu_display), ms(p.completion), ms(p.delivery), p.transaction,
@@ -566,7 +478,6 @@ impl DisplayTrace {
                     next.and_then(|c| c.scene_done).map_or_else(|| "na".to_owned(), |v| v.to_string()),
                     c.pace, c.pace == Pace::Hinted, c.pressure,
                     next.map_or_else(|| "na".to_owned(), |later| format!("{:?}", later.pace)),
-                    dur(c.floor), c.frame - gap.prev, ms(gap.ns.checked_div(u64::from(c.frame - gap.prev))),
                 );
             }
         }
@@ -747,45 +658,6 @@ mod tests {
         assert!(q.adjacent.worst[0].plus2.is_none());
         assert!(q.adjacent.worst[0].phases.queue.is_none());
         assert_eq!(q.total, q.valid + q.zero + q.expired + q.tail);
-    }
-
-    #[test]
-    fn separates_normal_and_late_presents_from_bridges_and_missing_phases() {
-        let mut q = DisplayTrace::new(Mode::Detail);
-        push(&mut q, 1, 100_000_000, true);
-        let base = push(&mut q, 2, 116_667_000, false);
-        let ctx = &mut q.pending.back_mut().unwrap().ctx;
-        ctx.pace = Pace::Hinted;
-        ctx.floor = Some(Duration::from_millis(15));
-        base[1].store(84_667_000, Ordering::Release);
-        let late = push(&mut q, 3, 150_000_000, false);
-        let ctx = &mut q.pending.back_mut().unwrap().ctx;
-        ctx.pace = Pace::Hinted;
-        ctx.floor = Some(RELAXED_FLOOR);
-        late[1].store(100_500_000, Ordering::Release);
-        late[2].store(101_500_000, Ordering::Release);
-        late[3].store(101_500_000, Ordering::Release);
-        late[4].store(101_550_000, Ordering::Release);
-        push(&mut q, 4, u64::MAX, false);
-        let ctx = &mut q.pending.back_mut().unwrap().ctx;
-        ctx.pace = Pace::Hinted;
-        ctx.floor = Some(RELAXED_FLOOR);
-        push(&mut q, 5, u64::MAX, false);
-        push(&mut q, 6, 200_000_000, false);
-        q.pending.back_mut().unwrap().ctx.pace = Pace::Hold;
-        push(&mut q, 7, 233_333_000, false); // paused
-        push(&mut q, 8, u64::MAX, false);
-        push(&mut q, 9, 300_000_000, true); // interrupted before the bridge closed
-        q.finish();
-        assert_eq!((q.zero, q.longest_zero_run, q.bridged_zeros), (3, 2, 2));
-        assert_eq!(q.gameplay_submitted, [1, 1, 2]);
-        assert_eq!(q.gameplay_zero, [0, 0, 1]);
-        assert_eq!((q.adjacent.ge30, q.bridged.count), (2, 1));
-        assert_eq!(q.gameplay[1][0].commit.mean(), Some(32_000_000));
-        assert_eq!(q.gameplay[1][0].queue.mean(), None);
-        assert_eq!(q.gameplay[2][2].queue.mean(), Some(1_000_000));
-        assert_eq!(q.gameplay[2][2].ready_before_previous, 1);
-        assert_eq!(q.gameplay.iter().flatten().map(|p| p.count).sum::<u32>(), 2);
     }
 
     #[test]
