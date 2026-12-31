@@ -51,6 +51,8 @@ impl Game<'_> {
             // ClientTickEvent.Post, the tick's work done.
             #[cfg(feature = "horizon-extras")]
             crate::game::spectra::tick(self);
+            #[cfg(feature = "horizon-extras")]
+            crate::game::villager_access::tick(self);
             horizon_client::spans::time("native_client_tick_post", || {
                 self.native_client_tick_post();
             });
