@@ -1,0 +1,10 @@
+[package]
+name = "villager_yacl"
+version = "3.9.12"
+edition = "2024"
+license = "LGPL-3.0-or-later"
+description = "Unofficial Horizon port of YetAnotherConfigLib 3.9.12 by isXander, https://github.com/isXander/YetAnotherConfigLib"
+publish = false
+
+[dependencies]
+horizon-mod-api = { path = "../../../../crates/horizon-mod-api" }
