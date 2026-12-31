@@ -480,9 +480,10 @@ impl Game<'_> {
             self.ios_redraw_retry = false;
         }
         #[cfg(target_os = "ios")]
-        if let Some(wake) = WAKE.take()
+        if let Some(mut wake) = WAKE.take()
             && let Some(renderer) = self.renderer.as_mut()
         {
+            wake.finish_outside("ios_external_before_idle");
             let now = Instant::now();
             renderer.ios_wake_sample(
                 now.saturating_duration_since(wake.start),
@@ -671,6 +672,16 @@ struct Wake {
     inside: Option<Callback>,
     in_touch: bool,
     before_idle: Option<Instant>,
+    outside: Option<horizon_client::spans::Laps>,
+}
+
+#[cfg(target_os = "ios")]
+impl Wake {
+    fn finish_outside(&mut self, name: &'static str) {
+        if let Some(mut gap) = self.outside.take() {
+            gap.lap(name);
+        }
+    }
 }
 
 #[cfg(target_os = "ios")]
@@ -705,6 +716,14 @@ impl Callback {
     pub(super) fn measure(self, run: impl FnOnce()) {
         let cycle = WAKE.with_borrow_mut(|slot| {
             let w = slot.as_mut().filter(|w| w.inside.is_none() && w.before_idle.is_none())?;
+            w.finish_outside(match self {
+                Self::Touch => "ios_external_before_touch",
+                Self::Pointer => "ios_external_before_pointer",
+                Self::Keyboard => "ios_external_before_keyboard",
+                Self::Device => "ios_external_before_device",
+                Self::Redraw => "ios_external_before_redraw",
+                Self::Other => "ios_external_before_other",
+            });
             w.inside = Some(self);
             Some(w.start)
         });
@@ -718,6 +737,7 @@ impl Callback {
                 let (count, total) = &mut w.callbacks[self as usize];
                 *count += 1;
                 *total += elapsed;
+                w.outside = Some(horizon_client::spans::laps());
             }
         });
     }
@@ -749,6 +769,7 @@ fn touch_part<T>(part: usize, run: impl FnOnce() -> T) -> T {
 pub(super) fn before_idle() {
     WAKE.with_borrow_mut(|slot| {
         if let Some(wake) = slot.as_mut() {
+            wake.finish_outside("ios_external_before_idle");
             wake.before_idle = Some(Instant::now());
         }
     });
@@ -794,6 +815,7 @@ impl ApplicationHandler for Game<'_> {
                 inside: None,
                 in_touch: false,
                 before_idle: None,
+                outside: None,
             }
         }));
         if let Some(wait) = &mut self.redraw_finished
@@ -801,6 +823,13 @@ impl ApplicationHandler for Game<'_> {
         {
             wait.phase.lap("ios_redraw_to_wake");
             wait.woke = true;
+        }
+        if active {
+            WAKE.with_borrow_mut(|slot| {
+                if let Some(wake) = slot.as_mut() {
+                    wake.outside = Some(horizon_client::spans::laps());
+                }
+            });
         }
     }
 
