@@ -2404,6 +2404,7 @@ dependencies = [
  "horizon-threads",
  "horizon-world",
  "log",
+ "mod-villager",
  "naga",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2911,6 +2912,7 @@ dependencies = [
  "horizon-mod-wasm",
  "libloading",
  "log",
+ "mod-villager",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
@@ -4222,6 +4224,16 @@ dependencies = [
  "log",
  "wasi 0.11.1+wasi-snapshot-preview1",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mod-villager"
+version = "4.1.3"
+dependencies = [
+ "horizon-mod-api",
+ "serde",
+ "serde_json",
+ "villager_yacl",
 ]
 
 [[package]]
@@ -7247,6 +7259,13 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "villager_yacl"
+version = "3.9.12"
+dependencies = [
+ "horizon-mod-api",
+]
 
 [[package]]
 name = "walkdir"
