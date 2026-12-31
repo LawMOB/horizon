@@ -41,6 +41,11 @@ const SPECTRA: BuiltMod = BuiltMod {
     version: "0.1.0",
     side: Side::Client,
 };
+const VILLAGER: BuiltMod = BuiltMod {
+    id: mod_villager::MOD_ID,
+    version: mod_villager::VERSION,
+    side: Side::Client,
+};
 const SOURCES: &[BuiltMod] = &[
     WAYPOINTS,
     STRETCHED,
@@ -48,6 +53,7 @@ const SOURCES: &[BuiltMod] = &[
     LYRICS,
     BLAZEMATICA,
     SPECTRA,
+    VILLAGER,
 ];
 
 type Inventory = (Vec<ModEntry>, &'static [BuiltMod]);
@@ -75,6 +81,7 @@ pub(crate) fn with_builtins(
     entries.push(ModEntry::new(LYRICS.id, lyrics::hooks()));
     entries.push(ModEntry::new(BLAZEMATICA.id, blazematica::hooks()));
     entries.push(ModEntry::new(SPECTRA.id, spectra::hooks()));
+    entries.push(ModEntry::new(VILLAGER.id, mod_villager::hooks()));
     let mut inventory = built.to_vec();
     inventory.extend_from_slice(SOURCES);
     Ok((entries, Box::leak(inventory.into_boxed_slice())))
