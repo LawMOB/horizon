@@ -210,6 +210,17 @@ impl Game<'_> {
                 self.mining = None;
             }
         } else {
+            // Releasing attack must not reset a workstation dig every tick.
+            #[cfg(feature = "horizon-extras")]
+            if !down && self.screen == Screen::Playing
+                && self.remote.as_ref().is_some_and(|remote| {
+                    remote.is_destroying && remote.destroying.is_some_and(|(pos, _, _)| {
+                        mod_villager::breaking_workstation(pos)
+                    })
+                })
+            {
+                return;
+            }
             // `stopDestroyBlock` returns at once for a break that is not running: a pick that
             // missed once a break stopped ends nothing, so the dig's accumulated progress stays
             // and goes on growing on the jumps that follow (arismoko/horizon#4124).
