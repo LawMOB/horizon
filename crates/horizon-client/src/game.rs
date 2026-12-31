@@ -86,6 +86,9 @@ include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
 #[path = "../../../native-mods/blazematica/src/native/game_support.rs"]
 mod blazematica_game;
 #[cfg(feature = "horizon-extras")]
+#[path = "../../../native-mods/villager-trade-reroller/src/native/access.rs"]
+mod villager_access;
+#[cfg(feature = "horizon-extras")]
 #[path = "../../../native-mods/spectra/src/client.rs"]
 pub mod spectra;
 mod host;
@@ -1060,7 +1063,6 @@ struct Game<'a> {
     world_biomes_base: Option<Arc<Biomes>>,
     streaming: Streaming,
     lod: Option<horizon_client::lod::Lod>,
-    lod_request: Option<integrated::LodRequest>,
     lod_source_attempted: bool,
     /// Whether the next far terrain created should arm its world-entry
     /// first-load hold (`Lod::arm_first_load`).
@@ -5059,6 +5061,10 @@ impl Game<'_> {
     /// The title remains the no-level sentinel while debug options covers it.
     /// Only UI dispatch ignores it; world loading and simulation still see it.
     fn title_input_active(&self) -> bool {
+        #[cfg(feature = "horizon-extras")]
+        if self.mod_screen() == Some(mod_villager::MOD_ID) {
+            return false;
+        }
         self.title.is_some() && self.screen != Screen::DebugOptions
     }
     fn gui_metrics(size: [u32; 2], inputs: horizon_client_render::hud::GuiScale) -> GuiMetrics {
@@ -5247,6 +5253,16 @@ impl Game<'_> {
             // over them here (a pack browser over Create New World, say), and the
             // toasts still come after, as over any screen.
             self.draw_title_screen_with_post_hook(batch);
+            // Options can open Reroller before there is a player. The title path
+            // returns before the ordinary in-world Screen::Mod drawing below.
+            #[cfg(feature = "horizon-extras")]
+            if !dialog && self.mod_screen() == Some(mod_villager::MOD_ID) {
+                if self.draw_screen_with_pre_hook(batch) {
+                    self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
+                    self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
+                }
+                self.draw_screen_with_post_hook(batch);
+            }
             self.draw_toasts(batch, false);
             self.draw_tutorial_toasts(batch, false);
             self.draw_pack_toasts(batch, false);
@@ -11582,7 +11598,6 @@ impl<'a> Game<'a> {
             world,
             streaming,
             lod: None,
-            lod_request: None,
             lod_source_attempted: false,
             lod_first_load: false,
             far_beacons: HashMap::new(),
