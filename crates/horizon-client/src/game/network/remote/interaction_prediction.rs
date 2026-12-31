@@ -24,6 +24,8 @@ impl Game<'_> {
         {
             return true;
         }
+        #[cfg(feature = "horizon-extras")]
+        crate::game::villager_access::interact(self, pick.id);
         // A boat, minecart, item frame, armor stand or painting: the server uses it
         // (AbstractBoat.interact boards it).
         if pick.kind == PickKind::Object {
