@@ -2332,6 +2332,19 @@ impl Game<'_> {
     }
     /// A mod's own screen closes (Escape, or `mod_screen_close`).
     pub(super) fn close_mod_screen(&mut self) {
+        #[cfg(feature = "horizon-extras")]
+        if self.mod_screen() == Some(mod_villager::MOD_ID)
+            && mod_villager::take_opened_from_mods_page()
+        {
+            self.set_screen(Screen::Options);
+            if self.screen == Screen::Options {
+                self.native_mod_screen = None;
+                let _ = self.ui.options.back(&mut self.settings);
+            } else if self.mod_screen() == Some(mod_villager::MOD_ID) {
+                mod_villager::restore_parent();
+            }
+            return;
+        }
         if self.screen == Screen::Mod {
             self.set_screen(Screen::Playing);
             if self.screen == Screen::Mod {
@@ -2666,6 +2679,11 @@ impl Game<'_> {
         hand: Hand,
         stack: Option<&ItemStack>,
     ) -> BlockClickAnswer {
+        // Both use_hand and remote_use_item_on pass their actual hit and held stack here.
+        #[cfg(feature = "horizon-extras")]
+        if let Some(stack) = stack {
+            crate::game::villager_access::use_block(self, hit, &stack.item);
+        }
         let (mut use_block, mut use_item) = (TriState::Default, TriState::Default);
         if !mod_api::__private::listened(mod_api::HookId::RightClickBlock) {
             return BlockClickAnswer::Go {
@@ -3522,6 +3540,17 @@ impl Game<'_> {
         let Some(id) = self.settings.mods.installed.get(i).map(|m| m.id.clone()) else {
             return;
         };
+        #[cfg(feature = "horizon-extras")]
+        if id == mod_villager::MOD_ID && mod_villager::enabled() {
+            self.native_mod_screen = Some(id);
+            self.set_screen(Screen::Mod);
+            if self.mod_screen() == Some(mod_villager::MOD_ID) {
+                mod_villager::opened_from_mods_page();
+            } else if self.screen != Screen::Mod {
+                self.native_mod_screen = None;
+            }
+            return;
+        }
         let settings = self.native_page_settings(&id);
         let row = self.settings.mods.installed.get_mut(i);
         if let Some(page) = row.and_then(|m| m.native.as_mut()) {
