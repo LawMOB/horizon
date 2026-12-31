@@ -27,3 +27,8 @@ version = "1.1.5"
 path = "spectra"
 id = "horizon_spectra"
 version = "0.1.0"
+
+[[mod]]
+path = "villager-trade-reroller"
+id = "villager"
+version = "4.1.3"
