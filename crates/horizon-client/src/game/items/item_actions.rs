@@ -104,6 +104,10 @@ impl Game<'_> {
                 None => (None, None),
             },
         };
+        #[cfg(feature = "horizon-extras")]
+        if let Some(id) = named {
+            crate::game::villager_access::interact(self, id);
+        }
         // The mod hooks hear no natural fence knot (#13036): its click
         // keeps the knot's own path below.
         if let Some(id) = named
