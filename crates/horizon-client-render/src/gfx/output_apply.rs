@@ -388,7 +388,6 @@ struct MetalFrame {
     scene_gpu: Arc<std::sync::atomic::AtomicU64>,
     copy: Arc<std::sync::atomic::AtomicU64>,
     pace: ios_pacing::Pace,
-    floor: Option<Duration>,
     pressure: bool,
     pending_copies: u8,
     scene_at_acquire: bool,
@@ -401,7 +400,6 @@ impl MetalFrame {
         self.gap = None;
         self.drawable = None;
         self.pace = ios_pacing::Pace::Paused;
-        self.floor = None;
         self.pressure = false;
         self.pending_copies = 0;
         self.scene_at_acquire = false;
@@ -428,7 +426,7 @@ impl MetalFrame {
         log::info!(
             "Horizon iOS Metal history: gap_frame={} frame={} gap_ms={} drawable_ms={} \
              scene_callback_ms={} copy_callback_ms={} prior_copies_pending={} \
-             scene_done_by_acquire_end={} scene_gpu_ms={} pace={:?} hinted={} pressure={} floor_ms={}",
+             scene_done_by_acquire_end={} scene_gpu_ms={} pace={:?} hinted={} pressure={}",
             gap_frame,
             self.frame,
             ms(self.gap),
@@ -441,7 +439,6 @@ impl MetalFrame {
             self.pace,
             self.pace == ios_pacing::Pace::Hinted,
             self.pressure,
-            ms(self.floor),
         );
     }
 }
@@ -526,7 +523,6 @@ impl GraphTrace {
 struct SlowWake {
     after_frame: u32,
     t: Duration,
-    present_to_wake: Option<Duration>,
     elapsed: Duration,
     late: Option<Duration>,
     idle_entry: Option<Duration>,
@@ -538,9 +534,7 @@ struct SlowWake {
 impl SlowWake {
     // Don't fill the outlier list with normal 16.67 ms rendering work.
     fn cost(&self) -> Duration {
-        self.elapsed.saturating_sub(self.callbacks[4].1)
-            .max(self.late.unwrap_or_default())
-            .max(self.present_to_wake.unwrap_or_default())
+        self.elapsed.saturating_sub(self.callbacks[4].1).max(self.late.unwrap_or_default())
     }
 
     fn log(&self) {
@@ -551,11 +545,10 @@ impl SlowWake {
         let [(nt, touch), (np, pointer), (nk, key), (nd, device), (nr, redraw), (no, other)] = self.callbacks;
         let [(n, translate), (nm, movement), (nb, button), (nx, extra)] = self.touch;
         log::info!(
-            "Horizon iOS wake: after_frame={} t={:.3}s wake_to_idle_ms={:.3} deadline_late_ms={} callbacks_ms={:.3} touch_n={nt} touch_ms={:.3} pointer_n={np} pointer_ms={:.3} keyboard_n={nk} keyboard_ms={:.3} device_n={nd} device_ms={:.3} redraw_n={nr} redraw_ms={:.3} other_n={no} other_ms={:.3} idle_entry_ms={} outside_ms={:.3} translate_n={n} translate_ms={:.3} move_n={nm} move_ms={:.3} button_n={nb} button_ms={:.3} extra_n={nx} extra_ms={:.3} present_to_wake_ms={}",
+            "Horizon iOS wake: after_frame={} t={:.3}s wake_to_idle_ms={:.3} deadline_late_ms={} callbacks_ms={:.3} touch_n={nt} touch_ms={:.3} pointer_n={np} pointer_ms={:.3} keyboard_n={nk} keyboard_ms={:.3} device_n={nd} device_ms={:.3} redraw_n={nr} redraw_ms={:.3} other_n={no} other_ms={:.3} idle_entry_ms={} outside_ms={:.3} translate_n={n} translate_ms={:.3} move_n={nm} move_ms={:.3} button_n={nb} button_ms={:.3} extra_n={nx} extra_ms={:.3}",
             self.after_frame, self.t.as_secs_f64(), ms(self.elapsed), optional(self.late), ms(total),
             ms(touch), ms(pointer), ms(key), ms(device), ms(redraw), ms(other),
             optional(self.idle_entry), ms(outside), ms(translate), ms(movement), ms(button), ms(extra),
-            optional(self.present_to_wake),
         );
     }
 }
@@ -563,8 +556,6 @@ impl SlowWake {
 #[cfg(target_os = "ios")]
 #[derive(Default)]
 struct WakeTrace {
-    last_frame: u32,
-    present_to_wake_4: u32,
     sampled: u32,
     deadlines: u32,
     late_4: u32,
@@ -598,8 +589,6 @@ pub(super) struct FifoCapture {
     pub(super) staged: u32,
     #[cfg(target_os = "ios")]
     paced: u32,
-    #[cfg(target_os = "ios")]
-    relaxed: u32,
     #[cfg(target_os = "ios")]
     pressure_frames: u32,
     #[cfg(target_os = "ios")]
@@ -769,7 +758,6 @@ impl FifoCapture {
                 scene_done: staged.then_some(current.scene_at_acquire),
                 decision: self.recovery.last,
                 pace: current.pace,
-                floor: current.floor,
                 pressure: current.pressure,
             });
         }
@@ -862,21 +850,9 @@ impl Renderer {
         trace.deadlines += u32::from(late.is_some());
         trace.late_4 += u32::from(late.is_some_and(|d| d >= LIMIT));
         trace.touch_4 += u32::from(callbacks[0].1 >= LIMIT);
-        // idle() is called after a wake, sometimes more than once per present.
-        // The gap also includes application work after presenting. Never charge
-        // the same frame twice, or a redraw that happened inside this wake.
-        let now = Instant::now();
-        let after_frame = stats.sdr + stats.hdr;
-        let present_to_wake = stats.previous
-            .filter(|_| trace.last_frame != after_frame && callbacks[4].0 == 0)
-            .and_then(|at| now.checked_duration_since(at))
-            .and_then(|total| total.checked_sub(elapsed));
-        trace.last_frame = after_frame;
-        trace.present_to_wake_4 += u32::from(present_to_wake.is_some_and(|d| d >= LIMIT));
         let sample = SlowWake {
-            after_frame,
-            present_to_wake,
-            t: stats.started.map_or(Duration::ZERO, |s| now.saturating_duration_since(s)),
+            after_frame: stats.sdr + stats.hdr,
+            t: stats.started.map_or(Duration::ZERO, |s| s.elapsed()),
             elapsed,
             late,
             idle_entry,
@@ -940,7 +916,7 @@ impl Renderer {
             self.ios_fifo_mode,
         );
         log::info!(
-            "Horizon iOS capture: stabil_a13=1 fifo3_trial=1 sync_a13=1 sync_rev=2 cadence_rev=3 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
+            "Horizon iOS capture: stabil_a13=1 fifo3_trial=1 sync_a13=1 sync_rev=2 trace={mode:?} gpu_detail={gpu_detail} hud_marker_enabled={} recovery_enabled={}",
             super::ios_hud_marker_enabled(), self.ios_recovery_enabled,
         );
     }
@@ -959,7 +935,7 @@ impl Renderer {
             stats.recovery_frames,
         );
         log::info!(
-            "Horizon iOS sync: hinted={} pressure_frames={} upload_breaks={} compact_throttled={} backed_off={} floor_ms={:.1} upload_time_breaks={} relaxed_floor_ms={:.1} relaxed={} margin_disabled={}",
+            "Horizon iOS sync: hinted={} pressure_frames={} upload_breaks={} compact_throttled={} backed_off={} floor_ms={:.1} upload_time_breaks={}",
             stats.paced,
             stats.pressure_frames,
             stats.upload_breaks,
@@ -967,9 +943,6 @@ impl Renderer {
             self.ios_fifo_stage.cadence.backed_off(),
             ms(ios_pacing::FLOOR),
             stats.upload_time_breaks,
-            ms(ios_pacing::RELAXED_FLOOR),
-            stats.relaxed,
-            self.ios_fifo_stage.cadence.margin_disabled(),
         );
         stats.recovery.log();
         stats.graph.events.sort_unstable_by_key(|e| e.0);
@@ -977,9 +950,9 @@ impl Renderer {
         let wake = &mut stats.wake;
         wake.events.sort_unstable_by_key(|e| e.t);
         log::info!(
-            "Horizon iOS wake summary: sampled={} deadlines={} late_ge_4ms={} touch_ge_4ms={} ge_4ms={} max_cost_ms={:.3} omitted={} present_to_wake_ge_4ms={}",
+            "Horizon iOS wake summary: sampled={} deadlines={} late_ge_4ms={} touch_ge_4ms={} ge_4ms={} max_cost_ms={:.3} omitted={}",
             wake.sampled, wake.deadlines, wake.late_4, wake.touch_4, wake.over_4,
-            ms(wake.longest), wake.over_4 as usize - wake.events.len(), wake.present_to_wake_4,
+            ms(wake.longest), wake.over_4 as usize - wake.events.len(),
         );
         for sample in &wake.events {
             sample.log();
@@ -1068,22 +1041,19 @@ impl Renderer {
             self.ios_fifo_stage.cadence.pause();
             false
         };
-        let cadence = &self.ios_fifo_stage.cadence;
-        let floor = paced.then(|| cadence.floor());
         if let Some(stats) = &mut self.ios_fifo_capture {
+            let cadence = &self.ios_fifo_stage.cadence;
             // Keep N's choice with N, not with the acquire that stalls at N+2.
             let current = &mut stats.history[0];
             current.pace = cadence.state();
-            current.floor = floor;
             current.pressure = cadence.under_pressure();
             stats.paced += u32::from(paced);
-            stats.relaxed += u32::from(floor == Some(ios_pacing::RELAXED_FLOOR));
             stats.pressure_frames += u32::from(current.pressure);
         }
         let present = || {
             let send = || self.queue.present(drawable);
-            if let Some(floor) = floor {
-                wgpu::hal::metal::Queue::with_present_floor(floor, send);
+            if paced {
+                wgpu::hal::metal::Queue::with_present_floor(ios_pacing::FLOOR, send);
             } else {
                 send();
             }
