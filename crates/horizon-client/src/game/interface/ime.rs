@@ -33,6 +33,15 @@ impl Game<'_> {
         if self.dialog_open() {
             return self.dialog_has_text_field();
         }
+        #[cfg(all(feature = "horizon-extras", target_os = "ios"))]
+        match self.screen {
+            Screen::Mod if self.mod_screen() == Some(mod_villager::MOD_ID) => {
+                return self.pad_mod_field_focused() || mod_villager::editing_text(false);
+            }
+            Screen::Inventory if self.station.as_ref().is_some_and(|s| s.merchant.is_some())
+                && mod_villager::editing_text(true) => return true,
+            _ => {}
+        }
         if self.title_input_active()
             && let Some(title) = self.title.as_mut()
         {
