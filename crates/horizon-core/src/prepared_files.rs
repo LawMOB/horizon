@@ -182,10 +182,12 @@ impl PreparedFiles {
     }
 }
 
+type Opened = Vec<(PathBuf, Option<Arc<PreparedFiles>>)>;
+static OPENED: Mutex<Opened> = Mutex::new(Vec::new());
+
 /// `root`'s file, opened once per process; `None` when it has no usable one.
+/// A successful write allows a previously missing file to be opened again.
 pub fn open(root: &Path) -> Option<Arc<PreparedFiles>> {
-    type Opened = Vec<(PathBuf, Option<Arc<PreparedFiles>>)>;
-    static OPENED: Mutex<Opened> = Mutex::new(Vec::new());
     let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, files)) = opened.iter().find(|(r, _)| r == root) {
         return files.clone();
@@ -336,6 +338,14 @@ pub fn write_with_readers(root: &Path, readers: usize) -> io::Result<()> {
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+    } else {
+        // A first launch may have cached None before this file was built.
+        // Retry just that root's missing entry, once the atomic rename has
+        // completed. Existing readers keep their original snapshot and Arc.
+        OPENED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(cached_root, files)| cached_root != root || files.is_some());
     }
     result
 }
@@ -493,6 +503,40 @@ mod tests {
             fs::write(path, bytes).unwrap();
         }
         root
+    }
+
+    #[test]
+    fn a_completed_write_is_available_without_restarting() {
+        let root = root("first-launch");
+        let stick = root.join("data/minecraft/recipe/stick.json");
+        assert!(open(&root).is_none());
+        write(&root).unwrap();
+        let files = open(&root).expect("a cached miss must not outlive a completed write");
+        fs::write(&stick, b"changed on disk").unwrap();
+        assert_eq!(read(&stick).unwrap(), b"{\"stick\":1}");
+        assert!(Arc::ptr_eq(&files, &open(&root).unwrap()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_cache_write_keeps_folder_reads_usable() {
+        let root = root("write-fallback");
+        let tmp = root.join(format!("{FILE_NAME}.{}.tmp", std::process::id()));
+        // A directory at the temp-file path makes creation fail on every
+        // platform, without relying on permission bits or changing the host.
+        fs::create_dir(&tmp).unwrap();
+        assert!(open(&root).is_none());
+        assert!(write(&root).is_err());
+        assert!(!root.join(FILE_NAME).exists());
+        assert!(open(&root).is_none());
+        assert_eq!(
+            read(&root.join("data/minecraft/recipe/stick.json")).unwrap(),
+            b"{\"stick\":1}"
+        );
+        fs::remove_dir(&tmp).unwrap();
+        write(&root).unwrap();
+        assert!(open(&root).is_some());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// A writer that stopped midway leaves its temporary file: the next write
