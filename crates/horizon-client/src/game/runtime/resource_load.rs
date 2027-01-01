@@ -542,8 +542,9 @@ pub(super) fn take_modified_attribute_rows(
 }
 
 /// The synchronous launch loads both phases; an ordinary launch returns the
-/// core bundle while the rest worker keeps loading. `launch_world`: the world
-/// the launch opens, whose data is preloaded meanwhile.
+/// core bundle while the rest worker keeps loading. On iOS, the loading screen
+/// waits for that worker and its prepared-file write before enabling the menu.
+/// `launch_world`: the world the launch opens, whose data is preloaded meanwhile.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_resources(
     mut resolved: horizon_assets::resource_source::ResourceRoot,
@@ -909,6 +910,17 @@ pub(super) fn load_resources(
             horizon_client::sound_events::SoundRegistry::load(&pack.source)
         }
     });
+    // This runs on the resource worker: the event loop can keep drawing the
+    // loading screen. Do not let a first install's file scan/write compete
+    // with gameplay. Keep the desktop's early, usable title handoff as before.
+    let rest_loader = if cfg!(target_os = "ios") && menu {
+        if let Some(tail) = rest_loader {
+            startup::time("handoff.ios_world_ready", || tail.finish())?;
+        }
+        None
+    } else {
+        rest_loader
+    };
     Ok(Loaded {
         sound_registry,
         game_cpu,
@@ -925,32 +937,68 @@ pub(super) fn load_resources(
 }
 
 /// Write the prepared folder's `horizon-data.bin` when it has none the game
-/// can use: on a thread of its own, at idle priority, once the start is done.
-/// This start has just read the folder's files (they are in the disk cache);
-/// the next starts read them from one file (arismoko/horizon#1961).
+/// can use. On iOS the world-rest worker finishes this during loading; other
+/// platforms keep their idle-priority background write. The prepared-file
+/// reader makes a completed file available in this session too (#1961).
 pub(super) fn write_prepared_files(root: PathBuf) {
     use horizon_core::prepared_files;
-    if prepared_files::open(&root).is_some() || !root.join("horizon-resources.json").is_file() {
+    if std::env::var_os("HORIZON_NO_DATA_FILE").is_some()
+        || !root.join("horizon-resources.json").is_file()
+        || prepared_files::open(&root).is_some()
+    {
         return;
     }
-    let spawned = horizon_guest_stack::builder()
-        .name("Prepared data file".into())
-        .spawn(move || {
-            horizon_threads::idle_current();
-            let started = Instant::now();
-            match prepared_files::write(&root) {
-                Ok(()) => log::info!(
+    let write = move || {
+        let started = Instant::now();
+        match prepared_files::write(&root) {
+            Ok(()) => {
+                // Populate the index here too, rather than on the first
+                // gameplay read after the file has become available.
+                #[cfg(target_os = "ios")]
+                let _ = prepared_files::open(&root);
+                log::info!(
                     "Horizon: wrote {} in {} ms",
                     prepared_files::FILE_NAME,
                     started.elapsed().as_millis()
-                ),
-                Err(e) => log::info!("Horizon: {} not written: {e}", prepared_files::FILE_NAME),
+                );
             }
-        });
-    if let Err(e) = spawned {
-        log::info!(
-            "Horizon: {} not written: {e}",
-            horizon_core::prepared_files::FILE_NAME
-        );
+            Err(e) => log::info!("Horizon: {} not written: {e}", prepared_files::FILE_NAME),
+        }
+    };
+    #[cfg(target_os = "ios")]
+    {
+        log::info!("Horizon iOS startup: preparing data file before menu handoff");
+        startup::time("cache.prepared_files", write);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let spawned = horizon_guest_stack::builder()
+            .name("Prepared data file".into())
+            .spawn(move || {
+                horizon_threads::idle_current();
+                write();
+            });
+        if let Err(e) = spawned {
+            log::info!(
+                "Horizon: {} not written: {e}",
+                prepared_files::FILE_NAME
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cold_start_tests {
+    use super::*;
+
+    #[test]
+    fn warmup_leaves_an_unprepared_game_folder_alone() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("game-data-not-installed");
+        write_prepared_files(root.clone());
+        assert!(!root.exists());
+        std::fs::create_dir(&root).unwrap();
+        write_prepared_files(root.clone());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     }
 }
