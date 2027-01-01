@@ -167,44 +167,6 @@ impl RecoveryLog {
     }
 }
 
-// Capture-only means keep a normal baseline alongside the outliers. Missing
-// callback timestamps do not become zero queue/display durations.
-#[derive(Default)]
-struct PhaseMean {
-    samples: u32,
-    total_ns: u128,
-}
-
-impl PhaseMean {
-    fn add(&mut self, ns: Option<u64>) {
-        if let Some(ns) = ns {
-            self.samples += 1;
-            self.total_ns += u128::from(ns);
-        }
-    }
-
-    fn mean_ns(&self) -> Option<u64> {
-        (self.samples != 0).then(|| (self.total_ns / u128::from(self.samples)) as u64)
-    }
-}
-
-#[derive(Default)]
-struct PhaseMeans {
-    seen: u32,
-    commit: PhaseMean,
-    queue: PhaseMean,
-    gpu_display: PhaseMean,
-}
-
-impl PhaseMeans {
-    fn record(&mut self, phases: Phases) {
-        self.seen += 1;
-        self.commit.add(phases.commit_display);
-        self.queue.add(phases.queue);
-        self.gpu_display.add(phases.gpu_display);
-    }
-}
-
 // Keep the largest outliers over the whole capture, not just the first burst.
 #[derive(Default)]
 struct Intervals {
@@ -219,8 +181,6 @@ struct Intervals {
     drawable_plus2: u32,
     both: u32,
     available_plus2: u32,
-    // [hinted][interval >= LONG], separately for adjacent and bridge records.
-    phases: [[PhaseMeans; 2]; 2],
     worst: Vec<Gap>,
 }
 
@@ -229,7 +189,6 @@ impl Intervals {
         let ns = event.ns;
         self.count += 1;
         let hinted = event.ctx.pace == Pace::Hinted;
-        self.phases[usize::from(hinted)][usize::from(ns >= LONG)].record(event.phases);
         self.hinted += u32::from(hinted);
         self.max_ns = self.max_ns.max(ns);
         self.ge25 += u32::from(ns >= 25_000_000);
@@ -500,17 +459,6 @@ impl DisplayTrace {
                 bucket.hinted, bucket.hinted_ge30,
                 bucket.count - bucket.hinted, bucket.ge30 - bucket.hinted_ge30,
             );
-            for (hinted, groups) in bucket.phases.iter().enumerate() {
-                for (slow, group) in groups.iter().enumerate().filter(|(_, g)| g.seen != 0) {
-                    log::info!(
-                        "Horizon iOS display phases: kind={kind} hinted={} ge_30ms={} samples={} commit_samples={} commit_mean_ms={} queue_samples={} queue_mean_ms={} gpu_display_samples={} gpu_display_mean_ms={}",
-                        hinted != 0, slow != 0, group.seen,
-                        group.commit.samples, ms(group.commit.mean_ns()),
-                        group.queue.samples, ms(group.queue.mean_ns()),
-                        group.gpu_display.samples, ms(group.gpu_display.mean_ns()),
-                    );
-                }
-            }
             for gap in &bucket.worst {
                 let c = gap.ctx;
                 let p = gap.phases;
@@ -629,43 +577,6 @@ mod tests {
         assert_eq!((before.sampled, before.completion, before.display), (1, 0, 1));
         next[0].store(u64::MAX, Ordering::Release);
         assert_eq!(q.backlog().display, 0);
-    }
-
-    #[test]
-    fn phase_baselines_separate_misses_and_do_not_fill_missing_timestamps() {
-        let mut q = DisplayTrace::new(Mode::Detail);
-        for (frame, shown, commit) in [
-            (1, 100_000_000, None),
-            (2, 116_666_666, Some(90_000_000)),
-            (3, 150_000_000, Some(120_000_000)),
-            (4, u64::MAX, None),
-            (5, 183_333_333, None),
-        ] {
-            let stamp = push(&mut q, frame, shown, frame == 1);
-            q.pending.back_mut().unwrap().ctx.pace = Pace::Hinted;
-            if let Some(commit) = commit {
-                stamp[1].store(commit, Ordering::Release);
-                stamp[2].store(commit + 1_000_000, Ordering::Relaxed);
-                stamp[3].store(commit + 2_000_000, Ordering::Relaxed);
-                stamp[4].store(commit + 3_000_000, Ordering::Release);
-            }
-        }
-        q.finish();
-        assert_eq!(q.adjacent.count, 2);
-        let normal = &q.adjacent.phases[1][0];
-        assert_eq!(normal.seen, 1);
-        assert_eq!(normal.commit.mean_ns(), Some(26_666_666));
-        assert_eq!(normal.queue.mean_ns(), Some(1_000_000));
-        assert_eq!(normal.gpu_display.mean_ns(), Some(24_666_666));
-        let slow = &q.adjacent.phases[1][1];
-        assert_eq!(slow.seen, 1);
-        assert_eq!(slow.commit.mean_ns(), Some(30_000_000));
-        assert_eq!(q.bridged.count, 1);
-        let bridged = &q.bridged.phases[1][1];
-        assert_eq!(bridged.seen, 1);
-        assert_eq!(bridged.queue.samples, 0);
-        assert_eq!(bridged.queue.mean_ns(), None);
-        assert_eq!(q.zero, 1);
     }
 
     #[test]
