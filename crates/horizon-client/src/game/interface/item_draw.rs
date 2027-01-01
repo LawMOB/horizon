@@ -637,15 +637,8 @@ impl Game<'_> {
         if stack.count == 0 || &*stack.item == "minecraft:air" {
             return;
         }
-        // Capture-only steps distinguish a cold model from GUI sorting/emission.
-        // No per-item timers or names are allocated during normal gameplay.
-        let mut steps = self.profile.perf.capturing().then(horizon_client::spans::laps);
         let renderer = &self.pack.item_renderer;
-        let cached = renderer.resolve_static_stack(stack, DisplayContext::Gui);
-        if let Some(steps) = &mut steps {
-            steps.lap("inventory_item_static_resolve");
-        }
-        if let Some(cached) = cached {
+        if let Some(cached) = renderer.resolve_static_stack(stack, DisplayContext::Gui) {
             item_render::gui::draw(
                 &cached.state,
                 renderer,
@@ -658,15 +651,9 @@ impl Game<'_> {
                 self.glint_frame.speed,
                 self.glint_frame.alpha,
             );
-            if let Some(steps) = &mut steps {
-                steps.lap("inventory_item_static_draw");
-            }
             return;
         }
         let owner = self.player_owner(Some(stack));
-        if let Some(steps) = &mut steps {
-            steps.lap("inventory_item_owner");
-        }
         let state = self.resolve_item_uncached_into(
             stack,
             DisplayContext::Gui,
@@ -675,9 +662,6 @@ impl Game<'_> {
             CitHand::Main,
             Vec::new(),
         );
-        if let Some(steps) = &mut steps {
-            steps.lap("inventory_item_dynamic_resolve");
-        }
         item_render::gui::draw(
             &state,
             renderer,
@@ -690,9 +674,6 @@ impl Game<'_> {
             self.glint_frame.speed,
             self.glint_frame.alpha,
         );
-        if let Some(steps) = &mut steps {
-            steps.lap("inventory_item_dynamic_draw");
-        }
     }
     /// The glint clock, options and sprite for this frame: read once per
     /// frame, not per item (`GameRenderer.extractOptions`).
