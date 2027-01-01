@@ -8,7 +8,8 @@ license = "MIT"
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
-namespaces = ["villager-reroll", "villager_yacl"]
+# Keep the canonical YACL namespace and the legacy spelling seen in iOS bundles.
+namespaces = ["villager-reroll", "villager_yacl", "villager-yacl"]
 description = "Rerolls a villager's trades by itself until the trade you want comes up. Unofficial Horizon port of Villager Trade Reroller by Joplayz, https://github.com/Joplayz/villager-reroll."
 credits = "Original mod: Villager Trade Reroller by Joplayz, https://modrinth.com/mod/villager-trade-reroller"
 homepage = "https://github.com/ItsTheLemon/horizon-villager-trade-reroller"
