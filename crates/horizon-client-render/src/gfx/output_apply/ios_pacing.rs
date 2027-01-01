@@ -35,7 +35,7 @@ pub(super) struct Cadence {
     misses: u32,
     pressure: u8,
     alternating_misses: u8,
-    tried_relock: bool,
+    relock_tried: bool,
 }
 
 impl Cadence {
@@ -48,7 +48,7 @@ impl Cadence {
         self.flight = 0;
         self.pressure = 0;
         self.alternating_misses = 0;
-        self.tried_relock = false;
+        self.relock_tried = false;
     }
 
     pub(super) fn enable(&mut self, playing: bool, loading: bool, hz: Option<u32>) {
@@ -63,6 +63,7 @@ impl Cadence {
             self.flight = 0;
             self.resync = false;
             self.alternating_misses = 0;
+            self.relock_tried = false;
         }
         self.allowed = playing && !loading;
         self.loading = loading;
@@ -159,13 +160,13 @@ impl Cadence {
         if self.loading {
             return false;
         }
-        // A one-shot retry in an existing loop is not a miss at steady 60 Hz.
-        if self.flight & 2 != 0 && !self.tried_relock && !self.backed_off() {
+        if self.flight & 2 != 0 && !self.backed_off() {
             self.misses = (self.misses << 1) | u32::from(miss);
         }
         let clean = (ms(13)..=ms(20)).contains(&gap) && wait >= ms(2) && held < ms(2);
-        // A 33/16 ms loop never exits Hold. Count only drawable-bound misses
-        // separated by exactly one clean present. The late side recurs at N+2.
+        // Three drawable-bound misses, each separated by exactly one clean
+        // present, identify the 33/16 ms loop seen in gameplay. A CPU stall,
+        // catch-up burst or two clean intervals break this pattern.
         if lost_refresh {
             self.alternating_misses = if self.steady == 1 {
                 self.alternating_misses.saturating_add(1)
@@ -183,12 +184,21 @@ impl Cadence {
                 self.resync = false;
             }
         }
-        // Try the existing floor once on the late side after eight misses.
-        // Never shorten the upload guard or retry until pressure has cleared.
+        // Keep normal hints off while the recovery guard throttles work.
+        // An isolated miss used to rearm after only three clean frames, before
+        // this eight-present guard ended. Require the full guard and cadence.
         self.resync &= self.pressure != 0;
-        self.tried_relock &= self.pressure != 0;
-        let relock = lost_refresh && self.alternating_misses == 8 && !self.tried_relock;
-        self.tried_relock |= relock;
+        self.relock_tried &= self.pressure != 0;
+        // A repeating loop otherwise keeps restarting Hold indefinitely. Try
+        // the existing floor once, on its late side, with no older hint in
+        // flight. Do not shorten Hold or bypass the original miss/Backoff
+        // accounting: a failed retry is observed two presents later too.
+        let relock = lost_refresh
+            && self.alternating_misses == 3
+            && self.flight == 0
+            && !self.relock_tried
+            && !self.backed_off();
+        self.relock_tried |= relock;
         let ready = self.steady >= STEADY && !self.under_pressure();
         let pace = (ready || relock) && !self.backed_off();
         self.flight = ((self.flight & 1) << 1) | u8::from(pace);
@@ -313,20 +323,23 @@ mod tests {
     }
 
     #[test]
-    fn repeated_drawable_misses_restart_the_guard_without_hint_churn() {
+    fn repeated_drawable_misses_allow_one_retry_and_keep_the_full_guard() {
         let mut r = Replay::open();
         r.stable();
         // Recorded slow drawable pairs at N+2, around t=464.4 s in capture 1,
         // with a nominal clean interval between each pair.
-        for (gap, wait) in [
+        for (i, (gap, wait)) in [
             (33_806, 30_826),
             (33_878, 30_761),
             (33_445, 29_857),
             (33_384, 30_231),
             (33_597, 30_568),
             (33_572, 30_286),
-        ] {
-            assert!(!r.frame(gap, wait));
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(r.frame(gap, wait), i == 2);
             assert!(!r.frame(16_667, 13_300));
             assert!(r.cadence.under_pressure());
         }
@@ -339,22 +352,72 @@ mod tests {
     }
 
     #[test]
-    fn alternating_drawables_try_once_without_shortening_hold_or_latching_backoff() {
+    fn recorded_gameplay_loop_retries_once_and_recovers_with_the_original_guard() {
         let mut r = Replay::open();
-        for _ in 0..3 {
+        r.stable();
+        // Update test 2, Metal history #4906-#4914, t=82.010-82.210 s.
+        // These are CPU present gaps / nextDrawable waits, not display gaps.
+        for (gap, wait, retry) in [
+            (33_582, 30_443, false),
+            (16_194, 12_601, false),
+            (33_319, 30_894, false),
+            (16_720, 13_168, false),
+            (33_849, 30_881, true),
+            (16_103, 11_008, false),
+            (34_252, 30_145, false),
+            (16_654, 40, false),
+            (32_655, 29_792, false),
+        ] {
+            assert_eq!(r.frame(gap, wait), retry);
+            assert!(r.cadence.under_pressure());
+        }
+        assert!(!r.cadence.backed_off());
+        for _ in 0..7 {
+            assert!(!r.frame(16_667, 13_300));
+            assert!(r.cadence.under_pressure());
+        }
+        assert!(r.frame(16_667, 13_300));
+        assert!(!r.cadence.under_pressure());
+    }
+
+    #[test]
+    fn late_cpu_work_and_oversize_gaps_do_not_trigger_the_drawable_retry() {
+        for (gap, wait, held) in [
+            (33_333, 60, 170),
+            (33_333, 30_000, 3_000),
+            (50_000, 45_000, 170),
+        ] {
+            let mut r = Replay::open();
             r.stable();
-            // Test 2, frames 24364-24367: a late wake then a drawable-bound loop.
-            assert!(!r.frame(30_898, 25));
-            assert!(!r.frame(3_326, 30));
-            for i in 0..20 {
-                assert_eq!(r.frame(32_770, 29_122), i == 7);
-                assert!(r.cadence.under_pressure());
-                assert!(!r.frame(16_301, 10_922));
-            }
-            for _ in 0..6 {
+            for _ in 0..12 {
+                r.clock += D::from_micros(gap);
+                assert!(!r.cadence.present(
+                    r.clock,
+                    Some(D::from_micros(wait)),
+                    D::from_micros(held),
+                ));
                 assert!(!r.frame(16_667, 13_300));
             }
-            assert!(r.frame(16_667, 13_300));
+        }
+    }
+
+    #[test]
+    fn a_failed_retry_counts_toward_the_existing_backoff() {
+        let mut r = Replay::open();
+        r.stable();
+        assert!(!r.frame(33_333, 30_000));
+        for _ in 0..10 {
+            r.frame(16_667, 13_300);
+        }
+        for i in 0..4 {
+            assert_eq!(r.frame(33_333, 30_000), i == 2);
+            if i < 3 {
+                assert!(!r.frame(16_667, 13_300));
+            }
+        }
+        assert!(r.cadence.backed_off());
+        for _ in 0..64 {
+            assert!(!r.frame(16_667, 13_300));
         }
     }
 
