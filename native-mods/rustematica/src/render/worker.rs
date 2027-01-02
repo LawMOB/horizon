@@ -75,6 +75,7 @@ pub struct ScannedCell {
     pub status: CellStatus,
 }
 
+#[cfg(test)]
 impl ScannedCell {
     fn new(world: LocalBlockPos, schematic: LocalBlockPos, status: CellStatus) -> Self {
         Self {
