@@ -36,7 +36,6 @@ pub(super) struct Cadence {
     pressure: u8,
     alternating_misses: u8,
     relock_tried: bool,
-    hint_resume_at: Option<Instant>,
 }
 
 impl Cadence {
@@ -50,7 +49,6 @@ impl Cadence {
         self.pressure = 0;
         self.alternating_misses = 0;
         self.relock_tried = false;
-        self.hint_resume_at = None;
     }
 
     pub(super) fn enable(&mut self, playing: bool, loading: bool, hz: Option<u32>) {
@@ -66,7 +64,6 @@ impl Cadence {
             self.resync = false;
             self.alternating_misses = 0;
             self.relock_tried = false;
-            self.hint_resume_at = None;
         }
         self.allowed = playing && !loading;
         self.loading = loading;
@@ -166,14 +163,6 @@ impl Cadence {
         if self.flight & 2 != 0 && !self.backed_off() {
             self.misses = (self.misses << 1) | u32::from(miss);
         }
-        // A drawable-bound missed refresh arrived while a floor was in flight.
-        // The upload guard still ends after eight presents, but give ordinary
-        // FIFO a full second before rearming normal floors. Unhinted misses
-        // do not keep extending this deadline; the cluster retry below is
-        // still available. This is not a sleep or a render/upload throttle.
-        if lost_refresh && self.flight & 2 != 0 {
-            self.hint_resume_at = Some(now + Duration::from_secs(1));
-        }
         let clean = (ms(13)..=ms(20)).contains(&gap) && wait >= ms(2) && held < ms(2);
         // Three drawable-bound misses, each separated by exactly one clean
         // present, identify the 33/16 ms loop seen in gameplay. A CPU stall,
@@ -197,8 +186,7 @@ impl Cadence {
         }
         // Keep normal hints off while the recovery guard throttles work.
         // An isolated miss used to rearm after only three clean frames, before
-        // this eight-present guard ended. Require the full guard and cadence;
-        // normal hints also wait for any hint-related miss cooldown below.
+        // this eight-present guard ended. Require the full guard and cadence.
         self.resync &= self.pressure != 0;
         self.relock_tried &= self.pressure != 0;
         // A repeating loop otherwise keeps restarting Hold indefinitely. Try
@@ -211,9 +199,7 @@ impl Cadence {
             && !self.relock_tried
             && !self.backed_off();
         self.relock_tried |= relock;
-        let ready = self.steady >= STEADY
-            && !self.under_pressure()
-            && self.hint_resume_at.is_none_or(|at| now >= at);
+        let ready = self.steady >= STEADY && !self.under_pressure();
         let pace = (ready || relock) && !self.backed_off();
         self.flight = ((self.flight & 1) << 1) | u8::from(pace);
         pace
@@ -243,8 +229,7 @@ mod tests {
         }
 
         fn stable(&mut self) {
-            // Include quiet time for the cooldown when recovering from a miss.
-            for _ in 0..70 {
+            for _ in 0..10 {
                 self.frame(16_667, 13_300);
             }
             assert!(self.frame(16_667, 13_300));
@@ -298,21 +283,13 @@ mod tests {
         // A bad implementation of minimum duration would turn each paced
         // submission into a missed scan two presents later. It must stop.
         let mut hints = [true, true];
-        let mut failed_hints = 0;
-        // Allow the cooldown between attempts, but keep the same three-miss
-        // threshold even when those attempts are no longer consecutive.
-        for i in 0..128 {
+        for i in 0..48 {
             hints[i % 2] = if hints[i % 2] {
-                failed_hints += 1;
                 r.frame(33_333, 30_000)
             } else {
                 r.frame(16_667, 13_300)
             };
-            if r.cadence.backed_off() {
-                break;
-            }
         }
-        assert_eq!(failed_hints, 3);
         assert!(r.cadence.backed_off());
         r.cadence.pause();
         r.cadence.enable(true, false, Some(60_000));
@@ -322,81 +299,27 @@ mod tests {
     }
 
     #[test]
-    fn isolated_miss_waits_before_rearming_normal_hints_without_extending_upload_hold() {
+    fn isolated_drawable_miss_keeps_the_full_guard_before_relocking() {
         let mut r = Replay::open();
         r.stable();
         assert_eq!(r.cadence.state(), Pace::Hinted);
-        // New test 2: #13317 and #13368 were drawable stalls 0.866 s apart.
-        // Only the first has a paced submission in flight in this replay.
-        assert!(!r.frame(33_704, 30_538));
-        let missed_at = r.clock;
+        // Sync A13 #24684 displayed late; #24686 stalled in nextDrawable.
+        assert!(!r.frame(33_424, 29_356));
         assert_eq!(r.cadence.state(), Pace::Resync);
         for _ in 0..7 {
             assert!(!r.frame(16_667, 13_300));
             assert!(r.cadence.under_pressure());
         }
-        assert!(!r.frame(16_667, 13_300));
-        assert_eq!(r.cadence.state(), Pace::Warmup);
+        assert!(r.frame(16_667, 13_300));
+        assert_eq!(r.cadence.state(), Pace::Hinted);
         assert!(!r.cadence.under_pressure());
-        let normal = D::from_millis(2);
-        assert_eq!(r.cadence.upload_budget(false, 100, normal), (normal, 0));
-        for _ in 0..42 {
-            assert!(!r.frame(16_667, 13_300));
-            assert!(!r.cadence.under_pressure());
-        }
-        assert!(!r.frame(33_464, 30_622));
+        // One rearmed hint is not two paced submissions.
+        assert!(!r.frame(33_446, 29_816));
         assert_eq!(r.cadence.state(), Pace::Hold);
-        assert!(r.clock.duration_since(missed_at) < D::from_secs(1));
         for _ in 0..7 {
             assert!(!r.frame(16_667, 13_300));
         }
         assert!(r.frame(16_667, 13_300));
-        assert!(r.clock.duration_since(missed_at) >= D::from_secs(1));
-        assert!(!r.cadence.under_pressure());
-        assert!(!r.cadence.backed_off());
-    }
-
-    #[test]
-    fn normal_hint_cooldown_tracks_elapsed_time_at_different_clean_cadences() {
-        for (gap, before_deadline) in [(13_333, 75), (16_667, 59), (19_999, 50)] {
-            let mut r = Replay::open();
-            r.stable();
-            assert!(!r.frame(33_704, 30_538));
-            let missed_at = r.clock;
-            for _ in 0..before_deadline {
-                assert!(!r.frame(gap, gap - 3_367));
-            }
-            assert!(r.clock.duration_since(missed_at) < D::from_secs(1));
-            assert!(!r.cadence.under_pressure());
-            assert!(r.frame(gap, gap - 3_367));
-            assert!(r.clock.duration_since(missed_at) >= D::from_secs(1));
-        }
-    }
-
-    #[test]
-    fn menus_and_loading_clear_cooldown_and_keep_the_original_warmup() {
-        // A fresh start needs the first timestamp, then six clean intervals.
-        let mut r = Replay::open();
-        for _ in 0..6 {
-            assert!(!r.frame(16_667, 13_300));
-        }
-        assert!(r.frame(16_667, 13_300));
-        for loading in [false, true] {
-            let mut r = Replay::open();
-            r.stable();
-            assert!(!r.frame(33_704, 30_538));
-            let missed_at = r.clock;
-            r.cadence.enable(false, loading, Some(60_000));
-            assert!(!r.frame(16_667, 13_300));
-            r.cadence.enable(true, false, Some(60_000));
-            // Pausing resets the timestamp; loading keeps it. Both must be
-            // able to resume normal hints well before the old deadline.
-            for _ in 0..6 {
-                r.frame(16_667, 13_300);
-            }
-            assert!(r.frame(16_667, 13_300));
-            assert!(r.clock.duration_since(missed_at) < D::from_secs(1));
-        }
     }
 
     #[test]
@@ -424,9 +347,8 @@ mod tests {
         for _ in 0..6 {
             assert!(!r.frame(16_667, 13_300));
         }
-        assert!(!r.frame(16_667, 13_300));
+        assert!(r.frame(16_667, 13_300));
         assert!(!r.cadence.under_pressure());
-        r.stable();
     }
 
     #[test]
@@ -454,9 +376,8 @@ mod tests {
             assert!(!r.frame(16_667, 13_300));
             assert!(r.cadence.under_pressure());
         }
-        assert!(!r.frame(16_667, 13_300));
+        assert!(r.frame(16_667, 13_300));
         assert!(!r.cadence.under_pressure());
-        r.stable();
     }
 
     #[test]
@@ -485,7 +406,7 @@ mod tests {
         let mut r = Replay::open();
         r.stable();
         assert!(!r.frame(33_333, 30_000));
-        for _ in 0..70 {
+        for _ in 0..10 {
             r.frame(16_667, 13_300);
         }
         for i in 0..4 {
