@@ -79,6 +79,8 @@ pub(super) struct Pads {
     pub(super) touch_layout: Option<(horizon_client_input::touch::Layout, f32)>,
     pub(super) touch_state: PadState,
     pub(super) touch_mouse: horizon_client_input::touch::TouchMouse,
+    #[cfg(target_os = "ios")]
+    pub(super) ios_keyboard: super::ime::IosKeyboard,
     pub(super) touch_loaded: bool,
     /// The virtual pad was in use at the last poll.
     virtual_input: bool,
