@@ -502,6 +502,10 @@ impl Game<'_> {
             }
             return Vec::new();
         }
+        #[cfg(target_os = "ios")]
+        if touch.phase == TouchPhase::Started && self.pad.touch_mouse.finger().is_none() {
+            self.ios_keyboard_touch(touch.location);
+        }
         self.pad.touch_mouse.translate(WindowEvent::Touch(touch))
     }
 
