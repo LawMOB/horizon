@@ -31,9 +31,9 @@ const LYRICS: BuiltMod = BuiltMod {
     version: "1.1.0",
     side: Side::Client,
 };
-const BLAZEMATICA: BuiltMod = BuiltMod {
-    id: blazematica::ID,
-    version: blazematica::VERSION,
+const RUSTEMATICA: BuiltMod = BuiltMod {
+    id: rustematica::ID,
+    version: rustematica::VERSION,
     side: Side::Client,
 };
 const SPECTRA: BuiltMod = BuiltMod {
@@ -51,7 +51,7 @@ const SOURCES: &[BuiltMod] = &[
     STRETCHED,
     #[cfg(target_os = "ios")]
     LYRICS,
-    BLAZEMATICA,
+    RUSTEMATICA,
     SPECTRA,
     VILLAGER,
 ];
@@ -79,7 +79,7 @@ pub(crate) fn with_builtins(
     entries.push(ModEntry::new(STRETCHED.id, stretched_resolution::hooks()));
     #[cfg(target_os = "ios")]
     entries.push(ModEntry::new(LYRICS.id, lyrics::hooks()));
-    entries.push(ModEntry::new(BLAZEMATICA.id, blazematica::hooks()));
+    entries.push(ModEntry::new(RUSTEMATICA.id, rustematica::hooks()));
     entries.push(ModEntry::new(SPECTRA.id, spectra::hooks()));
     entries.push(ModEntry::new(VILLAGER.id, mod_villager::hooks()));
     let mut inventory = built.to_vec();
