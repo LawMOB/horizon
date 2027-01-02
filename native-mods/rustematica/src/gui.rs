@@ -422,15 +422,8 @@ fn material_fallback_color(host: &dyn mod_api::ClientHost, block_id: &str) -> u3
     if let Some(state) = host.block_state_id(block_id) {
         let states = mod_api::HostBlockStates::block_states(host);
         if let Some(map_id) = states.map_color(state) {
-            if map_id != 0 {
-                if let Some(rgba) = states.map_color_rgba((map_id << 2) | 2) {
-                    if rgba[3] != 0 {
-                        return (u32::from(rgba[3]) << 24)
-                            | (u32::from(rgba[0]) << 16)
-                            | (u32::from(rgba[1]) << 8)
-                            | u32::from(rgba[2]);
-                    }
-                }
+            if let Some(rgb) = crate::map_palette_rgb(map_id) {
+                return 0xFF00_0000 | rgb;
             }
         }
     }
