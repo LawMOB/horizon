@@ -16,8 +16,6 @@ pub use horizon_client_render::render_slots::celestial_sky::{
 };
 pub use wgpu;
 
-#[cfg(feature = "blazematica")]
-include!("../../../native-mods/blazematica/src/native/world_drawn.rs");
 
 /// Whether a mixin build installed a patched copy of the free function `$function` of this
 /// module. The prebuilt game's staging pass answers it from the function's replacement slot; a
@@ -30,10 +28,6 @@ macro_rules! replaced {
 
 /// Whether a native overlay needs a pass after the world is drawn.
 pub fn world_drawn_hooked() -> bool {
-    #[cfg(feature = "blazematica")]
-    if blazematica::enabled() && blazematica::overlay::wants_world_pass() {
-        return true;
-    }
     replaced!(world_drawn)
 }
 
@@ -156,10 +150,6 @@ pub struct RenderNeeds {
 #[inline(never)]
 #[horizon_mod_api_macros::replaceable]
 pub fn world_drawn(world: &mut WorldDrawn<'_>) {
-    #[cfg(feature = "blazematica")]
-    if blazematica::enabled() {
-        blazematica_world_drawn(world);
-    }
     let _ = world;
 }
 
@@ -175,10 +165,6 @@ pub fn hand_drawn(hand: &mut HandDrawn<'_>) {
 #[inline(never)]
 #[horizon_mod_api_macros::replaceable]
 pub fn render_needs(needs: &mut RenderNeeds) {
-    #[cfg(feature = "blazematica")]
-    if blazematica::enabled() && blazematica::overlay::wants_world_depth() {
-        needs.world_depth = true;
-    }
     let _ = needs;
 }
 
