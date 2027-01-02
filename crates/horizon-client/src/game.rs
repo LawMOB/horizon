@@ -83,9 +83,6 @@ fn pack_files(world_tables: &Option<WorldTables>) -> horizon_world::loot::PackOv
 }
 include!(concat!(env!("OUT_DIR"), "/game_modules.rs"));
 #[cfg(feature = "horizon-extras")]
-#[path = "../../../native-mods/blazematica/src/native/game_support.rs"]
-mod blazematica_game;
-#[cfg(feature = "horizon-extras")]
 #[path = "../../../native-mods/villager-trade-reroller/src/native/access.rs"]
 mod villager_access;
 #[cfg(feature = "horizon-extras")]
