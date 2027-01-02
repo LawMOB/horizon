@@ -1,0 +1,16 @@
+id = "rustematica"
+name = "Rustematica"
+side = "client"
+version = "1.4.0"
+description = "Rustematica 1.4.0 for Horizon 26.3 on iOS: .litematic and Sponge .schem viewer, placements, materials, world verification and Easy Place. Open /rtm gui and import with Files, or use Documents/rustematica/schemas. Textured section meshes retain block detail; faces are opaque on SDK 26.3. Automatic folder refresh runs while the mod UI is open."
+authors = ["Unknownday"]
+license = "LGPL-3.0-only"
+credits = "Native Rust port of Litematica by masa (Litematica Ornithe 1.12.2 v0.40.1)"
+ported_from = { id = "litematica", version = "0.40.1", license = "LGPL-3.0-only", url = "https://modrinth.com/mod/litematica" }
+api = "0.2"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "4129c246b6875d84ecdffd05a834060f99688ffe"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
