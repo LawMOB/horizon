@@ -7,6 +7,42 @@ use horizon_client::{
     hud::HudBatch,
     preedit::{self, PreeditEvent},
 };
+#[cfg(any(target_os = "ios", test))]
+use horizon_client::widgets::{Kind, Target};
+
+/// Dismissing UIKit's keyboard does not remove the game's logical text focus.
+/// Keep that choice until a field is tapped again or its screen is left.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Default)]
+pub(super) struct IosKeyboard {
+    dismissed_on: Option<u64>,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl IosKeyboard {
+    fn tap(&mut self, screen: u64, at: (f32, f32), targets: &[Target], requested: bool) {
+        let field = targets.iter().any(|target| {
+            let [x, y, w, h] = target.rect;
+            target.kind == Kind::Field
+                && at.0 >= x
+                && at.0 < x + w
+                && at.1 >= y
+                && at.1 < y + h
+        });
+        if field {
+            self.dismissed_on = None;
+        } else if requested {
+            self.dismissed_on = Some(screen);
+        }
+    }
+
+    fn allow(&mut self, focused: bool, screen: u64) -> bool {
+        if !focused || self.dismissed_on != Some(screen) {
+            self.dismissed_on = None;
+        }
+        focused && self.dismissed_on.is_none()
+    }
+}
 
 #[cfg(any(target_os = "ios", test))]
 fn defer_ime_show(pending: &mut bool, candidate: bool) -> bool {
@@ -25,6 +61,70 @@ fn transient_menu_focus_never_opens_the_keyboard() {
     assert!(defer_ime_show(&mut pending, true));
     assert!(!defer_ime_show(&mut pending, true));
     assert!(!pending);
+}
+
+#[cfg(test)]
+mod keyboard_dismissal_tests {
+    use super::*;
+
+    const FIELD: Target = Target {
+        rect: [10.0, 20.0, 100.0, 20.0],
+        kind: Kind::Field,
+    };
+
+    #[test]
+    fn outside_tap_keeps_keyboard_hidden_until_a_field_is_tapped() {
+        let mut keyboard = IosKeyboard::default();
+        assert!(keyboard.allow(true, 7));
+        keyboard.tap(7, (50.0, 80.0), &[FIELD], true);
+        for _ in 0..3 {
+            assert!(!keyboard.allow(true, 7));
+        }
+        keyboard.tap(7, (50.0, 80.0), &[FIELD], false);
+        assert!(!keyboard.allow(true, 7));
+        keyboard.tap(7, (50.0, 30.0), &[FIELD], false);
+        assert!(keyboard.allow(true, 7));
+    }
+
+    #[test]
+    fn leaving_the_field_or_screen_allows_the_next_keyboard() {
+        let mut keyboard = IosKeyboard::default();
+        keyboard.tap(7, (50.0, 80.0), &[FIELD], true);
+        assert!(!keyboard.allow(false, 7));
+        assert!(keyboard.allow(true, 7));
+        keyboard.tap(7, (50.0, 80.0), &[FIELD], true);
+        assert!(keyboard.allow(true, 8));
+        assert!(keyboard.allow(true, 7));
+    }
+
+    #[test]
+    fn only_taps_inside_a_text_field_keep_the_keyboard_open() {
+        let button = Target {
+            kind: Kind::Button,
+            ..FIELD
+        };
+        for (at, targets, want) in [
+            ((10.0, 20.0), vec![FIELD], true),
+            ((109.0, 39.0), vec![FIELD], true),
+            ((9.0, 30.0), vec![FIELD], false),
+            ((110.0, 30.0), vec![FIELD], false),
+            ((50.0, 19.0), vec![FIELD], false),
+            ((50.0, 40.0), vec![FIELD], false),
+            ((50.0, 30.0), vec![button], false),
+            ((50.0, 30.0), vec![], false),
+        ] {
+            let mut keyboard = IosKeyboard::default();
+            keyboard.tap(7, at, &targets, true);
+            assert_eq!(keyboard.allow(true, 7), want, "tap at {at:?}");
+        }
+    }
+
+    #[test]
+    fn tapping_before_a_keyboard_is_requested_does_not_suppress_it() {
+        let mut keyboard = IosKeyboard::default();
+        keyboard.tap(7, (50.0, 80.0), &[], false);
+        assert!(keyboard.allow(true, 7));
+    }
 }
 
 impl Game<'_> {
@@ -88,6 +188,13 @@ impl Game<'_> {
         let restore = false;
         let want = self.text_field_focused();
         #[cfg(target_os = "ios")]
+        let want = if self.pad.ios_keyboard.dismissed_on.is_some() {
+            let screen = self.key_screen();
+            self.pad.ios_keyboard.allow(want, screen)
+        } else {
+            want
+        };
+        #[cfg(target_os = "ios")]
         {
             // A menu can expose a focused field for a single draw. Filter
             // that transition only; chat, restoration and hides are immediate.
@@ -119,6 +226,26 @@ impl Game<'_> {
                 preedit::reset();
             }
         }
+    }
+
+    /// The first menu finger uses the fields and GUI coordinates drawn by the
+    /// screen. Its mouse press still reaches the normal button/field handler.
+    #[cfg(target_os = "ios")]
+    pub(super) fn ios_keyboard_touch(&mut self, position: winit::dpi::PhysicalPosition<f64>) {
+        let requested = self.ime_allowed || self.ios_pending_ime_show;
+        if !requested && self.pad.ios_keyboard.dismissed_on.is_none() {
+            return;
+        }
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
+        let size = [renderer.config.width, renderer.config.height];
+        let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+        let at = horizon_client::viewport::physical_to_gui([position.x, position.y], size);
+        let at = (at[0] as f32 / batch.scale, at[1] as f32 / batch.scale);
+        let targets = horizon_client::widgets::last_targets();
+        let screen = self.key_screen();
+        self.pad.ios_keyboard.tap(screen, at, &targets, requested);
     }
 
     /// `WindowEvent::Ime(Preedit)`: `KeyboardHandler.textEditing`. The text
