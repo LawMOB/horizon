@@ -555,13 +555,6 @@ impl Game<'_> {
     }
     /// A mouse button while playing (window or control socket).
     pub(super) fn play_mouse(&mut self, button: MouseButton, pressed: bool) -> Result<()> {
-        #[cfg(feature = "horizon-extras")]
-        if blazematica::enabled() {
-            let _owner = mod_api::__private::enter(blazematica::ID, "play_mouse");
-            if crate::game::blazematica_game::mouse(self, button, pressed) {
-                return Ok(());
-            }
-        }
         if pressed {
             self.pvp_click(button);
         }
