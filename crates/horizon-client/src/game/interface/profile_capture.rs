@@ -605,8 +605,6 @@ impl Game<'_> {
                 graphics.resolution_scale,
                 graphics.dynamic_resolution,
             );
-            #[cfg(feature = "horizon-extras")]
-            log::info!("Horizon iOS mods: blazematica={}", blazematica::enabled());
         }
         self.profile.rendered_cpu = None;
         self.profile.started_by = trigger;
