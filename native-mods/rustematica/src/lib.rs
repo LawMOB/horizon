@@ -863,7 +863,7 @@ pub(crate) enum EasyPlacePrep {
     Ready,
     /// РќСѓР¶РЅРѕРіРѕ РїСЂРµРґРјРµС‚Р° РЅРµС‚ РІ С…РѕС‚Р±Р°СЂРµ РёР»Рё СЃР»РѕС‚ РЅРµРґРѕСЃС‚СѓРїРµРЅ: Р±Р»РѕРєРёСЂСѓРµРј `key.use`,
     /// РЅРѕ Easy Place РЅРµ РІС‹РєР»СЋС‡Р°РµРј вЂ” РѕРЅ Р·Р°СЂР°Р±РѕС‚Р°РµС‚ СЃР°Рј, РєРѕРіРґР° РїСЂРµРґРјРµС‚ РїРѕСЏРІРёС‚СЃСЏ.
-    Blocked(String),
+    Blocked,
 }
 
 /// Read hotbar stacks through the 26.3 player menu without changing slots
@@ -1021,8 +1021,8 @@ pub(crate) fn easy_place_prepare(
                 block_id
             ),
         );
-        easy_place_notice(host, state, message.clone());
-        return EasyPlacePrep::Blocked(message);
+        easy_place_notice(host, state, message);
+        return EasyPlacePrep::Blocked;
     }
 
     state.easy_place.target = Some(PlaceTarget::new(tx, ty, tz, block_id.clone()));
@@ -2595,7 +2595,7 @@ impl Hooks for SchematicHooks {
         }
         match easy_place_prepare(host, &mut state) {
             EasyPlacePrep::NoTarget | EasyPlacePrep::Ready => mod_api::Flow::Continue,
-            EasyPlacePrep::Blocked(_) => {
+            EasyPlacePrep::Blocked => {
                 // Р‘Р»РѕРєРёСЂСѓРµРј РёСЃРїРѕР»СЊР·РѕРІР°РЅРёРµ, С‡С‚РѕР±С‹ РЅРµ РїРѕСЃС‚Р°РІРёС‚СЊ РЅРµ С‚РѕС‚ РїСЂРµРґРјРµС‚,
                 // РЅРѕ Easy Place РѕСЃС‚Р°С‘С‚СЃСЏ РІРєР»СЋС‡С‘РЅРЅС‹Рј Рё СЃР°Рј Р·Р°СЂР°Р±РѕС‚Р°РµС‚ РїРѕР·Р¶Рµ.
                 event.cancelled = true;
