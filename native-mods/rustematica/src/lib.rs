@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use mod_api::{self, Hooks};
 use uuid::Uuid;
 
+#[cfg(test)]
 use crate::compare::block_state::CellStatus;
 use crate::compare::report::ComparisonReport;
 use crate::compare::scan::{scan_placement_detailed, HostWorldProvider, ScanProgress};
@@ -256,20 +257,32 @@ fn resolve_world_storage(
     (None, None)
 }
 
+/// Full-brightness MapColor RGB for the 26.3 API, which exposes only the id.
+pub(crate) fn map_palette_rgb(map_id: u8) -> Option<u32> {
+    // Same palette as horizon-items/src/blocks.rs::MAP_COLORS. Shade 2 uses
+    // these channels unchanged. Id 0 is NONE; unknown ids use caller fallbacks.
+    const MAP_COLORS: [u32; 62] = [
+        0, 8368696, 16247203, 13092807, 16711680, 10526975, 10987431, 31744, 16777215, 10791096,
+        9923917, 7368816, 4210943, 9402184, 16776437, 14188339, 11685080, 6724056, 15066419, 8375321,
+        15892389, 5000268, 10066329, 5013401, 8339378, 3361970, 6704179, 6717235, 10040115, 1644825,
+        16445005, 6085589, 4882687, 55610, 8476209, 7340544, 13742497, 10441252, 9787244, 7367818,
+        12223780, 6780213, 10505550, 3746083, 8874850, 5725276, 8014168, 4996700, 4993571, 5001770,
+        9321518, 2430480, 12398641, 9715553, 6035741, 1474182, 3837580, 5647422, 1356933, 6579300,
+        14200723, 8365974,
+    ];
+    if map_id == 0 {
+        return None;
+    }
+    MAP_COLORS.get(usize::from(map_id)).copied()
+}
+
 fn preview_entry_rgb(host: &dyn mod_api::ClientHost, entry: &crate::schematic::palette::PaletteEntry) -> u32 {
     let state_string = entry.state_string();
     let states = mod_api::HostBlockStates::block_states(host);
     if let Some(block_state) = host.block_state_id(&state_string) {
         if let Some(map_id) = states.map_color(block_state) {
-            if map_id != 0 {
-                // Upper 6 bits: palette id, lower 2 bits: shade 2 = full 255.
-                if let Some(rgba) = states.map_color_rgba((map_id << 2) | 2) {
-                    if rgba[3] != 0 {
-                        return (u32::from(rgba[0]) << 16)
-                            | (u32::from(rgba[1]) << 8)
-                            | u32::from(rgba[2]);
-                    }
-                }
+            if let Some(rgb) = map_palette_rgb(map_id) {
+                return rgb;
             }
         }
     }
@@ -2796,6 +2809,16 @@ mod tests {
     use crate::schematic::litematic::Schematic;
     use crate::schematic::palette::{Palette, PaletteEntry};
     use crate::schematic::region::RegionInfo;
+
+    #[test]
+    fn map_palette_matches_full_brightness_and_rejects_missing_colors() {
+        assert_eq!(map_palette_rgb(0), None);
+        assert_eq!(map_palette_rgb(1), Some(0x7FB2_38));
+        assert_eq!(map_palette_rgb(12), Some(0x4040_FF));
+        assert_eq!(map_palette_rgb(61), Some(0x7FA7_96));
+        assert_eq!(map_palette_rgb(62), None);
+        assert_eq!(map_palette_rgb(u8::MAX), None);
+    }
 
     fn sample_schematic() -> Schematic {
         let mut palette = Palette::new();
